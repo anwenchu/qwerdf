@@ -7,6 +7,13 @@ function elapsedSince(value){
  const hours=Math.floor(seconds/3600),minutes=Math.floor(seconds%3600/60),rest=seconds%60;
  return (hours?hours+'小时':'')+(minutes?minutes+'分':'')+rest+'秒';
 }
+// A repair describes work in progress. Keep the previous verdict in the review log.
+function segmentRepair(s){
+ return s&&!s.paused?s.repair_status||'':'';
+}
+function shotRepair(s,id){
+ return id&&s?.repair_shot_id===id?segmentRepair(s):'';
+}
 function shotStatus(p,shot){
  const seg=p.segments.find(s=>s.id===shot.segment_id),jobs=p.jobs.filter(j=>j.shot_id===shot.id),assets=p.assets.filter(a=>a.shot_id===shot.id);
  const activeVideos=jobs.filter(j=>['video','video_retake'].includes(j.kind)&&['unknown','submitting','submitted','running'].includes(j.state));
@@ -17,6 +24,8 @@ function shotStatus(p,shot){
   ['queued','running','failed','unknown'].includes(j.state)&&
   !(j.state==='failed'&&['video','video_retake'].includes(j.kind)&&supersededFailure(p,j)));
  const current=['unknown','running','queued','failed'].map(state=>currentJobs.find(j=>j.state===state)).find(Boolean);
+ const repair=shotRepair(seg,shot.id);
+ if(repair&&(!current||(current.state!=='unknown'&&['art','review'].includes(current.kind))))return repair;
  if(current){
   const name=({video:'视频',video_retake:'视频重做',art:'美术',director:'分镜',script:'剧本',review:'审查',edit:'剪辑'}[current.kind]||'任务');
   const state=({queued:'排队中',running:'进行中',failed:'失败',unknown:'状态不明'}[current.state]);
@@ -51,14 +60,17 @@ function videoReviewHistory(p,shot){
 
 function segmentJobs(p,seg){
  return p.jobs.filter(j=>j.segment_id===seg.id&&j.segment_version===seg.version&&j.script_id===seg.script_id).filter(j=>{
+  if(j.state!=='unknown'&&['art','review'].includes(j.kind)&&shotRepair(seg,j.shot_id))return false;
   if(j.state!=='failed'||!['video','video_retake'].includes(j.kind))return true;
   return !supersededFailure(p,j);
  });
 }
 function segmentStatus(p,seg,jobs=segmentJobs(p,seg)){
  const parts=seg.paused?['本段已暂停']:[];
+ const repair=segmentRepair(seg);
+ if(repair)parts.push(repair);
  if(seg.storyboard_review_stale)parts.push(seg.storyboard_review_reason||'分镜待复审');
- else if(p.legacy||seg.status==='blocked'||seg.status==='待检查')parts.push(statusLabel(seg.status));
+ else if(!repair&&(p.legacy||seg.status==='blocked'||seg.status==='待检查'))parts.push(statusLabel(seg.status));
  if(seg.frame_readiness_issue)parts.push(seg.frame_readiness_issue);
  const rollbackPending=(p.events||[]).some(event=>{
   if(event.kind!=='rollback_requested'||event.state!=='pending')return false;
@@ -69,13 +81,13 @@ function segmentStatus(p,seg,jobs=segmentJobs(p,seg)){
   if(event.kind!=='local_continuation'||event.state!=='pending')return false;
   try{const x=JSON.parse(event.payload||'{}');return x.reason==='阶段审查未通过'&&(x.segment_ids||[]).includes(seg.id)}catch{return false}
  });
- if(repairQueued&&!seg.paused)parts.push('等待 Codex 修复审查问题');
+ if(repairQueued&&!seg.paused&&!repair)parts.push('等待 Codex 修复审查问题');
  const targeted=(p.events||[]).find(event=>{
   if(event.kind!=='local_continuation'||!['pending','claimed'].includes(event.state))return false;
   try{const x=JSON.parse(event.payload||'{}');return x.reason==='仅继续未阻断段落'&&x.script_id===p.script_id&&Array.isArray(x.segment_ids)&&x.segment_ids.includes(seg.id)}catch{return false}
  });
  const partialVideoWait=seg.stage==='视频'&&['视频价格待核实，其他工作可继续','视频重做预算不足，其他工作可继续'].includes(seg.issue);
- if(!seg.paused&&targeted&&(seg.status!=='blocked'||partialVideoWait)&&['剧本','分镜','首帧','视频','剪辑'].includes(seg.stage)){
+ if(!seg.paused&&!repair&&targeted&&(seg.status!=='blocked'||partialVideoWait)&&['剧本','分镜','首帧','视频','剪辑'].includes(seg.stage)){
   const parent=(p.jobs||[]).find(j=>j.kind==='codex'&&['queued','running','unknown'].includes(j.state)&&
    (j.request_key==='local:'+targeted.id||j.request_key?.startsWith('local:'+targeted.id+':retry:')));
   if(targeted.state==='claimed'&&parent)parts.push(parent.state==='unknown'?'Codex 任务待核实':'Codex 已领取，等待段落进度');
@@ -83,7 +95,7 @@ function segmentStatus(p,seg,jobs=segmentJobs(p,seg)){
  }
  const candidateIssues=(p.events||[]).filter(event=>{
   if(event.kind!=='local_continuation'||!['pending','claimed'].includes(event.state))return false;
-  try{const x=JSON.parse(event.payload||'{}');return x.reason==='首帧候选无法观察'&&x.candidate?.segment_id===seg.id&&x.candidate?.version===seg.version&&x.candidate?.script_id===seg.script_id}catch{return false}
+  try{const x=JSON.parse(event.payload||'{}');return x.reason==='首帧候选无法观察'&&x.candidate?.segment_id===seg.id&&x.candidate?.version===seg.version&&x.candidate?.script_id===seg.script_id&&!shotRepair(seg,x.candidate.shot_id)}catch{return false}
  });
  if(candidateIssues.length)parts.push(`首帧候选待排查 ${candidateIssues.length} 个`);
  const missingCandidates=(p.frame_candidates||[]).filter(c=>c.segment_id===seg.id&&c.version===seg.version&&c.script_id===seg.script_id&&c.file_present===false).length;
@@ -101,7 +113,8 @@ function segmentStatus(p,seg,jobs=segmentJobs(p,seg)){
   [j=>j.state==='queued','排队中']]){
   const count=jobs.filter(match).length;if(count)parts.push(`${label} ${count} 个`);
  }
- const observations=(p.visual_requests||[]).filter(x=>x.request?.segment_id===seg.id&&x.request?.version===seg.version&&x.request?.script_id===seg.script_id);
+ const observations=(p.visual_requests||[]).filter(x=>x.request?.segment_id===seg.id&&x.request?.version===seg.version&&x.request?.script_id===seg.script_id&&
+  (x.state==='unknown'||!shotRepair(seg,x.request.shot_id)));
  for(const [state,label] of [['running','图片观察进行中'],['failed','图片观察失败'],['unknown','图片观察结果待核实']]){
   const count=observations.filter(x=>x.state===state).length;if(count)parts.push(`${label} ${count} 个`);
  }
@@ -210,8 +223,8 @@ function shotGallery(p,s,shots=detailShots(p,s)){
   const media=current.filter(a=>a.shot_id===shot.id);
   const image=media.find(a=>a.kind==='image'),video=media.find(a=>a.kind==='video');
   const name=detailShotName(shot),{label,tone:reviewTone}=shotSummary(p,shot);
-  const tone=reviewTone||(/未通过|失败|缺失/.test(label)?'bad':/待检查|待核实|状态不明/.test(label)?'warn':
-    /进行中|生成中|排队中/.test(label)?'active':video&&video.review==='pass'?'good':'');
+  const tone=reviewTone||(/未通过|失败|缺失/.test(label)?'bad':/待检查|待核实|状态不明|等待新图复审/.test(label)?'warn':
+    /进行中|生成中|排队中|修复中|复审中|正在复审/.test(label)?'active':video&&video.review==='pass'?'good':'');
   const caption=[name,shot.title,label].filter(Boolean).join(' · ');
   return `<div class="tile-wrap">
    <button type="button" class="shot-tile" data-open-shot="${e(shot.id)}" data-segment="${e(s.id)}" title="${e(caption)}" aria-label="镜头详情 · ${e(caption)}">
@@ -472,20 +485,22 @@ function segmentCard(p,s,compact=false,counts=segmentCounts(p,s)){
  const historic=!p.legacy&&p.engine_dir==='.'?` · 待核对旧首帧 ${old('image')} · 旧视频 ${old('video')}`:'';
  const missing=missingAssetStatus(p,s),work=segmentWork(p,s),earlier=oldVersionWork(p,s);
  const status=segmentStatus(p,s,jobs),number=e(String(s.position).padStart(2,'0'));
- const warn=[missing,earlier,timelinePending(p,s)?'等待同步引擎分镜':'',s.issue].filter(Boolean);
+ const repair=segmentRepair(s);
+ const warn=[missing,earlier,timelinePending(p,s)?'等待同步引擎分镜':'',!repair&&s.issue].filter(Boolean);
  const affected=shots.filter(x=>shotReview(p,x)?.tone==='bad').map(detailShotName);
  const warningTitle=warn[0]&&(/[a-f0-9]{20}|[\n{]/i.test(warn[0])||warn[0].length>86)
-  ?(s.status==='blocked'?'本段受阻，查看原因':affected.length?'本版剪辑中 '+affected.join('、')+' 未通过审查':'查看本段制作问题'):warn[0];
+  ?(!repair&&s.status==='blocked'?'本段受阻，查看原因':affected.length?'本版剪辑中 '+affected.join('、')+' 未通过审查':'查看本段制作问题'):warn[0];
  const control=rollbackControl(p,s);
  return `<article class="segment"${s.paused?' data-paused="true"':''} draggable="${compact&&!!control}" data-id="${e(s.id)}">
   <button type="button" class="segment-open" data-open-segment="${e(s.id)}">
    <span class="segment-index">${number}</span>
    <span class="segment-name"><b>${e(s.title||'第 '+number+' 段')}</b>
     <small>${chapter?e(chapter)+' · ':''}${e(segmentTime(p,s))} · ${e(timing)}</small></span>
-   <span class="segment-state ${s.status==='blocked'?'bad':''}" title="${e(status)}">${e(!compact&&s.status==='待检查'&&status==='待检查'?s.stage+'待检查':status)}</span>${icon('chevron-right',18)}
+   <span class="segment-state ${repair?'work':s.status==='blocked'?'bad':''}" title="${e(status)}">${e(!compact&&s.status==='待检查'&&status==='待检查'?s.stage+'待检查':status)}</span>${icon('chevron-right',18)}
   </button>
   ${compact?'':segmentSteps(s)}
   ${work?`<p class="work">${e(work)}</p>`:''}
+  ${repair&&s.issue?`<details class="history-group"><summary>上次未通过原因</summary><p>${e(s.issue)}</p></details>`:''}
   ${warn.length?`<details class="segment-warnings"><summary>${icon('alert',16)} <span>${e(compact?'查看问题':warningTitle)}</span> ${icon('chevron-down',14)}</summary>${warn.map(w=>`<p>${e(w)}</p>`).join('')}</details>`:''}
   ${compact?'':shotGallery(p,s,shots)}
   <div class="segment-foot">
@@ -509,14 +524,16 @@ function hasChapters(p){
 }
 function chapterGroup(p,segments){
  let shots=0,frames=0,videos=0,editing=0,blocked=0,pending=0;
- const active=new Set();
+ const active=new Set(),repairs=new Set();
  const cards=segments.map(s=>{
   const counts=segmentCounts(p,s),{jobs}=counts;
   shots+=counts.shots.length||segmentDurationPlan(p,s)?.count||0;frames+=counts.frames;videos+=counts.videos;
   if(['剪辑','完成'].includes(s.stage))editing++;
   const reviews=counts.shots.filter(x=>shotReview(p,x)).map(x=>shotSummary(p,x).tone);
-  if(s.status==='blocked'||s.media?.missing||reviews.includes('bad')||jobs.some(j=>j.state==='failed'))blocked++;
-  else if(s.status==='待检查'||s.issue||s.storyboard_review_stale||s.frame_readiness_issue||s.media?.unknown||
+  const repair=segmentRepair(s);
+  if(repair)repairs.add(repair);
+  if((!repair&&s.status==='blocked')||s.media?.missing||reviews.includes('bad')||jobs.some(j=>j.state==='failed'))blocked++;
+  else if(s.status==='待检查'||(!repair&&s.issue)||s.storyboard_review_stale||s.frame_readiness_issue||s.media?.unknown||
     reviews.includes('warn')||jobs.some(j=>j.state==='unknown')||oldVersionWork(p,s))pending++;
   for(const j of jobs){
    if(['submitting','submitted','running'].includes(j.state))
@@ -530,6 +547,7 @@ function chapterGroup(p,segments){
   paused?badge(paused+' 段暂停','warn'):'',
   blocked?badge(blocked+' 段异常','bad'):'',
   pending?badge(pending+' 段待核','warn'):'',
+  ...[...repairs].map(label=>badge(label,label.startsWith('等待')?'warn':'active')),
   active.size?badge([...active].join('、')+'进行中','active'):''
  ].join('')||(next?badge(next.stage+'阶段'):badge(segments.every(s=>s.stage==='完成')?'段落已完成':'已进入剪辑','good'));
  const first=segments[0],planned=plannedShots(p);
@@ -554,7 +572,7 @@ function segmentBoardHTML(p){
  const multi=hasChapters(p)&&groups.every((group,i)=>group[0].chapter&&
   (!i||groups[i-1][0].chapter<group[0].chapter));
  const chapterCount=p.chapters?.length||(multi?groups.length:0);
- const options=group=>group.map(s=>`<option value="${e(s.id)}">${e(String(s.position).padStart(2,'0'))} · ${e(segmentTime(p,s))} · ${e(s.stage)}${s.status==='blocked'?'受阻':''}${s.paused?' · 已暂停':''} · ${e(s.title)}</option>`).join('');
+ const options=group=>group.map(s=>`<option value="${e(s.id)}">${e(String(s.position).padStart(2,'0'))} · ${e(segmentTime(p,s))} · ${e(s.stage)}${segmentRepair(s)?' · '+e(segmentRepair(s)):s.status==='blocked'?'受阻':''}${s.paused?' · 已暂停':''} · ${e(s.title)}</option>`).join('');
  const jump=!multi&&p.segments.length<3?'':`<label class="segment-jump">定位段落 ${icon('chevron-down',14)}
   <select aria-label="定位段落"><option disabled selected value="">选择段落</option>${multi?groups.map(group=>`<optgroup label="${e(chapterLabel(group[0]))}">${options(group)}</optgroup>`).join(''):options(p.segments)}</select></label>`;
  const head=`<div class="segments-title"><h2>段落进度 <span class="count">${p.segments.length}</span></h2>

@@ -116,7 +116,12 @@ function mediaGroups(assets,shots,p,s,visible=true){
  return body+(shared.length?`<details class="sd-fold"><summary>共用素材与参考图（${shared.length}）</summary>${gallery(shared)}</details>`:(!shots.length?'<div class="sd-empty">分镜登记后可按镜头查看素材</div>':''));
 }
 
+function segmentWarning(s){
+ if(segmentRepair(s))return {summary:'上次未通过原因',style:'history-group',open:false};
+ return {summary:s.status==='blocked'?'本段受阻，查看原因':'查看本段待核对事项',style:'sd-issue',open:s.status==='blocked'};
+}
 function segmentHeaderHTML(p,s){
+ const warning=segmentWarning(s);
  const siblings=[...p.segments].sort((a,b)=>a.position-b.position),i=siblings.findIndex(x=>x.id===s.id);
  const plan=segmentDurationPlan(p,s);
  const jump=(item,title,arrow)=>`<button class="button secondary" type="button" title="${title}" aria-label="${title}" ${item?'data-segment-go="'+e(item.id)+'"':'disabled'}>${icon(arrow,16)}</button>`;
@@ -136,8 +141,8 @@ function segmentHeaderHTML(p,s){
   ${cutBar(p)}
   <p class="muted" id="rollback-limit" ${rollbackReason(p)?'':'hidden'}>${e(rollbackReason(p))}</p>
   <p class="issue" id="segment-old-work" ${oldVersionWork(p,s)?'':'hidden'}>${e(oldVersionWork(p,s))}</p>
-  <details class="sd-issue" id="segment-warning" ${s.issue?'':'hidden'} ${s.status==='blocked'?'open':''}>
-   <summary>${s.status==='blocked'?'本段受阻，查看原因':'查看本段待核对事项'}</summary><div id="segment-issue">${e(s.issue)}</div>
+  <details class="${warning.style}" id="segment-warning" ${s.issue?'':'hidden'} ${warning.open?'open':''}>
+   <summary>${warning.summary}</summary><div id="segment-issue">${e(s.issue)}</div>
   </details>
   <button id="detail-update" class="button secondary" data-failures="${e(videoJobSignature(p,s.id))}" data-script="${e(JSON.stringify([s.script_id,p.segment_scripts?.[s.id]??null]))}" data-detail="${e(detailSignature(p,s))}" hidden>段落内容已更新，点击刷新详情</button>`;
 }
@@ -287,9 +292,11 @@ function refreshSegment(p,id){
  if(version)version.textContent='版本 '+s.version;
  const warning=document.querySelector('#segment-warning');
  if(warning){
+  const next=segmentWarning(s),summary=warning.querySelector('summary');
   warning.hidden=!s.issue;
-  if(s.status==='blocked'&&issue.textContent!==s.issue)warning.open=true;
-  warning.querySelector('summary').textContent=s.status==='blocked'?'本段受阻，查看原因':'查看本段待核对事项';
+  if(summary.textContent!==next.summary||issue?.textContent!==s.issue)warning.open=next.open;
+  warning.className=next.style;
+  summary.textContent=next.summary;
  }
  if(issue)issue.textContent=s.issue||'';
  renderUncertainArt(p,s);renderSegmentCodexProgress(p,s);renderFrameCandidates(p,s);renderVisualObservations(p,s);

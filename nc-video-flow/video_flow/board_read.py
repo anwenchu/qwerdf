@@ -349,6 +349,68 @@ def paper_cut_summary(db, project, segments, *, include_shots=False):
     return dict(script_id=project['script_id'], shot_count=sum(len(s['shots']) for s in groups))
 
 
+def _frame_repairs(db, project, segments, active):
+    """Show work on a failed frame without changing any verdict or scheduling state."""
+    if project['paused'] or project['legacy'] or project['state']=='讨论':
+        return
+    for s in segments:
+        if s['paused'] or s['stage'] != '首帧' or s['status'] != 'blocked':
+            continue
+        key = s['id'], s['script_id'], s['version']
+        reviews = db.execute("""SELECT shot_id,verdict,created FROM reviews WHERE rowid IN
+            (SELECT MAX(rowid) FROM reviews WHERE segment_id=? AND script_id=? AND segment_version=?
+             AND stage='首帧' GROUP BY shot_id) ORDER BY rowid DESC""", key).fetchall()
+        failed = [r for r in reviews if r['verdict'] != 'pass']
+        if not failed:
+            continue
+        ids = [r[0] for r in db.execute('SELECT id FROM shots WHERE segment_id=?', (s['id'],))]
+        shot = failed[0]['shot_id'] or (ids[0] if len(ids)==1 else None)
+        if (not shot or shot not in ids or any(r['shot_id'] not in (None,shot) for r in failed)
+                or (len(ids)>1 and any(r['shot_id'] is None for r in failed))):
+            continue
+        work = [j for j in active if (j['segment_id'],j['script_id'],j['segment_version']) == key
+                and (j['shot_id']==shot or (not j['shot_id'] and len(ids)==1))]
+        if any(j['state']=='unknown' for j in work):
+            continue
+        kinds = {j['kind'] for j in work if j['state']=='running'}
+        # A project-wide Codex job counts only if its actual handoff includes a
+        # matching observation. A different shot or a retry of an old script cannot clear a warning.
+        events = db.execute("""SELECT id,kind,state FROM (
+            SELECT id,kind,state,rowid,CASE WHEN kind IN ('visual_request','art_import')
+                THEN json_extract(payload,'$.request') ELSE payload END AS item
+            FROM events WHERE kind IN ('visual_request','visual_observation','art_bind','art_import')
+                AND json_valid(payload) AND julianday(created)>=julianday(?))
+            WHERE json_valid(item) AND json_extract(item,'$.segment_id')=?
+                AND json_extract(item,'$.script_id')=? AND json_extract(item,'$.version')=?
+                AND json_extract(item,'$.shot_id')=? ORDER BY rowid DESC""",
+            (failed[0]['created'], *key, shot)).fetchall()
+        request = next((r for r in events if r['kind']=='visual_request'), None)
+        if request and request['state']=='unknown':
+            continue
+        new_frame = any(r['kind'] in ('art_import','art_bind') and r['state']=='completed' for r in events)
+        observation = next((r['id'] for r in events if r['kind']=='visual_observation'
+                            and r['state']=='completed'), None)
+        handoff = None
+        if observation:
+            handoff = db.execute("""SELECT e.state FROM events e WHERE e.kind='local_continuation'
+                AND json_valid(e.payload) AND e.state IN ('pending','claimed','claimed_local')
+                AND EXISTS (SELECT 1 FROM json_each(e.payload,'$.observation_ids') WHERE value=?)
+                AND (e.state='pending' OR EXISTS (SELECT 1 FROM jobs j WHERE j.kind='codex'
+                    AND j.state='running' AND (j.request_key='local:'||e.id
+                    OR j.request_key LIKE 'local:'||e.id||':retry:%')))
+                ORDER BY e.rowid DESC LIMIT 1""", (observation,)).fetchone()
+        if ('review' in kinds or (request and request['state']=='running')
+                or (handoff and handoff[0]!='pending')):
+            label = '新候选图复审中' if new_frame else '正在复审'
+        elif 'art' in kinds:
+            label = '阻断问题修复中'
+        elif handoff and new_frame and project['automation_enabled']:
+            label = '等待新图复审'
+        else:
+            continue
+        s.update(repair_status=label, repair_shot_id=shot)
+
+
 def progress(db, path, project, snapshot_warning='', *, observed=None):
     """One snapshot, no script bodies, prompts, logs, request payloads or private paths."""
     from .service_identity import single_run_status
@@ -372,10 +434,12 @@ def progress(db, path, project, snapshot_warning='', *, observed=None):
                FROM jobs WHERE state IN ('queued','submitting','submitted','running','unknown')
                ORDER BY rowid DESC""")]
     held, files = _file_state(path, project, observed)
+    if not held and not (single and single.get('terminal')):
+        _frame_repairs(db, project, segments, active)
     info['waiting'] = _waiting(db, project, active, held, single)
     info['jobs'] = active
-    info['segments'] = [{k: s[k] for k in ('id','position','stage','status','version','script_id','media','paused')}
-                        for s in segments]
+    info['segments'] = [{k: s[k] for k in ('id','position','stage','status','version','script_id','media','paused',
+                                            'repair_status','repair_shot_id') if k in s} for s in segments]
     info['latest'] = next(({k:a[k] for k in ('id','kind','segment_id','shot_id','created','segment_version')}
                            for a in assets if a.get('usable') or
                            (a['kind']=='preview' and a['state'] in ('candidate','selected')

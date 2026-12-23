@@ -27,7 +27,9 @@ function runProgress(p){
   const status=p.paused?'项目已暂停':active?.state==='running'?'Codex 正在制作':active?.state==='unknown'?'Codex 运行结果待核实':active?.state==='queued'?'Codex 已排队':continuation||p.state;
   parts.push(`<strong>单次制作</strong> ${e([status,phase].filter(Boolean).join(' · '))}。预留金额含首次视频与输入图片，实际扣费以服务商账单为准。`);
  }
- if(!r&&!active&&continuation&&!p.paused&&p.state!=='讨论'&&p.state!=='预览完成')parts.push('<strong>'+e(continuation)+'</strong> '+e(last.detail));
+ const repairing=last&&p.segments?.some(s=>s.repair_status&&!s.paused)&&
+  !p.segments.some(s=>s.status==='blocked'&&!s.repair_status&&!s.paused);
+ if(!r&&!active&&continuation&&!(repairing&&['blocked','waiting_visual_review'].includes(result?.state))&&!p.paused&&p.state!=='讨论'&&p.state!=='预览完成')parts.push('<strong>'+e(continuation)+'</strong> '+e(last.detail));
  if(!r?.terminal&&waiting)parts.push('视频报价待核实，暂不提交。'+e(waiting.error||'服务将自动重新核价。'));
  if(proof&&r&&!r.terminal)parts.push(proof.fresh?`官网报价核对日期 ${e(proof.verified_at)}`:'原报价已过期，提交前必须重新核价。');
  if(!parts.length)return '';

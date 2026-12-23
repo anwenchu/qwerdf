@@ -52,16 +52,23 @@ function boardProgress(p){
  if(first)parts.push([scope(first),names[first.kind]||first.kind,phase[first.state]].filter(Boolean).join(' · '));
  // The newest review and newest registered file can be hours apart.
  const review=(p.reviews||[]).find(r=>p.segments.some(s=>s.id===r.segment_id&&s.version===r.segment_version&&s.script_id===r.script_id&&s.stage===r.stage));
- const blocked=p.segments.filter(s=>s.status==='blocked');
+ const blocked=p.segments.filter(s=>s.status==='blocked'&&!s.repair_status&&!s.paused);
+ const repairs=p.segments.filter(s=>s.repair_status&&!s.paused);
+ for(const segment of repairs){
+  parts.push([scope({segment_id:segment.id,shot_id:segment.repair_shot_id}),segment.repair_status].filter(Boolean).join(' · '));
+ }
  if(status.waiting&&!status.single_run?.terminal){
   const media=blocked.length===1&&blocked[0].stage==='首帧'&&blocked[0].media;
+  const covered=repairs.length&&(!blocked.length&&status.waiting.startsWith('有段落受阻')||
+   repairs.some(s=>status.waiting.startsWith('第 '+s.position+' 段 · 图片观察进行中')));
   if(status.waiting==='有段落受阻，请查看卡片中的原因'&&media?.shots&&Number.isInteger(media.passed_images)){
    parts.push('首帧通过 '+media.passed_images+'/'+media.shots+' · 等待修复');
-  }else parts.push(status.waiting);
+  }else if(!covered)parts.push(status.waiting);
  }
  if(review){
   const verdict=({pass:'通过',fail:'未通过',uninspected:'待检查'})[review.verdict]||'已记录';
-  parts.push(['最近审查',scope(review),review.stage+verdict,date(review.created)].filter(Boolean).join(' · '));
+  const previous=repairs.some(s=>s.id===review.segment_id&&(!review.shot_id||s.repair_shot_id===review.shot_id));
+  parts.push([previous?'上次审查':'最近审查',scope(review),review.stage+verdict,date(review.created)].filter(Boolean).join(' · '));
  }
  if(latest)parts.push(['最近素材登记',scope(latest),({image:'首帧',video:'视频',preview:'整片预览'})[latest.kind]||latest.kind,date(latest.created)].filter(Boolean).join(' · '));
  const pending=jobs.filter(j=>j.state==='unknown'&&['codex','edit'].includes(j.kind));
