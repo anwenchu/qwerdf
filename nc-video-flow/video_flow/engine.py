@@ -81,13 +81,15 @@ def run_engine(script, *args):
         raise ValueError(f'短剧引擎 {script} 初始化失败，请检查本地环境')
 
 
-def sync_duration(root, total, seconds):
+def sync_duration(root, total, seconds, mode='fixed'):
     """Caller holds the engine lock. Keep authoring settings intact."""
     cfg = root / 'project.json'
     if cfg.is_symlink():
         raise ValueError('引擎配置不能是符号链接')
     data = json.loads(cfg.read_text(encoding='utf-8'))
     fields = dict(target_seconds=total, api_seconds=seconds, max_shot_seconds=seconds)
+    if mode == 'dynamic' or 'duration_mode' in data:
+        fields['duration_mode'] = mode
     if any(data.get(k) != v for k,v in fields.items()):
         data.update(fields)
         write_atomic(cfg, json.dumps(data, ensure_ascii=False, indent=2) + '\n')
@@ -110,6 +112,8 @@ def prepare(project):
         data.update(title=project['name'], target_seconds=project['duration'], ratio=project['aspect'])
         if project.get('api_seconds'):
             data.update(api_seconds=project['api_seconds'], max_shot_seconds=project['api_seconds'])
+            if project.get('duration_mode') == 'dynamic':
+                data['duration_mode'] = 'dynamic'
         data['width'], data['height'] = dimensions[project['aspect']]
         write_atomic(cfgpath, json.dumps(data, ensure_ascii=False, indent=2) + '\n')
         provider=target/'provider.json'
@@ -129,8 +133,9 @@ def prepare(project):
             from .store import DB_NAME
             from contextlib import closing
             with closing(sqlite3.connect((root / DB_NAME).as_uri()+'?mode=ro', uri=True)) as db:
-                total = db.execute('SELECT duration FROM project WHERE id=?', (project['id'],)).fetchone()[0]
-            sync_duration(target, total, project['api_seconds'])
+                current = db.execute('SELECT duration,api_seconds,duration_mode FROM project WHERE id=?',
+                                     (project['id'],)).fetchone()
+            sync_duration(target, *current)
         from .production_script import compile_script, digest
         marker = target / '.flow-script.json'
         journal = target / '.flow-script.pending.json'

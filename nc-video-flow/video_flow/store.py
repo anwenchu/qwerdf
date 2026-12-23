@@ -71,7 +71,8 @@ PRAGMA foreign_keys=ON;
 CREATE TABLE project (id TEXT PRIMARY KEY, name TEXT NOT NULL, duration INTEGER NOT NULL,
  aspect TEXT NOT NULL, budget TEXT NOT NULL, state TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0,
  version INTEGER NOT NULL DEFAULT 1, script_id TEXT, created TEXT NOT NULL, updated TEXT NOT NULL,
- legacy INTEGER NOT NULL DEFAULT 0, engine_dir TEXT NOT NULL DEFAULT 'production', video_model TEXT, video_resolution TEXT, api_seconds INTEGER);
+ legacy INTEGER NOT NULL DEFAULT 0, engine_dir TEXT NOT NULL DEFAULT 'production', video_model TEXT, video_resolution TEXT, api_seconds INTEGER,
+ duration_mode TEXT NOT NULL DEFAULT 'fixed');
 CREATE TABLE scripts (id TEXT PRIMARY KEY, content TEXT NOT NULL, state TEXT NOT NULL,
  note TEXT NOT NULL DEFAULT '', created TEXT NOT NULL, base_script TEXT);
 CREATE TABLE segments (id TEXT PRIMARY KEY, position INTEGER NOT NULL, title TEXT NOT NULL,
@@ -171,7 +172,7 @@ class Store:
     def _migrate_schema(self, db):
         """Upgrade earlier local preview databases without overwriting existing records."""
         definitions = {
-            'project': [('legacy', 'INTEGER NOT NULL DEFAULT 0'), ('engine_dir', "TEXT NOT NULL DEFAULT 'production'"), ('video_model','TEXT'), ('video_resolution','TEXT'), ('api_seconds','INTEGER')],
+            'project': [('legacy', 'INTEGER NOT NULL DEFAULT 0'), ('engine_dir', "TEXT NOT NULL DEFAULT 'production'"), ('video_model','TEXT'), ('video_resolution','TEXT'), ('api_seconds','INTEGER'), ('duration_mode',"TEXT NOT NULL DEFAULT 'fixed'")],
             'shots': [('engine_id', 'TEXT')],
             'jobs': [('issue_key', 'TEXT'), ('automatic', 'INTEGER NOT NULL DEFAULT 1'), ('engine_take', 'TEXT'), ('acceptance', "TEXT NOT NULL DEFAULT 'unknown'"), ('supervisor_pid','INTEGER'), ('input_snapshot','TEXT'), ('request_fingerprint','TEXT')],
             'segments': [('video_issue', "TEXT NOT NULL DEFAULT ''")],
@@ -253,10 +254,17 @@ class Store:
         if write and changed:
             self.refresh_snapshot(path)
 
-    def create(self, name, duration, aspect, budget, model=None, resolution=None, *, api_seconds=None):
+    def create(self, name, duration, aspect, budget, model=None, resolution=None, *, api_seconds=None, duration_mode='fixed'):
         name = str(name or '').strip()
         if not name or len(name) > 100 or name in ('.', '..') or any(c in name for c in '/\\\0'):
             raise ValueError('项目名称无效')
+        if duration_mode not in ('fixed', 'dynamic'):
+            raise ValueError('原片时长模式无效')
+        if duration_mode == 'dynamic':
+            from .api_timing import MAX_SECONDS
+            if api_seconds is not None and str(api_seconds) != str(MAX_SECONDS):
+                raise ValueError('动态原片的 API 上限为 15 秒')
+            api_seconds = MAX_SECONDS
         if api_seconds is not None:
             if duration is not None or not re.fullmatch(r'[1-9]|1[0-5]', str(api_seconds)):
                 raise ValueError('单次 API 视频时长须为 1 至 15 的整数秒，不能同时指定总片长')
@@ -286,8 +294,8 @@ class Store:
         try:
             with sqlite3.connect(folder / DB_NAME) as db:
                 db.executescript(SCHEMA)
-                db.execute('INSERT INTO project(id,name,duration,aspect,budget,state,created,updated,video_model,video_resolution,api_seconds) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                           (project_id, name, duration, aspect, budget, '讨论', ts, ts,model,resolution,api_seconds))
+                db.execute('INSERT INTO project(id,name,duration,aspect,budget,state,created,updated,video_model,video_resolution,api_seconds,duration_mode) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                           (project_id, name, duration, aspect, budget, '讨论', ts, ts,model,resolution,api_seconds,duration_mode))
             project_registry._pin(folder/DB_NAME,project_id,enroll=True)
             for child in ('assets', 'outputs', 'drafts'):
                 (folder / child).mkdir()
@@ -1236,10 +1244,11 @@ class Store:
                 if root:
                     from .api_timing import validate_segments
                     spans = db.execute('SELECT position,start,end FROM segments ORDER BY position').fetchall()
+                    project = db.execute('SELECT api_seconds,duration_mode FROM project').fetchone()
                     total = validate_segments(project['api_seconds'], spans)
                     db.execute('UPDATE project SET duration=? WHERE duration!=?', (total,total))
                     if root.exists():
-                        sync_duration(root, total, project['api_seconds'])
+                        sync_duration(root, total, project['api_seconds'], project['duration_mode'])
 
     def add_segment(self, project_id, data, require_version=False):
         path = self.path_for(project_id)
@@ -1981,10 +1990,11 @@ class Store:
                     if not isinstance(item.get(field),dict) or not item[field]:missing.append(field)
                 if missing:raise Conflict(f"{shot['engine_id']} 缺少表演、声音或执行方案：{', '.join(missing)}；不能继续制作")
         if project['api_seconds']:
-            from .api_timing import validate_config, validate_group
+            from .api_timing import dynamic, validate_config, validate_group
             try:
                 validate_config(project, engine_project)
-                validate_group(project['api_seconds'], segment, selected)
+                validate_group(project['api_seconds'], segment, selected, dynamic=dynamic(project),
+                               native=engine_project.get('audio_mode', 'native') == 'native')
             except ValueError as exc:
                 raise Conflict(str(exc)) from exc
         if not marker['preserve']:

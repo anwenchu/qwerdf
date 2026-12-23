@@ -13,6 +13,9 @@ def collect(store, db, path):
     preview=db.execute("SELECT id,path FROM assets WHERE kind='preview' AND state IN ('candidate','selected') AND script_id=? ORDER BY rowid DESC LIMIT 1",(p['script_id'],)).fetchone()
     segments = [dict(x) for x in db.execute('SELECT * FROM segments ORDER BY position,id')]
     paper_cut = board_read.paper_cut_summary(db, p, segments)
+    if p.get('duration_mode') == 'dynamic':
+        from .duration_plan import summary
+        p['duration_plan'] = summary(db, dict(p, path=path), segments)
     reviews = [dict(x) for x in db.execute('SELECT * FROM reviews ORDER BY rowid DESC')]
     store.annotate_storyboard_reviews(db,path,p,segments,reviews)
     store.annotate_frame_readiness(db,path,p,segments)
@@ -111,13 +114,23 @@ def write(path, *, project, single, preview, segments, excerpts, pending, outsta
         hold_text='无法读取，需先核对'
     text.insert(9, f'- 引擎停止标记（摘要生成时）：{hold_text}')
     if p.get('api_seconds'):
-        info = [f"原片 {p['api_seconds']} 秒/条"]
+        info = ['动态时长，每条最多 15 秒' if p.get('duration_mode') == 'dynamic' else f"原片 {p['api_seconds']} 秒/条"]
+        estimate = p.get('duration_plan')
+        if estimate:
+            source = '纸面规划' if estimate['source'] == 'plan' else '已写分镜'
+            info.append(f"{source} {estimate['count']} 条原片共 {estimate['total_seconds']} 秒")
+            if estimate['estimated_cost'] is not None:
+                info.append(f"首拍估价 ${estimate['estimated_cost']}（每条含一张输入图）")
         if paper_cut:
             info.extend([f"{len(segments)} 个故事段", f"分镜 {paper_cut['shot_count']} 镜", f"预剪 {p['duration']:g} 秒"])
         elif not shot_names:
             info.append('待分镜估时')
         if paper_cut or shot_names:
-            info.append(f"已登记原片计划 {sum(bool(s) for s in shot_names.values())} 条")
+            registered = sum(bool(s) for s in shot_names.values())
+            if estimate and estimate['source'] == 'plan':
+                info.append(f"正式登记 {registered}/{estimate['count']} 条，规划不触发生成")
+            else:
+                info.append(f"已登记原片计划 {registered} 条")
         if preview and present is True and release_review and release_review.get('timeline_duration'):
             info.append(f"预览 {round(release_review['timeline_duration'], 3):g} 秒")
         text.insert(7, '- ' + '｜'.join(info))

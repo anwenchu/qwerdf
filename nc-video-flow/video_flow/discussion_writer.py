@@ -50,7 +50,8 @@ def _prompt(messages, draft, spec):
     if spec.get('api_seconds'):
         from .production_prompt import clip_timing
         project['api_seconds'] = spec['api_seconds']
-        timing = '全片时长由故事决定。' + clip_timing(project['api_seconds'])
+        project['duration_mode'] = spec.get('duration_mode', 'fixed')
+        timing = '全片时长由故事决定。' + clip_timing(project['api_seconds'], project['duration_mode'])
     else:
         project['duration'] = spec.get('duration')
         timing = 'duration 是全片目标秒数，给表演和对白留足时间。'

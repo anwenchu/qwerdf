@@ -193,22 +193,34 @@ def apply(store, project_id, segment_id, version, script_id, expected, changes, 
                     raise Conflict('已有引擎镜头与看板顺序不一致，请先核对')
                 rank={sid:i for i,sid in enumerate(ordered)}
                 shots.sort(key=lambda item:rank[item['id']])
+            from .api_timing import dynamic, native_audio, recommend_seconds, validate_group, validate_shot
+            native = native_audio(root) if dynamic(p) else True
+            planned = {}
+            if created and dynamic(p):
+                from .duration_plan import planned_lengths
+                planned = planned_lengths(db, p, segment_id, [sid for sid in ordered if sid in allowed])
             old={};new={}
             for shot_id, fields in changes.items():
                 matches=[x for x in shots if isinstance(x,dict) and x.get('id')==shot_id]
                 if len(matches)!=1:raise Conflict('引擎镜头不存在或重复')
-                shot=matches[0];old[shot_id]={k:{'exists':k in shot,'value':shot.get(k)} for k in fields}
+                shot=matches[0]
+                if dynamic(p) and (fields.get('seconds') == 'auto' or (shot_id in created and 'seconds' not in fields)):
+                    length = recommend_seconds({**shot, **fields}, native=native)
+                    plan = planned.get(shot_id)
+                    if (plan and 'seconds' not in fields and fields['edit'] == plan['edit']
+                            and fields.get('beat_refs') == plan.get('beat_refs')):
+                        length = max(length, plan['seconds'])
+                    fields = dict(fields, seconds=length)
+                old[shot_id]={k:{'exists':k in shot,'value':shot.get(k)} for k in fields}
                 shot.update(fields);new[shot_id]=fields
                 if p['api_seconds']:
-                    from .api_timing import validate_shot
-                    validate_shot(p['api_seconds'], shot)
+                    validate_shot(p['api_seconds'], shot, dynamic=dynamic(p), native=native)
             if p['api_seconds']:
-                from .api_timing import validate_group
                 group = [item for item in shots if item.get('id') in allowed]
                 if len(group) == len(allowed):
-                    validate_group(p['api_seconds'], s, group)
+                    validate_group(p['api_seconds'], s, group, dynamic=dynamic(p), native=native)
             if not created and all(old[sid][key]['exists'] and old[sid][key]['value']==value
-                                   for sid,fields in changes.items() for key,value in fields.items()) and all(
+                                   for sid,fields in new.items() for key,value in fields.items()) and all(
                                    old_metadata[k]['exists'] and old_metadata[k]['value']==v for k,v in (metadata or {}).items()):
                 payload={'fingerprint':fingerprint,'segment_id':segment_id,'version':version,'script_id':script_id,
                          'before_sha256':expected,'after_sha256':expected,'note':note.strip(),'before':old,'after':new,'created':[],

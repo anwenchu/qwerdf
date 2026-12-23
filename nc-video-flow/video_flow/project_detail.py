@@ -27,6 +27,9 @@ def load(store, db, path, include_progress):
     from .production_script import selected_starts
     p['production_script_starts']=selected_starts(db,p['script_id'])
     p['shots'] = [dict(x) for x in db.execute('SELECT shots.* FROM shots JOIN segments ON shots.segment_id=segments.id ORDER BY segments.position, shots.position, shots.id')]
+    if p.get('duration_mode') == 'dynamic':
+        from .duration_plan import summary
+        p['duration_plan'] = summary(db, p, p['segments'])
     if p.get('paper_cut') and not p['shots']:
         from .paper_cut import creative_ready
         from .engine import project_engine_dir

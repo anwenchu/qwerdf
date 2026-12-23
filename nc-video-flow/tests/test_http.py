@@ -21,6 +21,15 @@ class HttpFlowTests(unittest.TestCase):
         content=None if data is None else json.dumps(data).encode()
         req=urllib.request.Request(self.base+path,data=content,headers=headers or {'Content-Type':'application/json'})
         with urllib.request.urlopen(req,timeout=3) as resp:return json.load(resp)
+    def test_dynamic_duration_does_not_set_a_fifteen_second_timeline(self):
+        self.assertIn('dynamic', self.call('/api/config')['duration_modes'])
+        body = dict(name='动态短剧', duration_mode='dynamic', aspect='9:16', budget=0)
+        with self.assertRaises(urllib.error.HTTPError):
+            self.call('/api/projects', dict(body, api_seconds=8))
+        project = self.call('/api/projects', body)
+        self.assertEqual((project['duration_mode'], project['api_seconds'], project['duration']), ('dynamic', 15, 0))
+        self.assertEqual(self.call('/api/projects')['projects'][0]['duration_mode'], 'dynamic')
+
     def test_api_video_duration_is_not_a_project_limit(self):
         project=self.call('/api/projects',dict(name='新建长剧',api_seconds='10',aspect='9:16',budget=0))
         pid=project['id']

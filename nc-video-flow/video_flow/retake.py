@@ -140,6 +140,14 @@ def confirmation(db,path,data,segment):
         raise Conflict(BINDING)
     if 'previous_job' not in data or data['previous_job']!=previous_job(db,data['shot_id']):
         raise Conflict(CHANGED)
+    from .api_timing import dynamic
+    project = db.execute('SELECT * FROM project').fetchone()
+    if dynamic(project):
+        from .payment import check_shot_quote, quoted_spec
+        shot = db.execute('SELECT engine_id FROM shots WHERE id=?', (data['shot_id'],)).fetchone()
+        if not shot or quoted_spec(data['pricing']) != quoted_spec(data):
+            raise Conflict(CHANGED)
+        check_shot_quote(project, path, shot['engine_id'], data['pricing'])
     record={'previous_job':data['previous_job'],'source':data['confirmation_source'],'retry_of':data['retry_of'],'plan_id':data['plan_id'],
             'shot_id':data['shot_id'],'segment_version':segment['version'],'script_id':segment['script_id'],
             'amount':str(amount(data['pricing']['amount'])),'issue_key':data.get('issue_key') or None}

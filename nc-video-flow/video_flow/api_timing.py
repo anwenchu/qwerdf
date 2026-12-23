@@ -1,6 +1,8 @@
 """Keep source request lengths separate from editorial time."""
 import math
 
+MAX_SECONDS = 15
+
 
 def _finite(value):
     return type(value) in (int, float) and abs(value) < 1e12 and math.isfinite(value)
@@ -8,7 +10,7 @@ def _finite(value):
 
 def validate_segments(seconds, segments):
     """An arbitrary number of planned cuts may belong to one dramatic segment."""
-    if type(seconds) is not int or not 1 <= seconds <= 15:
+    if type(seconds) is not int or not 1 <= seconds <= MAX_SECONDS:
         raise ValueError('单次 API 视频时长须为 1 至 15 的整数秒')
     total = 0
     for index, segment in enumerate(segments, 1):
@@ -41,14 +43,52 @@ def kept_seconds(shot):
     return end - start
 
 
-def validate_shot(seconds, shot):
+def dynamic(project):
+    return 'duration_mode' in project.keys() and project['duration_mode'] == 'dynamic'
+
+
+def native_audio(root):
+    from .av_media import read_json
+    return read_json(root/'project.json').get('audio_mode', 'native') == 'native'
+
+
+def recommend_seconds(shot, *, native=True):
+    """Work on source time. A lead-in is already included in edit.out."""
+    name = shot.get('id', '')
+    edit = shot.get('edit')
+    if not isinstance(edit, dict) or not _finite(edit.get('out')) or not _finite(edit.get('in')):
+        raise ValueError(f'{name} 动态原片须明确 edit.in 和 edit.out')
+    end = edit['out']
+    if not 0 <= edit['in'] < end:
+        raise ValueError(f'{name} 动态原片剪辑窗口无效')
+    execution = shot.get('execution') or {}
+    cues = execution.get('cues') if isinstance(execution, dict) else None
+    tail = .5
+    for spans, offset in ((shot.get('dialogue'), 0 if native else edit['in']), (cues, 0)):
+        for span in spans if isinstance(spans, list) else ():
+            if isinstance(span, dict) and _finite(span.get('until')) and span['until'] + offset >= end - .25:
+                tail = .75
+    # Preserve the cut and allow room for reactions and matching the next shot.
+    needed = max(3, math.ceil(end + tail - 1e-9))
+    if needed > MAX_SECONDS:
+        raise ValueError(f'{name} 含剪辑余量需 {needed} 秒，超过 15 秒，请按动作或对白重新分镜，不能截断')
+    return needed
+
+
+def validate_shot(seconds, shot, *, dynamic=False, native=True):
+    if dynamic:
+        required = recommend_seconds(shot, native=native)
+        if (seconds != MAX_SECONDS or type(shot.get('seconds')) is not int
+                or not required <= shot['seconds'] <= seconds):
+            raise ValueError(f"{shot.get('id','')} 原片须为 {required} 至 {MAX_SECONDS} 的整数秒，保留剪辑余量")
+        return kept_seconds(shot)
     if type(shot.get('seconds')) not in (int, float) or shot['seconds'] != seconds:
         raise ValueError(f"{shot.get('id','')} 原片须为 {seconds} 秒，剪入范围用 edit.in 和 edit.out 指定")
     return kept_seconds(shot)
 
 
-def validate_group(seconds, segment, shots):
-    retained = math.fsum(validate_shot(seconds, shot) for shot in shots)
+def validate_group(seconds, segment, shots, *, dynamic=False, native=True):
+    retained = math.fsum(validate_shot(seconds, shot, dynamic=dynamic, native=native) for shot in shots)
     expected = segment['end'] - segment['start']
     if not shots or abs(retained - expected) > 1e-6:
         name = shots[0].get('id', '') if shots else ''
@@ -57,6 +97,9 @@ def validate_group(seconds, segment, shots):
 
 def validate_config(project, config):
     if (not isinstance(config, dict) or type(config.get('api_seconds')) is not int
+            or config.get('duration_mode', 'fixed') != (project['duration_mode'] if 'duration_mode' in project.keys() else 'fixed')
+            or (dynamic(project) and (type(config.get('max_shot_seconds')) is not int
+                or config['max_shot_seconds'] != MAX_SECONDS or project['api_seconds'] != MAX_SECONDS))
             or config['api_seconds'] != project['api_seconds'] or not _finite(config.get('target_seconds'))
             or abs(config['target_seconds'] - project['duration']) > 1e-6):
         raise ValueError('引擎单条秒数或全片时长与看板不一致，请重新同步制作配置')
@@ -82,4 +125,5 @@ def validate_board(db, project, config, scopes, board):
             raise ValueError('各段镜号、顺序与引擎分镜不一致')
         groups[row['id']].append(shot)
     for segment in segments:
-        validate_group(project['api_seconds'], segment, groups[segment['id']])
+        validate_group(project['api_seconds'], segment, groups[segment['id']], dynamic=dynamic(project),
+                       native=config.get('audio_mode', 'native') == 'native')

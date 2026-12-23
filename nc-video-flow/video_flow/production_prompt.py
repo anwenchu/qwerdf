@@ -56,8 +56,13 @@ def task_scope(project, kind='', details=None):
     return (stage if stage in STAGES else '剪辑'), summary
 
 
-def clip_timing(seconds):
-    return (f'每次 API 生成 {seconds} 秒原片。先按自然语速试读对白，排动作、对手反应和剪点，'
+def clip_timing(seconds, mode='fixed'):
+    rule = (f'动态原片每条最多 {seconds} 秒。先读 context.duration_plan 对齐本段计划。'
+            '分镜写原片时码 edit.in/out，新镜可省略 seconds，修改时传 seconds="auto" 重算。'
+            '出点后留 0.5 秒，末 0.25 秒有对白或动作结束时留 0.75 秒，向上取整且至少 3 秒。'
+            '复杂表演、转场可写更长的整数秒，超限在自然接点拆镜，不挤对白。'
+            if mode == 'dynamic' else f'每次 API 生成 {seconds} 秒原片。')
+    return (rule + '先按自然语速试读对白，排动作、对手反应和剪点，'
             '计算各镜实际剪入时间。对白、字幕、弹幕、动作同时发生只计一次。'
             '标题、说明、段落和节拍不单独占一条。全片任意原片都可选剪，禁止按原片秒数凑整。')
 
@@ -112,7 +117,7 @@ def _checklist(project, job, stage, target):
     return start + creative_instructions(stage,pid) + f"""1. 当前段原文取 context 的 segment_scripts.get("{sid}")，scripts 可能为空。缺失时核对该段绑定版本，不拿新版替换旧段。全片清单和制作稿用 {read}。核对 manifest_error、该段 required_beats、shared_parts、beat_aliases、review_reason 及两侧交接。跨段、调整顺序、撤回或过期需查 guide。
 2. {_register_shots(pid, sid, version, script, api_seconds=seconds)}
 3. 构思改动前原样保存 shots.json 基准及其 SHA256。新镜先用该基准，不能对尚未写入引擎的新镜请求 storyboard-snapshot。写前逐镜核对 seconds、characters、dialogue 中原句与 at/until、说听关系、动作接切，保留完整台词。{timing}。仅写本段镜号到创作字段的映射。`storyboard {pid} {sid} <分镜文件> {scope} --base-storyboard <基准文件> --expected-sha256 <基准摘要> --note <依据> --request-key <唯一ID>`。新片或元数据不符时加 --metadata <文件>，填 script_sha256（取制作稿 sha256）和 required_beats。严禁直接改引擎。
-4. 逐镜落实 purpose、visual、action、camera、start_state、end_state、prompt 原台词、beat_refs 及 performance、cinema、sound、execution 和对白表演。核对实际写入，做两轮有证据的导演审查。第一轮在原速下按角色试演。读回 context.rehearsal，beats 用原片秒，handles 是剪点外头尾帧，tail_frames 是末个已排动作或对白到切点的帧数，source_spare_frames 是全段计划原片超出目标的帧数。核对谁看见、谁先开口、谁改变主意，重叠或无余量先减展示或并镜，保护反应，不能自行加付费时长。读回后运行 quality.py validate <引擎项目目录> --stage director 和 quality.py audit-prompts <引擎项目目录>，逐条处置。其他段未完不能冒充全片通过。
+4. 逐镜落实 purpose、visual、action、camera、start_state、end_state、prompt 原台词、beat_refs 及 performance、cinema、sound、execution 和对白表演。核对实际写入，做两轮有证据的导演审查。第一轮在原速下按角色试演。读回 context.rehearsal，beats 用原片秒，handles 是剪点外头尾帧，tail_frames 是末个已排动作或对白到切点的帧数，source_spare_frames 是全段计划原片超出目标的帧数。核对谁看见、谁先开口、谁改变主意，重叠或无余量时保护表演和反应。动态档可在首拍前按需增加源片余量，固定档遵守给定长度。不得改变已授权、已提交的请求。读回后运行 quality.py validate <引擎项目目录> --stage director 和 quality.py audit-prompts <引擎项目目录>，逐条处置。其他段未完不能冒充全片通过。
 5. 核对引擎 shots.json 中的全片真实镜号及顺序，稳定后才配置制作计划。仅在看板登记镜号还不够。brief 含 format、audience、promise、dramatic_engine、review_route、非空列表 must_have 和 forbidden，有产品操作才列 product_shots。handoffs 按相邻镜对填 from、to、type、time_space、character_eyeline、action_props、visual_bridge、sound_bridge、orientation_cue。type 只能用 continuous、time_jump、location_change、parallel、flashback、montage。`production-plan {pid} <计划文件> --script-id {current} --expected-board-sha256 <当前分镜摘要> --request-key <唯一ID>`。有效计划不重写。
 6. 计划写入后重跑 audit-prompts，第二轮把实际请求按片序连读，核对每一对交接的动作阶段、注意力落点与声音。发现问题修正文后重审。在最终计划上用 quality.py binding <引擎项目目录> --stage script 取绑定。核对真实创作报告和当前有效通过记录。无有效记录时对照全稿和 brief 完成复审，用 `engine-review {pid} --script-id {current} --stage script --report <报告文件> --note <依据> --request-key <唯一ID>` 登记一次。绑定失效必须复审。仅全片导演审完后才同法以 director 登记全片结论。证据覆盖全部节拍或镜号，不能以局部代替全片。
 7. 逐镜 `review {pid} {sid} --stage 分镜 {scope} --shot <镜头ID> --verdict <结论> --evidence <证据> --job-id {job['id']}`，再去掉 --shot 审整段和相邻接切。仅实际通过并满足条件才 `advance {pid} {sid} --stage 首帧 --version {version} --job-id {job['id']}`。核实回执。"""
@@ -145,12 +150,15 @@ def creative_instructions(stage, pid):
             '保留原片及粗剪。缺动作或无法实听不能靠截掉关键拍、补帧或重拍补救。\n')
 
 
-def guide(project_id, stage, *, api_seconds=None):
+def guide(project_id, stage, *, api_seconds=None, duration_mode='fixed'):
     # The offline command cannot look up the project. Keep both cases explicit.
-    if api_seconds:
+    if duration_mode == 'dynamic':
+        timing = clip_timing(15, duration_mode)
+    elif api_seconds:
         timing = clip_timing(api_seconds)
     else:
-        timing = ('先核对 context。已设 api_seconds 时，' + clip_timing('api_seconds') +
+        timing = ('先核对 context。duration_mode=dynamic 时，' + clip_timing(15, 'dynamic') +
+                  '仅固定模式已设 api_seconds 时，' + clip_timing('api_seconds') +
                   '未设时按项目 duration 的全片目标时长规划。')
     return timing + '\n' + _steps(project_id, stage, api_seconds)
 
@@ -221,8 +229,12 @@ def build(project, job, production, engine, *, stage=None, focus=None):
     instructions = _checklist(project, job, stage, primary) if writing else _steps(project_id, stage, seconds)
     guide_flag = f' --api-seconds {seconds}' if seconds else ''
     if seconds:
-        instructions = (clip_timing(seconds) +
-                        f'每条原片 seconds 固定为 {seconds}，用 edit.in 和 edit.out 指定原片内的剪入范围，'
+        mode = project.get('duration_mode', 'fixed')
+        if mode == 'dynamic':
+            guide_flag += ' --duration-mode dynamic'
+        fixed = '' if mode == 'dynamic' else f'每条原片 seconds 固定为 {seconds}，'
+        instructions = (clip_timing(seconds, mode) + fixed +
+                        '用 edit.in 和 edit.out 指定原片内的剪入范围，'
                         '例如中间一条可只保留 2 秒反应。保护完整原声对白和动作。'
                         'duration 和 target_seconds 记录预剪片长，0 表示尚未排演，不据此删戏。\n') + instructions
     elif writing:

@@ -24,8 +24,9 @@ class ApiSecondsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.create('测试', 60, '9:16', 0, api_seconds=10)
 
-    def project(self, source='门外有人敲门。\n\n他问：“谁？”\n\n无人应答。\n\n他慢慢收回手。'):
-        pid = self.store.create('敲门', None, '9:16', 0, api_seconds=10)['id']
+    def project(self, source='门外有人敲门。\n\n他问：“谁？”\n\n无人应答。\n\n他慢慢收回手。', *, dynamic=False):
+        timing = dict(duration_mode='dynamic') if dynamic else dict(api_seconds=10)
+        pid = self.store.create('敲门', None, '9:16', 0, **timing)['id']
         version = self.store.save_draft(pid, source)
         self.store.confirm_script(pid, version, '确认')
         root = prepare(self.store.get(pid))
@@ -102,6 +103,119 @@ class ApiSecondsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'截断'):
             check_segment(broken,current['manifest'][0])
         self.assertFalse(store.get(pid)['jobs'])
+
+    def test_dynamic_seconds_are_derived_from_the_source_clock(self):
+        shot = dict(edit={'in':1, 'out':4.5}, dialogue=[dict(at=2, until=3.5)])
+        self.assertEqual(api_timing.recommend_seconds(shot), 5)
+        self.assertEqual(api_timing.recommend_seconds(shot, native=False), 6)
+        shot['execution'] = dict(cues=[dict(at=3, until=4.25)])
+        self.assertEqual(api_timing.recommend_seconds(shot), 6)
+        self.assertEqual(api_timing.recommend_seconds(dict(edit={'in':0, 'out':.5})), 3)
+        for bad in (True, 4, 5, 6.0, 16, '6'):
+            with self.assertRaises(ValueError):
+                api_timing.validate_shot(15, dict(shot, seconds=bad), dynamic=True)
+        for end in (14.6, float('nan'), -1, None):
+            with self.assertRaises(ValueError):
+                api_timing.recommend_seconds(dict(edit={'in':0, 'out':end}))
+        self.assertEqual(api_timing.validate_shot(15, dict(shot, seconds=9), dynamic=True), 3.5)
+        self.assertEqual(api_timing.validate_shot(2, dict(seconds=2)), 2)
+        guide = production_prompt.guide('p', '分镜', api_seconds=15, duration_mode='dynamic')
+        self.assertIn('动态原片', guide)
+        self.assertNotIn('每次 API 生成 15 秒', guide)
+
+    def test_dynamic_board_retains_the_same_frames_and_prices_each_request(self):
+        from unittest.mock import patch
+        from video_flow import pricing, work_context
+        store = self.store
+        pid, script, root, plan = self.project(dynamic=True)
+        paper = paper_cut.apply(store, pid, script, plan)
+        self.handoff(pid, script)
+        cfg = json.loads((root/'project.json').read_bytes())
+        self.assertEqual((cfg['duration_mode'], cfg['api_seconds'], cfg['max_shot_seconds'], cfg['target_seconds']),
+                         ('dynamic', 15, 15, 11))
+        with self.assertRaises(ValueError):
+            api_timing.validate_config(store.get(pid), dict(cfg, duration_mode='fixed'))
+        for i, group in enumerate(paper['segments']):
+            sid = group['id']
+            ids = ['S001','S002'] if not i else ['S003']
+            store.add_shots(pid,sid,dict(version=1,script_id=script,shots=[
+                dict(position=n,title=name,engine_id=name) for n,name in enumerate(ids,1)]))
+            fields = dict(S001=dict(beat_refs=['B001'], edit={'in':.5,'out':5}),
+                          S002=dict(beat_refs=['B002'], edit={'in':.5,'out':2.5}, seconds='auto',
+                                    dialogue=[dict(at=.6, until=2.4, text='谁？')])) if not i else {
+                'S003':dict(beat_refs=['B003','B004'], edit={'in':.5,'out':5}, seconds=8)}
+            sha = hashlib.sha256((root/'shots.json').read_bytes()).hexdigest()
+            args = (store,pid,sid,1,script,sha,fields,'动作与对话',f'dynamic-{i}')
+            receipt = storyboard_write.apply(*args)
+            self.assertEqual(receipt, storyboard_write.apply(*args))
+            if not i:
+                self.assertNotIn('seconds', fields['S001'])
+            partial = store.get(pid)['duration_plan']
+            self.assertEqual((partial['source'],len(partial['segments'])), ('storyboard', i+1))
+        board = json.loads((root/'shots.json').read_bytes())
+        self.assertEqual([s['seconds'] for s in board['shots']], [6,4,8])
+        self.assertEqual(work_context.read(store,pid)['duration_mode'], 'dynamic')
+        with patch.object(pricing, 'is_fresh', return_value=True), patch.object(pricing, 'fetch_official') as fetch:
+            info = store.get(pid)['duration_plan']
+            self.assertEqual((info['count'], info['total_seconds'], info['kept_seconds']), (3,18,11))
+            project = store.get(pid)
+            from decimal import Decimal
+            cost = Decimal(pricing.RATES[project['video_model']][project['video_resolution']])*18 + 3*pricing.IMAGE_INPUT
+            self.assertEqual(Decimal(info['estimated_cost']), cost)
+            fetch.assert_not_called()
+        with patch.object(pricing, 'VERIFIED_AT', '2000-01-01'), patch.object(pricing, '_live', None), patch.object(pricing, 'fetch_official') as fetch:
+            self.assertIsNone(store.get(pid)['duration_plan']['estimated_cost'])
+            fetch.assert_not_called()
+        clips = [dict(shot=s['id'], **s['edit']) for s in board['shots']]
+        with store.connect(store.path_for(pid)) as db:
+            source_edit.validate_cut(db,project,cfg,board,clips)
+            clips[1].update({'in':3, 'out':5})
+            with self.assertRaisesRegex(ValueError, '4 秒原片'):
+                source_edit.validate_cut(db,project,cfg,board,clips)
+
+    def test_paused_paper_allocation_does_not_create_jobs_or_pass_reviews(self):
+        from video_flow import duration_plan, work_context
+        store = self.store
+        pid, script, root, plan = self.project()
+        paper = paper_cut.apply(store,pid,script,plan)
+        store.set_paused(pid, True)
+        first, second = [s['id'] for s in paper['segments']]
+        groups = [dict(id=first, clips=[dict(id='R001', seconds=9, edit={'in':.5,'out':7},beat_refs=['B001','B002'])]),
+                  dict(id=second,clips=[dict(id='R002',seconds=6,edit={'in':.5,'out':5})])]
+        data = dict(script_id=script, approval_for_generation=False, paper_cut_fingerprint=paper['fingerprint'],segments=groups)
+        with store.connect(store.path_for(pid), True) as db:
+            db.execute("UPDATE events SET state='claimed' WHERE kind='script_confirmed'")
+        with self.assertRaisesRegex(ValueError, '已有任务'):
+            duration_plan.adopt(store,pid,store.get(pid)['version'],data)
+        with store.connect(store.path_for(pid), True) as db:
+            db.execute("UPDATE events SET state='completed' WHERE kind='script_confirmed'")
+        before = store.get(pid)
+        with self.assertRaises(ValueError):
+            duration_plan.adopt(store,pid,before['version'],dict(data,paper_cut_fingerprint='stale'))
+        self.assertEqual(store.get(pid)['duration_mode'], 'fixed')
+        duration_plan.adopt(store,pid,before['version'],data)
+        project = store.get(pid)
+        self.assertEqual((project['paused'], project['duration'],project['duration_mode']), (1,11,'dynamic'))
+        self.assertEqual(project['duration_plan']['baseline_seconds'], 20)
+        self.assertEqual(project['duration_plan']['total_seconds'], 15)
+        self.assertEqual(work_context.read(store,pid,first)['duration_plan'],groups)
+        self.assertEqual(json.loads((root/'project.json').read_bytes())['duration_mode'], 'dynamic')
+        for key in ('segments','jobs','assets','reviews','shots'):
+            self.assertEqual(before[key],project[key])
+        # In this isolated fixture only, continue to the first real storyboard write.
+        store.set_paused(pid,False)
+        self.handoff(pid,script)
+        store.add_shot(pid,first,dict(position=1,title='敲门',engine_id='S001'))
+        fields = dict(S001=dict(edit=groups[0]['clips'][0]['edit'],beat_refs=['B001','B002']))
+        digest = hashlib.sha256((root/'shots.json').read_bytes()).hexdigest()
+        receipt = storyboard_write.apply(store,pid,first,1,script,digest,fields,'保留导演余量','from-plan')
+        self.assertEqual(json.loads((root/'shots.json').read_bytes())['shots'][0]['seconds'], 9)
+        storyboard_write.apply(store,pid,first,1,script,receipt['sha256'],dict(S001={'seconds':'auto'}),
+                               '重新估时','recalculate')
+        self.assertEqual(json.loads((root/'shots.json').read_bytes())['shots'][0]['seconds'], 8)
+        with store.connect(store.path_for(pid), True) as db:
+            db.execute('UPDATE segments SET end=end+1 WHERE id=?', (first,))
+        self.assertIsNone(store.get(pid)['duration_plan'])
 
     def test_old_28_empty_slots_must_go_back_to_direction_before_allocating(self):
         store = self.store

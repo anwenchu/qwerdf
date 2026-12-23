@@ -143,10 +143,11 @@ def validate(root, project, data, shot_ids, scope=None):
         scope={'required_beats':script_beats,'start':0,'end':target}
     selected=copy.deepcopy([shots[i] for i in indexes])
     if project.get('api_seconds'):
-        from .api_timing import validate_group
+        from .api_timing import dynamic, validate_group
         if scope['end'] > target + 1e-6:
             raise ValueError('段落超出全片预剪时间')
-        validate_group(project['api_seconds'], scope, selected)
+        validate_group(project['api_seconds'], scope, selected, dynamic=dynamic(project),
+                       native=project.get('audio_mode', 'native') == 'native')
     selected=check_segment(selected,scope,native=project.get('audio_mode','native')=='native')
     required=scope['required_beats']
     if not required or [x for x in script_beats if x in required]!=required:

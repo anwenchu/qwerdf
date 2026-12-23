@@ -113,6 +113,16 @@ def fetch_official(model=None):
         raise ValueError('价格待核实：无法识别官方模型、计价单位或完整单价，已停止报价') from exc
 
 
+def local_rates(model, resolution):
+    """Read a fresh offline estimate only. Never use an estimate to authorize a charge."""
+    live = _live
+    if is_fresh(VERIFIED_AT):
+        return Decimal(RATES[model][resolution]), IMAGE_INPUT
+    if live and is_fresh(live['verified_at']):
+        return Decimal(live['rates'][model][resolution]), Decimal(live['image_rates'][model])
+    return None
+
+
 def quote(model, resolution, duration, image_count=0):
     global _live
     if isinstance(duration, bool) or isinstance(image_count, bool):

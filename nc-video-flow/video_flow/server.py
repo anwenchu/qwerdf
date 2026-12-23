@@ -88,7 +88,7 @@ class Handler(BaseHTTPRequestHandler):
             from .runtime_settings import set_enabled
             return self.reply(200,set_enabled(s,d.get('enabled')))
         if path == '/api/projects':
-            return self.reply(201, s.create(d.get('name'), d.get('duration'), d.get('aspect'), d.get('budget'),d.get('video_model'),d.get('video_resolution'),api_seconds=d.get('api_seconds')))
+            return self.reply(201, s.create(d.get('name'), d.get('duration'), d.get('aspect'), d.get('budget'),d.get('video_model'),d.get('video_resolution'),api_seconds=d.get('api_seconds'),duration_mode=d.get('duration_mode','fixed')))
         if len(parts) < 4 or parts[:2] != ['api', 'projects']:
             raise FileNotFoundError('接口不存在')
         pid, action = parts[2], parts[3]
@@ -133,7 +133,7 @@ class Handler(BaseHTTPRequestHandler):
                                     'background_visual_review_verified':False,
                                     'background_av_review_verified':False,
                                     'default_video_model':model,'default_video_resolution':resolution,
-                                    'video_models':list(RATES),'video_resolutions':['480p','720p','1080p']})
+                                    'duration_modes':['dynamic','fixed'],'video_models':list(RATES),'video_resolutions':['480p','720p','1080p']})
         if path == '/api/projects':
             return self.reply(200, {'projects': s.catalog()})
         if len(parts) == 3 and parts[:2] == ['api', 'projects']:

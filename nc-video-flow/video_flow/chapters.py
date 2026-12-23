@@ -94,7 +94,7 @@ def prepare(task, project, job):
     titles = ' / '.join(f"第{c['chapter']}章 {c['chapter_title']}" for c in chapters)
     if project.get('api_seconds'):
         from .production_prompt import clip_timing
-        duration = clip_timing(project['api_seconds']) + '按全片预剪连续计时，各章按戏接切，不按原片长度凑整'
+        duration = clip_timing(project['api_seconds'], project.get('duration_mode')) + '按全片预剪连续计时，各章按戏接切，不按原片长度凑整'
     else:
         duration = f"全片 {project['duration']} 秒" if project.get('duration') else '按剧情定时长'
     task.chapter_shared = f"{project.get('name','')}，{project.get('aspect','')}，{duration}。{titles}\n{common}"

@@ -1,5 +1,6 @@
 """An explicitly scoped, one-submission production run; no automatic retakes."""
 import json
+from .api_timing import dynamic
 from .store import Store, Conflict, amount, uid
 
 POLICY = 'single-run-policy'
@@ -16,9 +17,23 @@ def policy(db):
     return data
 
 
+def fixed_spec(project):
+    """The one-use policy locks one duration before individual shots exist."""
+    if dynamic(project):
+        raise Conflict('单次执行仅支持固定时长，不能将动态时长上限作为授权秒数')
+    return {'model':project['video_model'], 'resolution':project['video_resolution'],
+            'duration':project['api_seconds'] or project['duration'], 'aspect':project['aspect']}
+
+
+def matches_project(run, project):
+    return all(run.get(k) == v for k,v in fixed_spec(project).items())
+
+
 def configure(store, project_id, limit):
     limit = str(amount(limit))
     with store.connect(store.path_for(project_id), True) as db:
+        project=db.execute('SELECT * FROM project').fetchone()
+        spec=fixed_spec(project)
         existing = policy(db)
         if existing:
             if existing['limit'] != limit:
@@ -27,13 +42,10 @@ def configure(store, project_id, limit):
             return
         if db.execute("SELECT 1 FROM jobs WHERE kind IN ('video','video_retake')").fetchone():
             raise Conflict('单次执行必须在创建视频任务之前配置')
-        project=db.execute('SELECT * FROM project').fetchone()
         if project['legacy'] or db.execute("SELECT 1 FROM jobs WHERE state IN ('queued','running','submitting','submitted','unknown')").fetchone():
             raise Conflict('旧项目或已经有在途、结果不明的任务，不能切换单次策略')
         store.event(db, 'single_run_policy', {'limit':limit, 'max_submissions':1, 'run_id':uid('run-'),
-                    'script_id':project['script_id'], 'duration':project['api_seconds'] or project['duration'], 'aspect':project['aspect'],
-                    'model':project['video_model'], 'resolution':project['video_resolution'],
-                    'retakes':False}, 'recorded', POLICY)
+                    'script_id':project['script_id'], **spec, 'retakes':False}, 'recorded', POLICY)
         store.touch(db)
         run_id = policy(db)['run_id']
     store._configured_runs.add(run_id)
@@ -51,8 +63,7 @@ def reserve(store, db, job, quote):
     if not isinstance(quote, dict) or not 0 < amount(quote.get('amount')) <= amount(config['limit']):
         raise Conflict('视频报价缺失或超过本次总费用上限')
     project = db.execute('SELECT * FROM project').fetchone()
-    if (any(config.get(k) != project[field] for k,field in (
-            ('model','video_model'), ('resolution','video_resolution'), ('duration','api_seconds' if project['api_seconds'] else 'duration'), ('aspect','aspect')))
+    if (not matches_project(config, project)
             or quote.get('model') != config['model'] or quote.get('resolution') != config['resolution']
             or amount(quote.get('duration')) != config['duration']):
         raise Conflict('单次执行报价与授权规格不符，未预留费用')

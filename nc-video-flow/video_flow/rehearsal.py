@@ -1,5 +1,5 @@
 """Read the current segment as a timed scene, without assuming the actors performed it."""
-from .api_timing import kept_frames, validate_group
+from .api_timing import dynamic, kept_frames, validate_group
 from .av_media import read_json
 from .engine import project_engine_dir
 from .source_edit import frame_rate
@@ -76,9 +76,9 @@ def segment(project, target):
         if [s['id'] for s in chosen] != ids or len(set(ids)) != len(ids):
             raise ValueError('分镜与看板未对齐')
         fixed = project.get('api_seconds')
-        if fixed:
-            validate_group(fixed, target, chosen)
         native = config.get('audio_mode', 'native') == 'native'
+        if fixed:
+            validate_group(fixed, target, chosen, dynamic=dynamic(project), native=native)
         rows, total, kept = zip(*(_shot(s, fps, fixed, native) for s in chosen))
         # The renderer floors each raw window independently, including in the middle of a scene.
         needed = sum(kept) if fixed else round(_seconds(target['end'])*fps) - round(_seconds(target['start'])*fps)

@@ -359,7 +359,7 @@ def progress(db, path, project, snapshot_warning='', *, observed=None):
     single = project['single_run'] if 'single_run' in project else single_run_status(db)
     info = {k: project[k] for k in ('id','version','script_id','state','paused','automation_enabled')}
     if project.get('api_seconds'):
-        info.update(api_seconds=project['api_seconds'], duration=project['duration'])
+        info.update(api_seconds=project['api_seconds'], duration=project['duration'], duration_mode=project.get('duration_mode','fixed'))
     info['single_run'] = single
     info['allowed_actions'] = allowed_actions(db, project)
     info['event_seq'] = db.execute('SELECT COALESCE(MAX(rowid),0) FROM events').fetchone()[0]

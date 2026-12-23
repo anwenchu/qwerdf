@@ -45,7 +45,7 @@ function badge(label,tone='neutral'){return `<span class="badge ${tone}">${e(lab
 
 // Workspace list, project creation and script handoff.
 
-function homeSignature(projects){return JSON.stringify(projects.map(p=>[p.id,p.name,p.paused,p.state,p.api_seconds,p.duration,p.aspect,p.video_resolution,p.updated,p.identity_conflict,p.path,p.release_review]))}
+function homeSignature(projects){return JSON.stringify(projects.map(p=>[p.id,p.name,p.paused,p.state,p.duration_mode,p.api_seconds,p.duration,p.aspect,p.video_resolution,p.updated,p.identity_conflict,p.path,p.release_review]))}
 async function refreshHomeConfig(){
  if(project||modal.open||busy)return;
  const epoch=navigationEpoch,sequence=++refreshSequence;
@@ -63,7 +63,7 @@ function plannedShots(p){
 }
 function projectTime(p){
  if(!p.api_seconds)return p.duration+' 秒';
- const parts=['原片 '+p.api_seconds+' 秒/条'],actual=p.release_review?.timeline_duration;
+ const parts=[p.duration_mode==='dynamic'?'原片动态时长':'原片 '+p.api_seconds+' 秒/条'],actual=p.release_review?.timeline_duration;
  if(plannedShots(p)&&p.duration>0)parts.push('预剪 '+cutSeconds(p.duration)+' 秒');
  else if(Array.isArray(p.shots)&&!p.shots.length&&!actual)parts.push('待分镜估时');
  if(actual>0)parts.push('预览 '+cutSeconds(actual)+' 秒');
@@ -141,7 +141,7 @@ function renderLibrary(updated=false){
   if(p.identity_conflict)return `<article class="conflict-card issue" role="status"><b>已停止执行</b><h3>${e(p.name)}</h3><p>${e(p.state)}</p><p>${e(p.path)}</p>${p.id?'请将备份移出项目根目录，保留原项目。':''}</article>`;
   const subtitle=p.release_review?.cut_label||p.state;
   return `<button type="button" class="project-card" data-id="${e(p.id)}">
-   <span class="thumb">${projectCover(p)}<span class="duration">${p.api_seconds?e(p.api_seconds)+'s/条':e(p.duration)+'s'}</span></span>
+   <span class="thumb">${projectCover(p)}<span class="duration">${p.duration_mode==='dynamic'?'动态':p.api_seconds?e(p.api_seconds)+'s/条':e(p.duration)+'s'}</span></span>
    <span class="project-title" title="${e(p.name)}"><b>${e(p.name)}</b>${subtitle&&subtitle!==projectLabel(p)?`<small>${e(subtitle)}</small>`:''}</span>
    ${badge(projectLabel(p),stateTone(p))}
    <span class="spec">${e(projectTime(p))} · ${e(p.aspect)} · ${e(p.video_resolution)}</span>
@@ -238,19 +238,30 @@ function newProject(){
  const options=(items,selected)=>items.map(m=>`<option ${m===selected?'selected':''}>${e(m)}</option>`).join('');
  showModal(`<div class="panel-title"><h2>新建短剧</h2><button type="button" class="square" data-dismiss aria-label="关闭">${icon('close')}</button></div>
   <label for="name">项目名称</label><input id="name" autofocus autocomplete="off" placeholder="给你的故事起个名字" required>
-  <div class="form-grid"><div><label for="duration">每条原片时长（秒）</label><input id="duration" type="number" value="10" min="1" max="15" step="1" aria-describedby="billing-note" required></div>
+  <div class="form-grid"><div><label for="duration-mode">原片时长</label><select id="duration-mode" aria-describedby="billing-note">
+   <option value="dynamic" selected>动态 · 逐条估时</option><option value="fixed">固定 · 统一秒数</option></select></div>
    <div><label for="aspect">画幅</label><select id="aspect"><option value="9:16">9:16　竖屏</option><option value="16:9">16:9　横屏</option><option value="1:1">1:1　方形</option></select></div></div>
+  <div id="fixed-duration" hidden><label for="duration">每条原片时长（秒）</label><input id="duration" type="number" value="10" min="1" max="15" step="1" aria-describedby="billing-note" required disabled></div>
   <label for="video-model">视频模型</label><select id="video-model">${options(appConfig.video_models,appConfig.default_video_model)}</select>
   <div class="form-grid"><div><label for="video-resolution">视频分辨率</label><select id="video-resolution">${options(appConfig.video_resolutions,appConfig.default_video_resolution)}</select></div>
    <div><label for="budget">重做预算（美元）</label><input id="budget" type="number" min="0" step="0.01" value="10" aria-describedby="billing-note" required></div></div>
-  <p class="muted" id="billing-note">定稿后先按对白和动作设计分镜，再安排原片。一个故事段可含多镜，每镜可单独剪短。图片使用内置 GPT Image。首拍按整条原片单独计费，重做需逐镜确认。</p>
+  <p class="muted" id="billing-note">定稿后先做分镜和纸面预剪。动态模式按对白、动作和剪辑余量逐条确定时长，单条最长 15 秒。图片使用内置 GPT Image。首拍按整条原片单独计费，重做需逐镜确认。</p>
   <button class="text-btn" type="button" id="model-check">检查账号可用模型</button><span class="muted" id="model-check-result" role="status"></span>
   <div class="modal-actions"><button class="button secondary" data-cancel type="button">取消</button><button class="button" data-submit>创建项目</button></div>`,async()=>{
   const input=id=>document.querySelector('#'+id).value.trim();
-  const p=await api('/api/projects',{name:input('name'),api_seconds:input('duration'),aspect:input('aspect'),budget:input('budget'),video_model:input('video-model'),video_resolution:input('video-resolution')});
+  const dynamic=input('duration-mode')==='dynamic';
+  if(dynamic&&!appConfig.duration_modes?.includes('dynamic'))throw Error('当前服务不支持动态时长。请更新本地服务并刷新页面，或改用固定时长。');
+  const timing=dynamic?{duration_mode:'dynamic',api_seconds:15}:{api_seconds:input('duration')};
+  const p=await api('/api/projects',{name:input('name'),...timing,aspect:input('aspect'),budget:input('budget'),video_model:input('video-model'),video_resolution:input('video-resolution')});
   libraryFilter='';
   await openProject(p.id,'script');
  });
+ const mode=modalBody.querySelector('#duration-mode');
+ mode.onchange=()=>{
+  const dynamic=mode.value==='dynamic';
+  modalBody.querySelector('#fixed-duration').hidden=dynamic;
+  modalBody.querySelector('#duration').disabled=dynamic;
+ };
  const name=modalBody.querySelector('#name');
  name.oninput=()=>{
   const value=name.value.trim();

@@ -21,7 +21,9 @@ from video_flow import executor, payment, pricing, single_run
 from video_flow.store import Store, Conflict, DB_NAME
 
 
-class ManagedPaymentTests(unittest.TestCase):
+class _PaymentFixture(unittest.TestCase):
+    single = True
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -41,7 +43,7 @@ class ManagedPaymentTests(unittest.TestCase):
         self.pid = pid = project['id']
         self.owner = ExitStack()
         self.addCleanup(self.owner.close)
-        self.owner.enter_context(owned_service(store, pid))
+        self.owner.enter_context(owned_service(store, pid if self.single else None))
         self.path = Path(project['path'])
         script = store.save_draft(pid, 'B001 合成测试')
         store.confirm_script(pid, script, 'test')
@@ -53,7 +55,8 @@ class ManagedPaymentTests(unittest.TestCase):
         self.tasks = self.production / 'tasks.json'
         self.tasks.write_text('{"takes":[]}')
         to_video(store, pid, segment, strict=True)
-        single_run.configure(store, pid, '1')
+        if self.single:
+            single_run.configure(store, pid, '1')
         self.job_data = {'kind':'video', 'segment_id':segment, 'shot_id':shot, 'request_key':'initial'}
         self.job = store.start_job(pid, self.job_data)
         self.owner.enter_context(isolated_authorization(store))
@@ -83,6 +86,82 @@ class ManagedPaymentTests(unittest.TestCase):
 
     def status(self):
         return next(job for job in self.store.get(self.pid)['jobs'] if job['id']==self.job)
+
+
+class DynamicPaymentTests(_PaymentFixture):
+    single = False
+
+    def setUp(self):
+        super().setUp()
+        with self.store.connect(self.path, True) as db:
+            db.execute("UPDATE project SET duration_mode='dynamic',api_seconds=15")
+        (self.production/'project.json').write_text('{"duration_mode":"dynamic","api_seconds":15,"max_shot_seconds":15}')
+        self.shot = {'id':'S001', 'seconds':12, 'edit':{'in':1,'out':11}, 'first_frame':'frame.png'}
+        self.board(self.shot)
+        self.body['duration'] = 12
+        self.evidence = payment.request_evidence(self.config, self.body, self.fingerprint)
+
+    def board(self, *shots):
+        (self.production / 'shots.json').write_text(json.dumps({'shots':shots}))
+
+    def test_authorization_uses_raw_seconds_and_actual_image_input(self):
+        permit = self.authorize()
+        self.assertEqual(payment.quoted_spec(permit['authorization']['quote']), (self.model,'480p',12,1))
+        self.assertEqual(self.verify(permit)[0], Decimal('1.198'))
+        for shots in ([], [self.shot,self.shot], [dict(self.shot, seconds=13)],
+                      [dict(self.shot, first_frame='')], [dict(self.shot, seconds=11.5)]):
+            self.board(*shots)
+            with self.subTest(shots=shots), self.assertRaises(Conflict):
+                self.verify(permit)
+        self.assertEqual(len(self.store.events(self.pid, 'video_authorization')), 1)
+
+    def test_duration_cap_edit_length_and_wrong_input_cannot_be_quoted(self):
+        job = self.store.begin_video_submission(self.pid, self.job, require_storyboard=False)
+        for seconds, images in ((15,1), (10,1), (12,0)):
+            quote = pricing.quote(self.model, '480p', seconds, images)
+            with self.subTest(seconds=seconds,images=images), self.assertRaisesRegex(Conflict, '原片秒数'):
+                payment.authorize(self.store, self.pid, job, self.evidence, quote)
+        self.assertFalse(self.store.events(self.pid, 'video_authorization'))
+
+    def test_text_request_does_not_add_an_image_fee(self):
+        self.shot.pop('first_frame')
+        self.board(self.shot)
+        self.body.pop('image')
+        self.evidence = payment.request_evidence(self.config, self.body, self.fingerprint)
+        self.assertEqual(self.verify(self.authorize())[0], Decimal('1.188'))
+
+    def test_retry_rechecks_dynamic_spec_before_showing_or_reserving_quote(self):
+        self.store.begin_video_submission(self.pid, self.job, require_storyboard=False)
+        self.store.video_receipt(self.pid, self.job, 'submitted', 'T0', 'remote-0')
+        self.store.update_job(self.pid, self.job, 'failed', detail='fixture')
+        self.tasks.write_text('{"takes":[{"id":"T0","shot_id":"S001","status":"failed","remote_id":"remote-0"}]}')
+        with patch.object(self.store, 'storyboard_review_problem', return_value=''), \
+                patch.object(executor, '_managed_plan', return_value=self.plan()):
+            plan = executor.retry_plan(self.store, self.pid, self.job)
+            self.assertEqual((plan['kind'], plan['duration'], plan['image_count']), ('video_retake',12,1))
+            self.board(dict(self.shot, seconds=13))
+            with self.assertRaisesRegex(Conflict, '重新确认'):
+                executor.retry_plan(self.store, self.pid, self.job)
+            with self.assertRaisesRegex(Conflict, '重新确认'):
+                self.store.start_job(self.pid, dict(plan, request_key='manual', retry_of=self.job,
+                                                    confirmation_source='board'), require_version=True)
+        self.assertFalse(self.store.events(self.pid, 'video_authorization'))
+
+    def test_single_run_never_locks_the_dynamic_cap_as_duration(self):
+        with self.assertRaisesRegex(Conflict, '固定时长'):
+            single_run.configure(self.store, self.pid, '2')
+        self.assertFalse(self.store.events(self.pid, 'single_run_policy'))
+
+
+class ManagedPaymentTests(_PaymentFixture):
+    def test_mode_change_cannot_reopen_or_reserve_a_fixed_policy(self):
+        with self.store.connect(self.path, True) as db:
+            db.execute("UPDATE project SET duration_mode='dynamic',api_seconds=15")
+        with self.assertRaisesRegex(Conflict, '固定时长'):
+            single_run.configure(self.store, self.pid, '1')
+        with self.assertRaisesRegex(Conflict, '固定时长'):
+            self.authorize()
+        self.assertFalse(self.store.events(self.pid, 'single_run_reservation'))
 
     def test_over_limit_blocks_before_reservation_or_transport(self):
         with patch.dict(pricing.RATES[self.model], {'480p':'.10'}), \

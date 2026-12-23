@@ -91,7 +91,11 @@ function projectSpecs(p){
  const media=e(p.aspect)+' <i></i> '+e(p.video_resolution);
  if(!p.api_seconds)return `<div class="project-spec">${e(p.duration)} 秒 <i></i> ${media} <i></i> ${p.segments.length} 段 · ${p.shots.length} 镜</div>`;
  const planned=plannedShots(p),registered=p.shots.filter(s=>s.engine_id).length;
- const count=planned?`${p.segments.length} 个故事段 · 分镜 ${planned} 镜 · 已登记原片计划 ${registered} 条`
+ const estimate=p.duration_plan?.source==='plan'?`计划 ${p.duration_plan.count} 条 · `:'';
+ const raw=p.duration_mode==='dynamic'?
+  `${estimate}原片分镜已登记 ${registered} 条 · 已有视频 ${p.segments.reduce((sum,s)=>sum+(s.media?.videos??segmentCounts(p,s).videos),0)} 条`:
+  `已登记原片计划 ${registered} 条`;
+ const count=planned?`${p.segments.length} 个故事段 · 纸面分镜 ${planned} 镜 · ${raw}`
   :p.shots.length?`${p.segments.length} 段 · 已登记 ${registered} 镜`:'';
  return `<div class="project-spec">${e(projectTime(p))} <i></i> ${media}</div>`+
   (count?`<div class="project-spec">${e(count)}</div>`:'');
@@ -347,6 +351,7 @@ function readBoardState(){
   cursor:chat&&document.activeElement===chat?[chat.selectionStart,chat.selectionEnd]:null,
   id:view.dataset.project,mode:view.dataset.mode,opened,
   options:view.querySelector('.project-options')?.open,olderJobs:view.querySelector('.older-jobs')?.open,
+  planScroll:view.querySelector('.duration-plan[open] .plan-list')?.scrollTop,
   boardLeft:view.querySelector('.board')?.scrollLeft,
   film:film?.getAttribute('src'),time:film?.currentTime,
   reviewFolds:Array.from(view.querySelectorAll('.review-tools details[open]'),node=>node.querySelector('summary')?.textContent)
@@ -369,6 +374,11 @@ function restoreBoardState(p,state){
   if(input&&state.cursor){input.focus({preventScroll:true});input.setSelectionRange(...state.cursor)}
  }
  if(state.options)view.querySelector('.project-options').open=true;
+ const planList=view.querySelector('.plan-list');
+ if(planList&&state.planScroll!=null){
+  planList.closest('details').open=true;
+  planList.scrollTop=state.planScroll;
+ }
  const older=view.querySelector('.older-jobs');
  if(older&&state.olderJobs)older.open=true;
  for(const group of view.querySelectorAll('.chapter-group')){

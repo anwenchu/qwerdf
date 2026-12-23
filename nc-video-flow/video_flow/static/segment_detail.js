@@ -48,7 +48,7 @@ function renderVisualObservations(p,s){
  entries.map(x=>`<details class="history-group"><summary>${e(shotName(x.shot_id))} · ${x.candidate?'候选 '+e(x.candidate.candidate_id):'已绑定首帧'} · 段落版本 ${e(x.version)}${x.version!==s.version||x.script_id!==s.script_id?' · 历史版本':''} · ${e(observationContext(x))} · ${e(date(x.created))}</summary>${observationImage(p,x)}${observationCheck(x)}${observationChecks(x)}<p><b>观察</b><br>${e(x.observations.join('\n'))}</p><p><b>无法确定</b><br>${e(x.uncertainties.join('\n')||'未记录')}</p></details>`).join('');
  wireObservationChecks(panel,p);
 }
-function detailSignature(p,s){return JSON.stringify([s.version,s.script_id,s.chapter,s.chapter_title,s.storyboard_review_stale,s.storyboard_review_reason,p.storyboard_content_signature,assetPresenceSignature(p,s.id),p.shots.filter(x=>x.segment_id===s.id),p.events.filter(x=>x.kind==='storyboard_write').map(x=>[x.id,x.state,x.updated])])}
+function detailSignature(p,s){return JSON.stringify([s.version,s.script_id,s.chapter,s.chapter_title,s.storyboard_review_stale,s.storyboard_review_reason,p.storyboard_content_signature,p.duration_mode,p.api_seconds,segmentDurationPlan(p,s),assetPresenceSignature(p,s.id),p.shots.filter(x=>x.segment_id===s.id),p.events.filter(x=>x.kind==='storyboard_write').map(x=>[x.id,x.state,x.updated])])}
 function scriptExcerpt(text,title){if(!text)return '';const beat=(title||'').match(/B[0-9]+/);if(!beat)return '';const lines=text.split('\n');const start=lines.findIndex(x=>new RegExp('^#{1,3}\\s*'+beat[0]+'(?:\\s|$)').test(x));if(start<0)return '';let end=lines.findIndex((x,i)=>i>start&&/^#{1,3}\s*B[0-9]+(?:\s|$)/.test(x));return lines.slice(start,end<0?undefined:end).join('\n')}
 function readableDialogue(dialogue,names={}){
  if(!Array.isArray(dialogue))return typeof dialogue==='string'?dialogue:'';
@@ -118,6 +118,7 @@ function mediaGroups(assets,shots,p,s,visible=true){
 
 function segmentHeaderHTML(p,s){
  const siblings=[...p.segments].sort((a,b)=>a.position-b.position),i=siblings.findIndex(x=>x.id===s.id);
+ const plan=segmentDurationPlan(p,s);
  const jump=(item,title,arrow)=>`<button class="button secondary" type="button" title="${title}" aria-label="${title}" ${item?'data-segment-go="'+e(item.id)+'"':'disabled'}>${icon(arrow,16)}</button>`;
  return `<div class="sd-nav">
    <button class="back" id="backproj">${icon('arrow-left',16)} 返回项目</button>
@@ -126,7 +127,7 @@ function segmentHeaderHTML(p,s){
   </div>
   <div class="sd-title">
    ${hasChapters(p)?`<div class="sd-chapter">${e(chapterLabel(s))}</div>`:''}
-   <div class="sd-meta">段落 ${e(String(s.position).padStart(2,'0'))}<span>${e(segmentTime(p,s))}</span><span id="segment-version">版本 ${e(s.version)}</span></div>
+   <div class="sd-meta">段落 ${e(String(s.position).padStart(2,'0'))}<span>${e(segmentTime(p,s))}</span>${plan?`<span>${e(planTiming(plan))}</span>`:''}<span id="segment-version">版本 ${e(s.version)}</span></div>
    <h1>${e(s.title)}</h1>
   </div>
   <div class="sd-status" role="status"><span id="segment-stage">${e(s.stage)} · ${e(segmentStatus(p,s))}</span>
@@ -178,7 +179,7 @@ function shotsHTML(p,s,shots,active){
    return `<button type="button" data-shot="${e(x.id)}" aria-pressed="${x.id===active?.id}">
     <span class="sd-thumb">${image?`<img loading="lazy" src="${e(assetURL(image,p.id))}" alt="">`:icon('image',18)}</span>
     <span class="sd-shot-label"><b>${e(detailShotName(x))}</b><span>${e(x.title)}</span><small class="shot-state" data-tone="${e(summaries[i].tone)}">${e(summaries[i].label)}</small></span>
-   </button>`}).join(''):'<p class="muted">'+(s.paper_shots?.length?'待登记原片计划':'尚无镜头')+'</p>'}</div></div>`;
+   </button>`}).join(''):'<p class="muted">'+(segmentDurationPlan(p,s)?'已规划时长，尚未登记原片分镜':s.paper_shots?.length?'待登记原片计划':'尚无镜头')+'</p>'}</div></div>`;
 }
 
 function segmentScriptHTML(p,s){
@@ -241,10 +242,13 @@ function paperShotsHTML(s){
  return `<div class="panel-title"><h2>本段纸面分镜</h2></div><dl class="sd-fields">${rows}</dl>`;
 }
 function shotCutText(p,d){
- const start=d.edit?.in??0,end=d.edit?.out??(start===0?d.seconds:null);
- if(d.seconds!==p.api_seconds||!Number.isFinite(start)||!Number.isFinite(end)||start<0||start>=end||end>d.seconds)
+ const dynamic=p.duration_mode==='dynamic';
+ const start=dynamic?d.edit?.in:d.edit?.in??0,end=dynamic?d.edit?.out:d.edit?.out??(start===0?d.seconds:null);
+ const valid=dynamic?Number.isInteger(d.seconds)&&d.seconds>=3&&d.seconds<=p.api_seconds:d.seconds===p.api_seconds;
+ if(!valid||!Number.isFinite(start)||!Number.isFinite(end)||start<0||start>=end||end>d.seconds)
   return '原片时长或剪点待核对';
- return `原片 ${d.seconds} 秒 · 预剪 ${cutSeconds(start)}–${cutSeconds(end)} 秒 · 剪入 ${cutSeconds(end-start)} 秒`;
+ const handles=dynamic?` · 片头余量 ${cutSeconds(start)} 秒 · 片尾余量 ${cutSeconds(d.seconds-end)} 秒`:'';
+ return `原片 ${d.seconds} 秒 · 预剪 ${cutSeconds(start)}–${cutSeconds(end)} 秒 · 剪入 ${cutSeconds(end-start)} 秒${handles}`;
 }
 async function loadDetailShot(p,shot){
  const body=document.querySelector('#sd-plan');
@@ -397,8 +401,9 @@ function openSegment(id,preferredShot=null,tab='media'){
  const selected=shots.find(x=>x.id===preferredShot)||shots[0];
  const assets=detailMedia(p,s,selected);
  const order=[['media','图片与视频'],['plan','分镜与对白'],['reviews','审查记录'],['script','本段剧本'],['observations','首帧观察'],['activity','工作记录']];
- const paper=paperShotsHTML(s);
- if(!selected&&['media','plan'].includes(tab)&&!assets.length)tab=paper?'plan':'script';
+ const paper=paperShotsHTML(s),plan=segmentDurationPlan(p,s);
+ const timing=plan?`<div class="sd-timing"><h2>本段原片计划</h2>${planRowsHTML(p,plan)}</div>`:'';
+ if(!selected&&['media','plan'].includes(tab)&&!assets.length)tab=paper||timing?'plan':'script';
  const group=['media','plan','reviews'].includes(tab);
  const reviews=detailReviews(p,s,selected);
  const prev=view.querySelector?.('.sd-page'),same=prev?.dataset?.segment===s.id;
@@ -415,7 +420,8 @@ function openSegment(id,preferredShot=null,tab='media'){
     ${selected?`<div class="sd-current" aria-live="polite"><b>${e(detailShotName(selected))}</b><strong>${e(selected.title)}</strong></div>
        <p class="muted" id="sd-active-status">${activeShotStatus(p,selected)}</p>`:''}
     <div id="segment-media" data-sd-view="media" data-signature="${e(detailMediaKey(s,assets))}" ${tab==='media'?'':'hidden'}>${mediaGroups(assets,selected?[selected]:[],p,s,tab==='media')}</div>
-    <div id="sd-plan" data-sd-view="plan" ${tab==='plan'?'':'hidden'}>${selected?'':paper||'尚无镜头'}</div>
+    <div id="sd-plan" data-sd-view="plan" ${tab==='plan'?'':'hidden'}>${selected?'':(timing+paper)||'尚无镜头'}</div>
+    ${selected&&timing?`<details data-sd-view="plan" class="sd-fold" ${tab==='plan'?'':'hidden'}><summary>查看本段全部原片时长及余量</summary>${timing}</details>`:''}
     ${selected&&paper?`<details data-sd-view="plan" class="sd-fold" ${tab==='plan'?'':'hidden'}><summary>查看本段纸面分镜和剪点</summary>${paper}</details>`:''}
     <div id="sd-reviews" data-sd-view="reviews" data-signature="${e(detailReviewKey(p,s,selected))}" ${tab==='reviews'?'':'hidden'}>${reviews}</div>
    </section>

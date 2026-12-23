@@ -438,6 +438,27 @@ dialog::backdrop{background:#07080bd1;backdrop-filter:blur(6px)}
  .library .spot-actions .button {padding-inline:10px}
 }
 
+/* Planned source clips, shared by the overview and the segment inspector. */
+.duration-plan{margin-bottom:20px;border:1px solid var(--line);border-radius:13px;background:var(--surface);font-variant-numeric:tabular-nums}
+.duration-plan>summary{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:6px 10px;list-style:none;padding:14px 18px;border-radius:12px;font-size:13px;color:var(--muted)}
+.duration-plan>summary::-webkit-details-marker{display:none}
+.duration-plan>summary:hover{background:var(--raised)}
+.duration-plan>summary>span{display:flex;flex-wrap:wrap;gap:4px 16px;align-items:baseline}
+.duration-plan>summary b{font-size:15px;color:var(--text)}
+.duration-plan>summary strong{color:var(--accent)}
+.duration-plan>summary>.ui-icon{grid-area:1/2/3}
+.duration-plan[open]>summary>.ui-icon{transform:rotate(180deg)}
+.plan-list{border-top:1px solid var(--line);padding:14px 18px;overflow-wrap:anywhere;max-height:50vh;overflow:auto}
+.plan-list section{margin-top:16px}
+.plan-list .text-btn{text-align:left;font-size:14px;margin-right:12px}
+.clip-plan{list-style:none;padding:0;margin-top:6px;font-size:13px}
+.clip-plan li{border-top:1px solid var(--line);padding:10px 0;display:grid;gap:3px}
+.clip-plan b{margin-right:6px}
+.clip-plan span{font-variant-numeric:tabular-nums;color:var(--muted)}
+.clip-plan li>p{color:var(--muted);font-size:13px;line-height:1.6}
+.sd-timing{margin-bottom:18px;color:var(--text)}
+.sd-timing h2{font-size:16px}
+
 /* Segment overview, gallery and rollback */
 .segments-title,.segment-open,.segment-foot,.segment-foot>span,.segment-foot summary,.segment-rollback,.segment-warnings summary,.column-head{display:flex;align-items:center}
 .segments-title,.column-head{justify-content:space-between}
@@ -612,7 +633,7 @@ dialog::backdrop{background:#07080bd1;backdrop-filter:blur(6px)}
 .sd-title{margin:11px 0 6px}
 .sd-chapter{font-size:13px;color:var(--accent);margin-bottom:6px;overflow-wrap:anywhere}
 .sd-title h1{font-size:clamp(21px,2vw,28px);line-height:1.36;margin:4px 0 0;letter-spacing:0}
-.sd-meta{gap:12px;font-size:12px}
+.sd-meta{gap:4px 12px;flex-wrap:wrap;font-size:12px}
 .sd-status{flex-wrap:wrap;row-gap:4px;line-height:1.65}
 #segment-stage{color:var(--accent)}
 .sd-issue,.sd-page #detail-update{margin-top:12px}

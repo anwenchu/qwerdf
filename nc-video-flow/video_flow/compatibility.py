@@ -6,7 +6,7 @@ from pathlib import Path
 WORKBENCH_PROTOCOL = 4
 REQUIRED = {'auto_flow', 'preview_job_id', 'cut_manifest_v2', 'explicit_takes', 'trimmed_placeholders', 'verified_delivery',
             'isolated_permit_v1', 'confirmed_retake_v1', 'pair_timeline_review_v1', 'lean_production_v1',
-            'creative_rehearsal_v2', 'source_cut_v1', 'film_review_v1'}
+            'creative_rehearsal_v2', 'source_cut_v1', 'film_review_v1', 'dynamic_duration_v1'}
 ENTRYPOINTS = ('auto_flow.py', 'edit.py', 'workflow.py', 'video.py', 'review.py', 'audience.py', 'rehearsal.py', 'source_cut.py', 'film_story.py')
 
 

@@ -59,6 +59,7 @@ def main():
     guide = sub.add_parser('guide', help='离线查看某个制作阶段的操作说明')
     guide.add_argument('project')
     guide.add_argument('--stage', choices=STAGES, required=True)
+    guide.add_argument('--duration-mode', choices=('dynamic', 'fixed'), default='fixed')
     guide.add_argument('--api-seconds', type=int, choices=range(1,16), help='项目单条原片秒数，仅用于离线说明')
     sub.add_parser('list')
     baseline=sub.add_parser('hold-baseline');baseline.add_argument('project')
@@ -161,7 +162,7 @@ def main():
     if a.project_dir: os.environ['VIDEO_FLOW_PROJECT_PATH'] = a.project_dir
     if a.command=='guide':
         from .production_prompt import guide as stage_guide
-        print(stage_guide(a.project, a.stage, api_seconds=a.api_seconds))
+        print(stage_guide(a.project, a.stage, api_seconds=a.api_seconds, duration_mode=a.duration_mode))
         return
     if a.command=='list': result=call('/projects',port=a.port)
     elif a.command=='hold-baseline': result=call(root+'/hold-baseline',{},a.port)

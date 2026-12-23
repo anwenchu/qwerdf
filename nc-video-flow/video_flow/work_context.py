@@ -143,6 +143,10 @@ def read(store, project_id, segment_id=None):
             if matches(plan, p, segments):
                 window = {s['id'] for s in focus}
                 p['paper_cut'] = [s for s in plan['segments'] if s['id'] in window]
+                from .duration_plan import saved
+                allocation = saved(db, p, segments, plan)
+                if allocation:
+                    p['duration_plan'] = [s for s in allocation['segments'] if s['id'] in window]
         for segment in focus:
             sid=segment['id']
             p['shots'].extend(dict(s) for s in db.execute(

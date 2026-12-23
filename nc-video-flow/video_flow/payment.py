@@ -13,9 +13,9 @@ import subprocess
 from decimal import Decimal
 from pathlib import Path
 
-from . import pricing
+from . import api_timing, pricing
 from .engine import engine_lock, environment, project_engine_dir
-from .single_run import RESERVATION, policy
+from .single_run import RESERVATION, matches_project, policy
 from .store import Conflict, amount, now, uid
 
 TARGET = {
@@ -55,6 +55,28 @@ def quoted_spec(quote):
             pricing.normalize_image_count(quote['image_count']))
 
 
+def check_shot_quote(project, path, engine_id, quote):
+    """Bind the fee to the current source clip, never its edit window or the project cap."""
+    if not api_timing.dynamic(project):
+        if project['api_seconds'] and quoted_spec(quote)[2] != project['api_seconds']:
+            raise Conflict('视频请求时长与项目单次 API 设置不一致')
+        return
+    try:
+        root = project_engine_dir(dict(project, path=path))
+        matches = [s for s in _records(root, 'shots.json', 'shots') if s.get('id') == engine_id]
+        if not engine_id or len(matches) != 1:
+            raise Conflict('无法定位唯一的原片时长，请核对镜头编号')
+        shot = matches[0]
+        api_timing.validate_shot(project['api_seconds'], shot, dynamic=True, native=api_timing.native_audio(root))
+        expected = (project['video_model'], project['video_resolution'], shot['seconds'], int(bool(shot.get('first_frame'))))
+        if quoted_spec(quote) != expected:
+            raise Conflict(f'{engine_id} 报价与当前原片秒数、首帧输入或视频规格不符，请刷新后重新确认')
+    except Conflict:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, ArithmeticError) as exc:
+        raise Conflict(f'{engine_id} 原片时长或报价无法核对') from exc
+
+
 def _record(db, job_id):
     row = db.execute("SELECT payload FROM events WHERE id=? AND kind=? AND state='recorded'",
                      ('video-authorization-' + job_id, EVENT)).fetchone()
@@ -79,9 +101,9 @@ def _manifest(db, job_id, engine_id, evidence, quote, issued_at, issuer):
         raise Conflict('没有可提交的视频任务')
     from .video_policy import check_kind
     check_kind(db,job['shot_id'],job['kind'],job['issue_key'],job_id)
+    path=Path(db.execute('PRAGMA database_list').fetchone()['file']).parent
     if job['kind']=='video':
         from . import action_match
-        path=Path(db.execute('PRAGMA database_list').fetchone()['file']).parent
         action_match.check(db,path,project,job['shot_id'],job_id=job_id)
     from .retake import verify
     confirmation = verify(db,job)
@@ -95,8 +117,7 @@ def _manifest(db, job_id, engine_id, evidence, quote, issued_at, issuer):
     if not all(re.fullmatch('[0-9a-f]{64}', evidence[k])
                for k in ('body_sha256', 'provider_sha256', 'input_sha256')):
         raise Conflict('视频请求缺少输入摘要')
-    if project['api_seconds'] and quoted_spec(quote)[2] != project['api_seconds']:
-        raise Conflict('视频请求时长与项目单次 API 设置不一致')
+    check_shot_quote(project, path, engine_id, quote)
     if (quote['source'] != pricing.SOURCE or not pricing.is_fresh(quote['verified_at'])
             or quoted_spec(quote)[:2] != (project['video_model'], project['video_resolution'])):
         raise Conflict('视频报价来源、日期或项目规格无效')
@@ -114,9 +135,7 @@ def _manifest(db, job_id, engine_id, evidence, quote, issued_at, issuer):
         from .run_control import terminal
         if (terminal(db) or job['script_id'] != project['script_id'] or run.get('duration') != quoted_spec(quote)[2]
                 or run.get('aspect') != evidence.get('aspect_ratio')
-                or any(run.get(key) != project[field]
-                       for key, field in (('model','video_model'), ('resolution','video_resolution'),
-                                          ('aspect','aspect'), ('duration','api_seconds' if project['api_seconds'] else 'duration')))):
+                or not matches_project(run, project)):
             raise Conflict('单次运行已结束或原授权规格缺失、已变化')
         reservation = db.execute("SELECT payload FROM events WHERE id=? AND kind='single_run_reservation' AND state='reserved'",
                                  (RESERVATION,)).fetchone()
@@ -505,8 +524,7 @@ def delivery_receipt(db, job_id):
         if (manifest['run_id'] != run['run_id'] or manifest['single_run_limit'] != run['limit']
                 or manifest['project_script_id'] != project['script_id'] or job['script_id'] != project['script_id']
                 or manifest['evidence']['aspect_ratio'] != run['aspect'] or manifest['target'] != TARGET
-                or any(run[key] != project[field] for key,field in
-                       (('model','video_model'),('resolution','video_resolution'),('aspect','aspect'),('duration','api_seconds' if project['api_seconds'] else 'duration')))
+                or not matches_project(run, project)
                 or quoted_spec(quote) != quoted_spec(reserved)
                 or quoted_spec(quote)[:3] != (run['model'],run['resolution'],run['duration'])):
             return None

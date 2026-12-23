@@ -110,7 +110,7 @@ class Discussion:
                     messages.extend([dict(role='user', content=turn['message']),
                                      dict(role='assistant', content=turn['reply'])])
             messages.append(dict(role='user', content=message))
-            spec = {k: project.get(k) for k in ('name', 'aspect', 'duration', 'api_seconds')}
+            spec = {k: project.get(k) for k in ('name', 'aspect', 'duration', 'api_seconds', 'duration_mode')}
             cancel = threading.Event()
             self.active[pid] = (rid, cancel)
             worker = threading.Thread(target=self._respond, daemon=True,

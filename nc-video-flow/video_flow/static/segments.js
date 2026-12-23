@@ -261,8 +261,61 @@ function segmentTime(p,s){
  if(!plannedShots(p)&&!p.shots.length)return '待分镜估时';
  return (plannedShots(p)?'预剪 ':'原计划 ')+cutSeconds(s.start)+'–'+cutSeconds(s.end)+' 秒';
 }
+function segmentDurationPlan(p,s){
+ return p.duration_plan?.segments.find(row=>row.id===s.id);
+}
+function planEstimate(plan){
+ return plan.estimated_cost==null?'待核价':'首拍约 $'+plan.estimated_cost;
+}
+function planTiming(plan){
+ return `原片计划 ${plan.count} 条 · ${cutSeconds(plan.total_seconds)} 秒 · ${planEstimate(plan)}`;
+}
+function planRowsHTML(p,plan){
+ return `<ol class="clip-plan">${plan.clips.map(clip=>`<li>
+  <div><b>${e(clip.id)}</b> ${e(clip.paper_range)} ${e(clip.title)}</div>
+  <span>${e(shotCutText(p,clip))}</span>
+  ${clip.reason?`<p>${e(clip.reason)}</p>`:''}
+ </li>`).join('')}</ol>`;
+}
+function durationPlanHTML(p){
+ const plan=p.duration_plan;
+ if(!plan)return p.duration_mode==='dynamic'&&plannedShots(p)?
+  '<p class="segment-hint">待规划原片时长。逐条确定剪点和余量后显示首拍估价。</p>':'';
+ const partial=plan.segments.length<p.segments.length;
+ const basis=plan.source==='plan'?'规划稿':'按已登记分镜';
+ const lengths=plan.segments.flatMap(row=>row.clips.map(clip=>clip.seconds));
+ const min=Math.min(...lengths),max=Math.max(...lengths);
+ const range=min<max?` · 每条 ${min}–${max} 秒`:'';
+ const groups=p.segments.map(s=>{
+  const row=segmentDurationPlan(p,s);
+  if(!row)return '';
+  return `<section><button class="text-btn" type="button" data-open-plan="${e(s.id)}">
+   ${e(String(s.position).padStart(2,'0'))} · ${e(s.title)} ${icon('chevron-right',14)}</button>
+   <span class="muted">${e(planTiming(row))}</span>${planRowsHTML(p,row)}</section>`;
+ }).join('');
+ const delta=!partial&&plan.baseline_cost!=null&&plan.estimated_cost!=null?
+  Math.round(Number(plan.baseline_cost)*100)-Math.round(Number(plan.estimated_cost)*100):0;
+ const change=delta?`<strong>预计${delta>0?'节省':'增加'} $${(Math.abs(delta)/100).toFixed(2)}</strong>`:'';
+ const baseline=!partial&&plan.baseline_seconds!=null?
+  `<span>原方案 ${cutSeconds(plan.baseline_seconds)} 秒${plan.baseline_cost==null?'':' · $'+e(plan.baseline_cost)}</span>`:'';
+ return `<details class="duration-plan">
+  <summary>
+   <span><b>${partial?'部分原片计划':'原片计划'} · ${e(plan.count)} 条</b>
+    <span>${basis}${partial?` · ${plan.segments.length}/${p.segments.length} 段`:''}${range}</span>
+    <b>${e(planEstimate(plan))}</b>${change}</span>
+   <span><span>计划生成 ${cutSeconds(plan.total_seconds)} 秒</span><span>剪入 ${cutSeconds(plan.kept_seconds)} 秒</span>
+    <span>剪辑余量 ${cutSeconds(plan.total_seconds-plan.kept_seconds)} 秒</span>${baseline}</span>
+   ${icon('chevron-down',17)}
+  </summary>
+  <div class="plan-list" tabindex="0" role="region" aria-label="逐条时长与剪点">
+   <p class="muted">首拍按原片完整时长和每条 1 张输入首帧估算，不含重做。每条的剪点从该条起点计算。</p>${groups}
+  </div>
+ </details>`;
+}
 function segmentCard(p,s,compact=false,counts=segmentCounts(p,s)){
  const {shots,frames,videos,jobs}=counts;
+ const plan=segmentDurationPlan(p,s),target=shots.length||plan?.count||0;
+ const timing=plan?planTiming(plan):p.duration_mode==='dynamic'?'待规划原片时长':p.api_seconds?'原片计划 '+shots.length+' 条':shots.length+' 个镜头';
  const chapter=compact&&hasChapters(p)&&s.chapter?'第 '+s.chapter+' 章':'';
  const old=kind=>shots.filter(x=>p.assets.some(a=>a.shot_id===x.id&&a.kind===kind&&['needs_review','historical'].includes(a.state))).length;
  const historic=!p.legacy&&p.engine_dir==='.'?` · 待核对旧首帧 ${old('image')} · 旧视频 ${old('video')}`:'';
@@ -277,7 +330,7 @@ function segmentCard(p,s,compact=false,counts=segmentCounts(p,s)){
   <button type="button" class="segment-open" data-open-segment="${e(s.id)}">
    <span class="segment-index">${number}</span>
    <span class="segment-name"><b>${e(s.title||'第 '+number+' 段')}</b>
-    <small>${chapter?e(chapter)+' · ':''}${e(segmentTime(p,s))}　·　${p.api_seconds?'原片计划 '+shots.length+' 条':shots.length+' 个镜头'}</small></span>
+    <small>${chapter?e(chapter)+' · ':''}${e(segmentTime(p,s))} · ${e(timing)}</small></span>
    <span class="segment-state ${s.status==='blocked'?'bad':''}" title="${e(status)}">${e(!compact&&s.status==='待检查'&&status==='待检查'?s.stage+'待检查':status)}</span>${icon('chevron-right',18)}
   </button>
   ${compact?'':segmentSteps(s)}
@@ -285,11 +338,11 @@ function segmentCard(p,s,compact=false,counts=segmentCounts(p,s)){
   ${warn.length?`<details class="segment-warnings"><summary>${icon('alert',16)} <span>${e(compact?'查看问题':warningTitle)}</span> ${icon('chevron-down',14)}</summary>${warn.map(w=>`<p>${e(w)}</p>`).join('')}</details>`:''}
   ${compact?'':shotGallery(p,s,shots)}
   <div class="segment-foot">
-   <span>${icon('image',15)} ${p.legacy?'历史首帧':'首帧'} ${e(frames)}/${shots.length}</span>
-   <span>${icon('video',16)} ${p.legacy?'历史视频':'视频'} ${e(videos)}/${shots.length}</span>
+   <span>${icon('image',15)} ${p.legacy?'历史首帧':'首帧'} ${e(frames)}/${e(target)}</span>
+   <span>${icon('video',16)} ${p.legacy?'历史视频':'视频'} ${e(videos)}/${e(target)}</span>
    ${control}
    <details><summary>制作明细 ${icon('chevron-down',13)}</summary>
-    <p>${e(status)} · 已登记首帧候选 ${currentFrameCandidateCount(p,s)}/${shots.length} · ${s.media?.registered_images!=null?`已登记镜头图 ${e(s.media.registered_images)}/${shots.length} · `:''}已绑定首帧 ${e(frames)}/${shots.length}${s.media?.reviewed_images!=null?` · 已审首帧 ${e(s.media.reviewed_images)}/${shots.length} · ${e(s.media.generation_check)}`:''} · ${p.legacy?'历史视频':'视频'} ${e(videos)}/${shots.length}${historic}</p>
+    ${plan&&!shots.length?'<p>本段已规划时长，尚未登记原片分镜。</p>':`<p>${e(status)} · 已登记首帧候选 ${currentFrameCandidateCount(p,s)}/${shots.length} · ${s.media?.registered_images!=null?`已登记镜头图 ${e(s.media.registered_images)}/${shots.length} · `:''}已绑定首帧 ${e(frames)}/${shots.length}${s.media?.reviewed_images!=null?` · 已审首帧 ${e(s.media.reviewed_images)}/${shots.length} · ${e(s.media.generation_check)}`:''} · ${p.legacy?'历史视频':'视频'} ${e(videos)}/${shots.length}${historic}</p>`}
    </details>
   </div>
  </article>`;
@@ -306,7 +359,7 @@ function chapterGroup(p,segments){
  const active=new Set();
  const cards=segments.map(s=>{
   const counts=segmentCounts(p,s),{jobs}=counts;
-  shots+=counts.shots.length;frames+=counts.frames;videos+=counts.videos;
+  shots+=counts.shots.length||segmentDurationPlan(p,s)?.count||0;frames+=counts.frames;videos+=counts.videos;
   if(['剪辑','完成'].includes(s.stage))editing++;
   const reviews=counts.shots.filter(x=>shotReview(p,x)).map(x=>shotSummary(p,x).tone);
   if(s.status==='blocked'||s.media?.missing||reviews.includes('bad')||jobs.some(j=>j.state==='failed'))blocked++;
@@ -366,7 +419,7 @@ function segmentBoardHTML(p){
    ${matches.map(s=>segmentCard(p,s,true)).join('')}
   </div>`;
  }).join('')}</div>`:multi?groups.map(group=>chapterGroup(p,group)).join(''):p.segments.map(s=>segmentCard(p,s)).join('');
- return head+(hint?`<p class="segment-hint">${e(hint)}</p>`:'')+content;
+ return durationPlanHTML(p)+head+(hint?`<p class="segment-hint">${e(hint)}</p>`:'')+content;
 }
 
 function locateSegment(id){
@@ -388,6 +441,7 @@ function wireSegmentCards(p){
  });
  document.querySelectorAll('[data-open-shot]').forEach(button=>button.onclick=()=>openSegment(button.dataset.segment,button.dataset.openShot));
  document.querySelectorAll('[data-open-segment]').forEach(button=>button.onclick=()=>openSegment(button.dataset.openSegment));
+ document.querySelectorAll('[data-open-plan]').forEach(button=>button.onclick=()=>openSegment(button.dataset.openPlan,null,'plan'));
  document.querySelectorAll('[data-rollback]').forEach(select=>select.onchange=chooseRollback);
  const columns=document.querySelectorAll('.column[data-stage]');
  let dragged=null;

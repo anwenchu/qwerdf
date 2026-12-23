@@ -72,7 +72,6 @@ def _frame(seconds,fps):
 def validate_cut(db, project, config, board, clips=None, *, rendered=False):
     """Validate the story timeline, then check each cut against its own planned frame count."""
     from .api_timing import kept_frames, validate_board
-    seconds = project['api_seconds']
     validate_board(db, project, config, None, board)
     fps = frame_rate(config.get('fps'))
     shots = board['shots']
@@ -82,6 +81,7 @@ def validate_cut(db, project, config, board, clips=None, *, rendered=False):
     for index, shot in enumerate(shots):
         # The renderer floors each individual window, not their sum. A retimed
         # source decision may shift a window, never borrow frames from another shot.
+        seconds = shot['seconds']
         frames = kept_frames(shot, fps)
         if clips is None:
             continue

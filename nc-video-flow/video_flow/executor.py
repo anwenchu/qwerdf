@@ -655,6 +655,8 @@ def retry_plan(store, project_id, job_id):
         plan_id = _retry_id(project,job_id,intent,kind,body,pricing,basis,previous)
     except (OSError,ValueError,TypeError,KeyError,ArithmeticError,subprocess.TimeoutExpired) as exc:
         raise Conflict('无法核对视频规格或官方价格，不能重试') from exc
+    from .payment import check_shot_quote
+    check_shot_quote(project,path,shot['engine_id'],pricing)
     return {**intent,'plan_id':plan_id,'engine_id':shot['engine_id'],'asset':basis,'previous_job':previous,
             'model':body['model'],'resolution':body['resolution'],'duration':body['duration'],
             'image_count':int(bool(body.get('image'))),'pricing':pricing,'automatic':False}
