@@ -35,7 +35,8 @@ def creative_ready(db, root, script_id):
     """Only a completed handoff for this script may seed the first batch of sources."""
     from .creative_write import digest
     row = db.execute("""SELECT json_extract(payload,'$.after_sha256') FROM events
-                        WHERE kind='creative_write' AND state='completed'
+                        WHERE kind='creative_write' AND state='completed' AND json_valid(payload)
+                        AND COALESCE(json_extract(payload,'$.target'),'creative.json')='creative.json'
                         AND json_extract(payload,'$.script_id')=? ORDER BY rowid DESC LIMIT 1""",
                      (script_id,)).fetchone()
     file = root / 'creative.json'
