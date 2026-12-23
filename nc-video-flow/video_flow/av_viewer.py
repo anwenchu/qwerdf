@@ -133,7 +133,8 @@ def _clip(item,i):
         start,end=line.get('start'),line.get('end')
         timing=''
         if start is not None and end is not None and a <= start < end <= b:
-            timing=_play(*_range(start,end),_clock(start)+' – '+_clock(end))
+            source={'planned':'计划时段','marked':'剪辑标注'}.get(line.get('timing_source'),'回听')
+            timing=_play(*_range(start,end),source+' '+_clock(start)+' – '+_clock(end))
         cue=line.get('mouth_cue')
         if cue and delivery=='画内':
             lo,hi=_range(cue['replay_start'],cue['replay_end'])
@@ -142,12 +143,13 @@ def _clip(item,i):
         lines.append(f'<li><div><strong>{_text(line.get("speaker") or "说话人待核实")}</strong>'
                      f'<small>{delivery}</small>{timing}</div><p>{_text(line.get("text"))}</p></li>')
     dialogue='<ul class="lines">'+''.join(lines)+'</ul>' if lines else '<p class="muted">本镜没有登记计划台词。</p>'
+    replays=''.join(_play(*_range(w['start'],w['end']),_text(w['label'])) for w in item.get('replays',[]))
     transcript=_text(item.get('transcript') or '暂无转写，需听原声核对。')
     mouth=_text(item.get('mouth_note') or '尚无口型观察记录。')
     return f'''<article id="shot-{i}" class="card">
       <header><h3><small>镜头 {i:02d}</small>{_text(item.get('shot'))}</h3>{_badge(item)}</header>
       <div class="row">{_jump(a)}<time>至 {_clock(b)}</time>{_play(a,b,'播放本镜')}</div>
-      <h4>计划台词</h4>{dialogue}
+      {replays}<h4>计划台词</h4>{dialogue}
       <dl><dt>自动转写</dt><dd>{transcript}</dd><dt>口型观察</dt><dd>{mouth}</dd></dl>
       <h4>问题与建议</h4>{_issues(item)}
     </article>'''
@@ -158,7 +160,7 @@ def _cut(item,i):
     t=_seconds(item['time'])
     if not a<=t<=b:raise ValueError('切点不在复播范围内')
     intervals=[]
-    for field,label in [('pause_seconds','计划间隔'),('asr_gap_seconds','转录间隔'),('level_delta_db','切点电平变化')]:
+    for field,label in [('pause_seconds','对白时窗间隔'),('asr_gap_seconds','转录间隔'),('level_delta_db','切点电平变化')]:
         value=item.get(field)
         if type(value) in (int,float) and math.isfinite(value):
             intervals.append(f'{label} {value:+.1f} dB' if field=='level_delta_db' else f'{label} {value:.2f} 秒')

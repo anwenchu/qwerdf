@@ -1,6 +1,7 @@
 """Immutable image snapshots for a bounded Codex continuation."""
 import hashlib
 import os
+import re
 import shutil
 import tempfile
 import json
@@ -9,6 +10,22 @@ from pathlib import Path
 
 def manifest_digest(manifest):
     return hashlib.sha256(json.dumps(manifest,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
+
+def launched_manifest(path, job_id):
+    """Use supervisor receipts, never a worker's assertion that it saw an image."""
+    if not re.fullmatch(r'j[0-9a-f]{32}', job_id):
+        raise ValueError('无效任务')
+    def read(suffix):
+        f=path/'drafts'/f'codex-{job_id}.{suffix}.json'
+        if f.is_symlink():raise ValueError('无效凭据路径')
+        data=json.loads(f.read_bytes())
+        if data['job_id']!=job_id:raise ValueError('任务不符')
+        return data
+    manifest=read('spec')['visual_attachment_manifest']
+    digest=read('attachments')['manifest_sha256']
+    if manifest_digest(manifest)!=digest:raise ValueError('附图摘要不符')
+    return manifest,digest
 
 
 def matches_observation(manifest, observation_id, record):

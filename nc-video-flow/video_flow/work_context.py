@@ -144,6 +144,9 @@ def read(store, project_id, segment_id=None):
         if segment_id:
             target=segments[index]
             p['visual_index']=_visual_index(db,p,target)
+            if target['stage'] in ('分镜','首帧','视频'):
+                from .rehearsal import segment as rehearse
+                p['rehearsal']=rehearse(p,target)
             params=(segment_id,target['script_id'],target['version'])
             p['reviews']=[dict(r) for r in db.execute("""SELECT id,shot_id,stage,verdict,evidence
                 FROM reviews WHERE rowid IN (SELECT MAX(rowid) FROM reviews

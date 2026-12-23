@@ -77,32 +77,32 @@ def _checklist(project, job, stage, target):
     return start + creative_instructions(stage,pid) + f"""1. 当前段原文取 context 的 segment_scripts.get("{sid}")，scripts 可能为空。缺失时核对该段绑定版本，不拿新版替换旧段。全片清单和制作稿用 {read}。核对 manifest_error、该段 required_beats、shared_parts、beat_aliases、review_reason 及两侧交接。跨段、调整顺序、撤回或过期需查 guide。
 2. {_register_shots(pid, sid, version, script)}
 3. 构思改动前原样保存 shots.json 基准及其 SHA256。新镜先用该基准，不能对尚未写入引擎的新镜请求 storyboard-snapshot。写前逐镜核对 seconds、characters、dialogue 中原句与 at/until、说听关系、动作接切和段内实际剪入时长之和（有 edit.in/out 按窗口，保留完整台词），同拍拆镜连续填 beat_part 的 index/count。仅写本段镜号到创作字段的映射。`storyboard {pid} {sid} <分镜文件> {scope} --base-storyboard <基准文件> --expected-sha256 <基准摘要> --note <依据> --request-key <唯一ID>`。新片或元数据不符时加 --metadata <文件>，填 script_sha256（取制作稿 sha256）和 required_beats。严禁直接改引擎。
-4. 逐镜落实 purpose、visual、action、camera、start_state、end_state、prompt 原台词、beat_refs 及 performance、cinema、sound、execution 和对白表演。核对实际写入，做两轮有证据的导演审查。读回后运行 quality.py validate <引擎项目目录> --stage director 和 quality.py audit-prompts <引擎项目目录>，逐条处置。其他段未完不能冒充全片通过。
+4. 逐镜落实 purpose、visual、action、camera、start_state、end_state、prompt 原台词、beat_refs 及 performance、cinema、sound、execution 和对白表演。核对实际写入，做两轮有证据的导演审查。第一轮在原速下按角色试演。读回 context.rehearsal，beats 用原片秒，handles 是剪点外头尾帧，tail_frames 是末个已排动作或对白到切点的帧数，source_spare_frames 是全段计划原片超出目标的帧数。核对谁看见、谁先开口、谁改变主意，重叠或无余量先减展示或并镜，保护反应，不能自行加付费时长。读回后运行 quality.py validate <引擎项目目录> --stage director 和 quality.py audit-prompts <引擎项目目录>，逐条处置。其他段未完不能冒充全片通过。
 5. 核对引擎 shots.json 中的全片真实镜号及顺序，稳定后才配置制作计划。仅在看板登记镜号还不够。brief 含 format、audience、promise、dramatic_engine、review_route、非空列表 must_have 和 forbidden，有产品操作才列 product_shots。handoffs 按相邻镜对填 from、to、type、time_space、character_eyeline、action_props、visual_bridge、sound_bridge、orientation_cue。type 只能用 continuous、time_jump、location_change、parallel、flashback、montage。`production-plan {pid} <计划文件> --script-id {current} --expected-board-sha256 <当前分镜摘要> --request-key <唯一ID>`。有效计划不重写。
-6. 在最终计划上用 quality.py binding <引擎项目目录> --stage script 取绑定。核对真实创作报告和当前有效通过记录。无有效记录时对照全稿和 brief 完成复审，用 `engine-review {pid} --script-id {current} --stage script --report <报告文件> --note <依据> --request-key <唯一ID>` 登记一次。绑定失效必须复审。仅全片导演审完后才同法以 director 登记全片结论。证据覆盖全部节拍或镜号，不能以局部代替全片。
+6. 计划写入后重跑 audit-prompts，第二轮把实际请求按片序连读，核对每一对交接的动作阶段、注意力落点与声音。发现问题修正文后重审。在最终计划上用 quality.py binding <引擎项目目录> --stage script 取绑定。核对真实创作报告和当前有效通过记录。无有效记录时对照全稿和 brief 完成复审，用 `engine-review {pid} --script-id {current} --stage script --report <报告文件> --note <依据> --request-key <唯一ID>` 登记一次。绑定失效必须复审。仅全片导演审完后才同法以 director 登记全片结论。证据覆盖全部节拍或镜号，不能以局部代替全片。
 7. 逐镜 `review {pid} {sid} --stage 分镜 {scope} --shot <镜头ID> --verdict <结论> --evidence <证据> --job-id {job['id']}`，再去掉 --shot 审整段和相邻接切。仅实际通过并满足条件才 `advance {pid} {sid} --stage 首帧 --version {version} --job-id {job['id']}`。核实回执。"""
 
 
 def creative_instructions(stage, pid):
     if stage=='剧本':
-        return ('先只读观众能看到和听到的正文，说明人物得失、何处改观、结尾兑现了什么，检查一种合理误读。'
-                '拿掉关键选择或新信息，结尾含义若不变，先修因果。静景也可由声音改变处境。分别说为什么继续看、是否值得重看，不强求反转。'
+        return ('先隐去姓名、美术和运镜，按目标时长试演观众能看到和听到的正文。首拍要有具体悬念或愿望。说出谁想要什么、怕付出什么、哪次选择让退路变少。对手戏把两人的反应互换，仍成立就重写。说明人物得失、何处改观、结尾兑现了什么，检查一种合理误读。'
+                '拿掉关键选择或新信息，结尾含义若不变，先修因果。静景也可由声音改变处境。先检验首看是否讲得通。分别说为什么继续看、是否值得重看，指出第二遍会读出新意的动作或原话，不强求反转。喜剧让角色认真解决眼下麻烦，让选择的代价落在反应上。读不下先删解释和重复展示，不挤掉犹豫和回应。'
                 '仅当 project.json 的 film_review=1 时，按 film-story.md 在 creative.story 补 expectation（转折前预判）、effect（题材及预期感受）、arc（hook、turn、payoff 对应有序 B 编号，允许同拍）。'
                 '新项目 project.json 的 creative_version=2，按 writing.md 在原 checks 的 hook、causal_escalation、emotional_payoff、story_engagement 证据内补对应拍的原文 quote，最后一项同条写 misreading。原审查轮次不减。\n')
     if stage=='分镜':
         return ('仅 film_review=1 按 film-story.md 先对照 story.arc 按观众看到的顺序排戏。hook、causal_escalation、emotional_payoff 的剧本引文 ref 分别对准 hook、turn、payoff。'
-                '每镜 cinema.focus 从 visual 或 cinema.staging 摘取，并写进 prompt 画面。每人的 performance.behavior 用 prompt 非台词原词。'
+                '先排刺激、察觉、选择和后果，再决定在哪里切。优先同镜保住关键动作与反馈。改变判断的瞬间要看得到那张脸或能替代表情的细节，写出眼神或手上动作怎么变，别只报情绪。每次切镜要带来新的信息、角度或关系变化。每镜 cinema.focus 从 visual 或 cinema.staging 摘取，并写进 prompt 画面。每人的 performance.behavior 用 prompt 非台词原词。'
                 '关键拍的 cinema.reveal 只写本镜承担的 hook、turn 或 payoff，值取对应 cues、对白、保持画面或声音原词。按 directing.md 核对实际可见时序和剪入区间。'
                 '新项目 creative_version=2 在原 execution.cues 按原片秒数顺序写 [{"at":0,"until":0.7,"cue":"她按灭屏幕"}]，cue 取 prompt 可见动作原词，按实演顺序穿插原声对白，写明说话人。静景或纯对白用 []，若起止描述不同，execution.hold 引用正文中保持不变的画面。'
-                '连续镜 handoffs[].match 用两边 prompt 画面指令与前镜 end_state、后镜 start_state 共用的可见短语。时间跳跃等明确写真实切换类型和定位线索。'
+                '连续镜 handoffs[].action_props 开头写「接动作」或「独立起势」。接同一次动作、接触结果或道具状态变化必须写接动作，稳定场面内可独立开拍的反打才用独立起势。连续镜 handoffs[].match 用两边 prompt 画面指令与前镜 end_state、后镜 start_state 共用的可见短语。时间跳跃等明确写真实切换类型和定位线索。'
                 '剧情后果不要写入全局 style。图生视频由首帧定造型，本镜只写现场能执行的动作、声音及原对白。'
                 '非零 edit.in 必填 edit.out。原片秒数按模型要求，成片按保留帧数。有 beat_aliases 时用看板受管审查核对旧段编号，独立命令只识别原号，勿改写未变镜头。按 directing.md 排演。先单看 quality.py audit-prompts 的 shots[].prompt，逐人复述谁说、谁听、谁做了什么，何时看见后果。再对照分镜核归属、次序与余量。连续切点即使有共用短语，也要核对持物手、方向和动作阶段。发现冲突改实际正文再审。'
                 '同时提交剧本报告时，v2 还须在 hook、causal_escalation、emotional_payoff、story_engagement 各一条 evidence 内附原拍 quote，最后一条附 misreading，按 writing.md 复查。\n')
     if stage=='首帧':
         return ('按竖屏或横屏实际观看大小看第一眼落在哪里，脸、手和关键物件是否抢焦、遮挡或提前泄底。确认取景给后续动作、受力目标与表情留得下空间。把相邻镜按片序放在一起看。核对进入下一镜前手、道具、视线和接触点能否从上一镜实际到达，'
-                '区分此刻已有与稍后出现的结果。首帧只能证实起势，动作是否完成需要看原片。\n')
+                '对照最终 audit-prompts 请求和 context.rehearsal 依次在图上找演员、视线目标、施力点与落点。首帧若已泄露后果或表情已演完，回到起势修复再审。区分此刻已有与稍后出现的结果。首帧只能证实起势，动作是否完成需要看原片。\n')
     if stage=='视频':
-        return ('先对照最终请求与实际首帧，再逐镜核对原片。逐句标谁说、谁听、何时开合口。'
+        return ('首拍前复核最终请求、首帧和 context.rehearsal。回片后逐镜核对原片。逐句标谁说、谁听、何时开合口。'
                 '以原片秒数核动作起因、接触或其他可见后果、人物察觉和反应。连续镜比较实际出入点，缺邻镜先留待核。发现缺口保留原片，不按原剧本臆测通过。\n')
     return (f'先用引擎 scripts/edit.py <引擎项目> --plan-only 查看现有候选入出点。按 nc-drama-post 与 editing.md，'
             '比较已有原片，按实听保留整句台词和尾音，保护改变观众判断的反应、动作后果和用户要求的片长，试算 --plan-only --decisions <JSON>。'
@@ -150,6 +150,7 @@ art-definitions 只保存美术定义。若本轮仅完成定义，按首帧返�
 候选图尚未批准或绑定时，先查当前段 context 的 visual_index 及请求状态，按观察编号用 visual-check {project_id} <观察ID> --details 核对输入、绑定、观察内容和不确定项，优先复用仍匹配当前候选及版本的观察；需要观察时调用 `python3 -m video_flow.cli visual-observe {project_id} <段落ID> --shot <镜头ID> --version <版本> --script-id <剧本ID> --engine-asset <美术资产ID> --candidate <候选ID> --plan-id <原计划ID> --request-key <唯一请求ID>`。服务对相同输入复用结果，不得为催进度重复发起。结果是对图片及相关参考图的描述，不能直接视为质量通过；结果不明时检查事件，不能重复启动。不能仅凭文字观察冒充本会话实际看过图片；仅在本会话直接查看当前绑定首帧和必要参考、确认没有阻断或关键不确定项时，可关联附图凭据记录逐镜 pass，再完成整段审查。没有足够证据时标记 uninspected；模型判断不保证实际画面完全正确。'''
     if stage in ('视频','剪辑'):
         first_shoot = f'''视频首拍仅在当前任务允许制作时执行。先查 progress 和 context 的 frame_handoff、镜号、素材、任务与引擎记录。视频版 reviews 为空不代表上一版首帧未审。frame_handoff 是已交接凭据的索引，提交仍须过引擎预检。不要仅因升版回退、重画或重审。
+同一动作跨镜时必须核对本轮附带的前镜原片出点和本镜首帧，按附图说明填写 --match-note。缺前镜时先做其他独立镜，前镜仍在途用 waiting_provider 和实际前镜任务 ID，跨段填前镜段落与版本或均填 null，等待回片不标 blocked。前镜失败或错位则记录原因，保留原片。严禁以预计动作或静态分镜代替回片。
 对获准首拍且没有任何历史视频、任务或待核回执的镜头，按顺序用 `job {project_id} --kind video --segment SID --shot SHOT --segment-version V --script-id SCRIPT --request-key video:SID:V:SHOT` 登记，SID、SHOT、V、SCRIPT 分别替换为段落 ID、看板镜头 ID、当前段落版本和段落剧本 ID。再用 `submit {project_id} JOB` 提交返回的任务 ID。不要用本轮 Codex 编号作首拍幂等键。
 已排队、在途或不明的请求不重发。等待供应商时以已提交的任务 ID 交接 waiting_provider。已完成的用原片，失败的记录原因，不重拍。仅复核下载、受限复审或剪辑任务一律不进行首拍。
 ''' if stage=='视频' else ''

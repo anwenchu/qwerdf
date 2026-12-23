@@ -6,6 +6,8 @@ import re
 import unicodedata
 from difflib import SequenceMatcher
 
+from .dialogue_timing import dialogue_windows
+
 
 def _num(x):
     return type(x) in (float, int) and -1e8 < x < 1e8 and math.isfinite(x)
@@ -31,21 +33,23 @@ def _issue(clip, code, time, message, level='info'):
     clip['issues'].append(dict(code='local_' + code, level=level, time=round(time, 3), message=message))
 
 
-def _window(clip, line):
-    start, end = line.get('start'), line.get('end')
-    if not (_num(start) and _num(end) and start < end):
-        a, b, offset = line.get('at'), line.get('until'), clip.get('source_in', 0)
-        if not (_num(a) and _num(b) and _num(offset) and 0 <= a < b and offset >= 0):
-            return clip['start'], clip['end']
-        start, end = clip['start'] + a - offset, clip['start'] + b - offset
-    return max(start, clip['start']), min(end, clip['end'])
+def _windows(clip, lines):
+    """Standalone probes may also receive explicit, already edited start/end pairs."""
+    start, end = clip['start'], clip['end']
+    windows = dialogue_windows(lines, clip, start, end)
+    for line, window in zip(lines, windows):
+        a, b = window['start'], window['end']
+        if ('timing_source' not in line and 'at' not in line and 'until' not in line
+                and 'decision' not in clip and not clip.get('padding')):
+            a, b = line.get('start'), line.get('end')
+        yield (a, b) if _num(a) and _num(b) and start <= a < b <= end else None
 
 
 def _low(word):
     return word['confidence'] is None or word['confidence'] < .6
 
 
-def _speech(clip, lines, measured):
+def _speech(clip, lines, windows, measured):
     words = clip['speech_segments']
     if not measured:
         if lines:
@@ -59,10 +63,12 @@ def _speech(clip, lines, measured):
     if not lines and words:
         _issue(clip, 'unexpected_speech', max(clip['start'], words[0]['start']),
                '这段未记录对白，识别到疑似语音，需排查环境声或跨镜对白')
-    for index, line in enumerate(lines, 1):
-        a, b = _window(clip, line)
-        if b <= a:
+    for index, (line, window) in enumerate(zip(lines, windows), 1):
+        if window is None:
+            if not words:
+                _issue(clip, 'speech_unconfirmed', clip['start'], f'第 {index} 句缺有效时窗，需逐句回听')
             continue
+        a, b = window
         selected = [w for w in words if w['start'] < b + .15 and w['end'] > a - .15]
         if not selected:
             _issue(clip, 'speech_unconfirmed', a, f'第 {index} 句附近没有识别文字，不能确定是否漏说，需回听')
@@ -92,7 +98,7 @@ def _speech(clip, lines, measured):
             _issue(clip, 'speech_difference', a, f'第 {index} 句与自动识别文字差异较大，需回听核对', 'warning')
 
 
-def _mouth(clip, lines, measured):
+def _mouth(clip, lines, windows, measured):
     samples = clip['mouth_samples']
     visible = [line for line in lines if line.get('delivery') == 'on_screen']
     if not lines:
@@ -103,17 +109,16 @@ def _mouth(clip, lines, measured):
                               if all(line.get('delivery') == 'offscreen_in_scene' for line in lines)
                               else '画内或画外发声方式未明确，需回看。')
         return
-    windows = [_window(clip, line) for line in visible]
-    selected = [s for s in samples if any(a <= s['time'] < b for a, b in windows)]
+    visible_windows = [w for line, w in zip(lines, windows) if w and line.get('delivery') == 'on_screen']
+    selected = [s for s in samples if any(a <= s['time'] < b for a, b in visible_windows)]
     count = sum(bool(s['faces']) for s in selected)
     if not measured or count < 2:
         clip['mouth_note'] = '画内对白时段口部采样不足，需回看。'
         return
     notes=[]
-    for index,line in enumerate(lines,1):
-        if line.get('delivery')!='on_screen':continue
-        a,b=_window(clip,line)
-        if b<=a:continue
+    for index,(line,window) in enumerate(zip(lines,windows),1):
+        if line.get('delivery')!='on_screen' or not window:continue
+        a,b=window
         # Never compare two different lines across a speaker change.
         best=_largest_opening([x for x in selected if a<=x['time']<b])
         if not best:continue
@@ -173,6 +178,8 @@ def annotate(clips, speech, faces):
     for i, clip in enumerate(clips):
         clip.update(transcript='', speech_segments=[], mouth_samples=[], mouth_note='',
                     issues=[x for x in clip.get('issues', []) if not x.get('code', '').startswith('local_')])
+        lines = [line for line in clip.get('dialogue') or [] if isinstance(line, dict)]
+        for line in lines:line.pop('mouth_cue',None)
         a, b = clip.get('start'), clip.get('end')
         if clip.get('placeholder') or not (_num(a) and _num(b) and 0 <= a < b):
             continue
@@ -180,10 +187,9 @@ def annotate(clips, speech, faces):
         clip['speech_segments'] = [w for w in words if a <= (w['start'] + w['end']) / 2 < b]
         clip['transcript'] = _join(clip['speech_segments'])
         clip['mouth_samples'] = [f for f in frames if a <= f['time'] < b]
-        lines = [line for line in clip.get('dialogue') or [] if isinstance(line, dict)]
-        for line in lines:line.pop('mouth_cue',None)
-        _speech(clip, lines, raw_words is not None)
-        _mouth(clip, lines, raw_frames is not None)
+        windows = list(_windows(clip, lines))
+        _speech(clip, lines, windows, raw_words is not None)
+        _mouth(clip, lines, windows, raw_frames is not None)
         if i and not clips[i-1].get('placeholder') and clips[i-1].get('end') == a:
             if any(w['start'] < a - .03 and w['end'] > a + .03 for w in words):
                 _issue(clip, 'speech_cross_cut', a, '识别词时窗跨越剪点，需回听声音衔接')

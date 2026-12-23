@@ -398,6 +398,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {'ok':True,**result} if d.get('job_id') else {'ok':True})
         if action == 'assets' and len(parts) == 4:
             return self.reply(201, {'id': s.add_asset(pid, d)})
+        if action == 'assets' and len(parts) == 6 and parts[5] == 'av-review':
+            from .cut_recheck import retain
+            return self.reply(200,retain(s,pid,parts[4],d))
         if action == 'assets' and len(parts) == 6 and parts[5] == 'restore':
             from .asset_restore import restore
             return self.reply(200,restore(s,pid,parts[4],d.get('source_id'),d.get('version'),d.get('script_id'),d.get('request_key')))
@@ -423,7 +426,7 @@ class Handler(BaseHTTPRequestHandler):
             if os.environ.get('VIDEO_FLOW_ENABLE_AUTOMATION') != '1':
                 raise Conflict('自动制作已关闭，未提交视频')
             from .video_dispatch import enqueue
-            result=enqueue(s,pid,parts[4])
+            result=enqueue(s,pid,parts[4],match_note=d.get('match_note'))
             actual=s.job_status(pid,parts[4])
             queued=result['state'] in ('pending','claimed') and actual['state']=='queued'
             if result['state']=='conflict':

@@ -129,10 +129,12 @@ def main():
     asset = sub.add_parser('asset'); asset.add_argument('project'); asset.add_argument('--kind', choices=['image','video','reference','preview'], required=True); asset.add_argument('--path', required=True); asset.add_argument('--segment'); asset.add_argument('--shot'); asset.add_argument('--segment-version', type=int); asset.add_argument('--script-id')
     restore = sub.add_parser('asset-restore'); restore.add_argument('project'); restore.add_argument('asset'); restore.add_argument('--source',required=True); restore.add_argument('--version',type=int,required=True); restore.add_argument('--script-id',required=True); restore.add_argument('--request-key',required=True)
     job = sub.add_parser('job'); job.add_argument('project'); job.add_argument('--kind', required=True); job.add_argument('--segment'); job.add_argument('--shot'); job.add_argument('--segment-version',type=int); job.add_argument('--script-id'); job.add_argument('--request-key', required=True); job.add_argument('--issue-key'); job.add_argument('--model'); job.add_argument('--resolution'); job.add_argument('--duration', type=float); job.add_argument('--image-count', type=int, default=0)
+    job.add_argument('--match-note',help='接续动作首拍时填写本轮前镜出点和本镜首帧的实见对照')
     job_update = sub.add_parser('job-update'); job_update.add_argument('project'); job_update.add_argument('job'); job_update.add_argument('--state', required=True); job_update.add_argument('--remote-id'); job_update.add_argument('--detail', default='')
     check_job=sub.add_parser('job-reconcile',help='核对 Codex 或本地剪辑退出凭据，不启动任务')
     check_job.add_argument('project');check_job.add_argument('job')
     submit = sub.add_parser('submit'); submit.add_argument('project'); submit.add_argument('job')
+    submit.add_argument('--match-note',help='只在未提交的排队任务重新核对接动作时填写')
     for name in ('retry','retake'):
         preview_plan=sub.add_parser(name+'-plan',help='只读查看单镜视频规格和预计费用')
         confirm=sub.add_parser(name,help='用户明确确认已显示的单镜计划及预计费用')
@@ -147,6 +149,9 @@ def main():
     preview.add_argument('--decisions',help='按原片候选、摘要、逐帧入出点与动作保护清单剪辑')
     av = sub.add_parser('av-review', help='只读复核原有预览的镜头、切点和对白，不生成素材')
     av.add_argument('project'); av.add_argument('asset')
+    retain = sub.add_parser('retain-cut',help='本机读取实片复核表，填写后保留本版剪辑，不重导出')
+    retain.add_argument('project'); retain.add_argument('asset')
+    retain.add_argument('--evidence',help='填写本版复核表内每项 at（成片秒数）和 evidence（实见实听依据）后提交 JSON')
     claim = sub.add_parser('claim'); claim.add_argument('project'); claim.add_argument('event')
     a=p.parse_args(); project=getattr(a,'project',None); root=f'/projects/{project}' if project else None
     if a.project_dir: os.environ['VIDEO_FLOW_PROJECT_PATH'] = a.project_dir
@@ -273,10 +278,10 @@ def main():
     elif a.command=='asset-restore': result=call(root+'/assets/'+a.asset+'/restore',{'source_id':a.source,'version':a.version,'script_id':a.script_id,'request_key':a.request_key},a.port)
     elif a.command=='job':
         if a.segment and (a.segment_version is None or not a.script_id):p.error('段落任务需要 --segment-version 和 --script-id')
-        result=call(root+'/jobs',{'kind':a.kind,'segment_id':a.segment,'shot_id':a.shot,'segment_version':a.segment_version,'script_id':a.script_id,'request_key':a.request_key,'issue_key':a.issue_key,'model':a.model,'resolution':a.resolution,'duration':a.duration,'image_count':a.image_count,'automatic':True},a.port)
+        result=call(root+'/jobs',{'kind':a.kind,'segment_id':a.segment,'shot_id':a.shot,'segment_version':a.segment_version,'script_id':a.script_id,'request_key':a.request_key,'issue_key':a.issue_key,'match_note':a.match_note,'model':a.model,'resolution':a.resolution,'duration':a.duration,'image_count':a.image_count,'automatic':True},a.port)
     elif a.command=='job-update': result=call(root+f'/jobs/{a.job}',{'state':a.state,'remote_id':a.remote_id,'detail':a.detail},a.port)
     elif a.command=='job-reconcile': result=call(root+f'/jobs/{a.job}/reconcile',{},a.port)
-    elif a.command=='submit': result=call(root+f'/jobs/{a.job}/submit',{},a.port)
+    elif a.command=='submit': result=call(root+f'/jobs/{a.job}/submit',{'match_note':a.match_note} if a.match_note else {},a.port)
     elif a.command in ('retry-plan','retake-plan','retry','retake'):
         route='jobs' if a.command.startswith('retry') else 'assets'
         body=None if a.command.endswith('-plan') else {'request_key':a.request_key,'plan_id':a.plan_id}
@@ -284,6 +289,17 @@ def main():
     elif a.command=='resume-retry': result=call(root+f'/events/{a.event}/resume-retry',{},a.port)
     elif a.command=='av-review':
         result=call(root+f'/assets/{a.asset}/av-review',port=a.port)
+    elif a.command=='retain-cut':
+        if not re.fullmatch(r'[A-Za-z0-9_-]+',a.asset):p.error('无效的预览 ID')
+        if a.evidence:
+            with open(a.evidence,encoding='utf-8') as f: record=json.load(f)
+            if not isinstance(record,dict) or record.get('action')!='retain_cut':p.error('请使用完整的本版复核表')
+            result=call(root+f'/assets/{a.asset}/av-review',record,a.port)
+        else:
+            release=call(root+'/progress',port=a.port).get('release_review') or {}
+            if release.get('asset_id')!=a.asset or not release.get('cut_check'):
+                p.error('请检查当前预览、首看和已保存的完整视听证据，存在失败或没有待复核项时不可提交')
+            result=release['cut_check']['form']
     elif a.command=='preview':
         request_key=a.request_key or 'preview-'+uuid.uuid4().hex
         payload={'kind':'edit','request_key':request_key}

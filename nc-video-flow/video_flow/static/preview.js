@@ -66,16 +66,18 @@ function avReviewHTML(data){
  const cuts=data.cuts.map(c=>`<article class="av-entry"><div class="av-row"><strong>${e(c.from_shot)} → ${e(c.to_shot)} · ${avTime(c.time)}</strong>${avRangeButton(c.seek,c.end,'回看切点')}</div>${avFindings(c)}${avHandoff(c.handoff)}</article>`).join('');
  const clips=data.clips.map(c=>{
   const lines=(c.dialogue||[]).map(d=>{
-   const inClip=d.timing_source==='planned'&&Number.isFinite(c.start)&&Number.isFinite(c.end)&&d.start>=c.start&&d.end<=c.end;
+   const inClip=['planned','marked'].includes(d.timing_source)&&[c.start,c.end,d.start,d.end].every(Number.isFinite)&&c.start<=d.start&&d.start<d.end&&d.end<=c.end;
+   const timing=d.timing_source==='marked'?'剪辑标注，需回听核实':'计划时段，实际发声待核实';
    const delivery=({on_screen:'画内对白',offscreen_in_scene:'同场画外对白'})[d.delivery]||d.delivery;
    const cue=d.delivery==='on_screen'&&d.mouth_cue;
    const replay=cue&&cue.replay_start>=c.start&&cue.replay_end<=c.end?avRangeButton(cue.replay_start,cue.replay_end,'回看口型'):'';
    const text=[d.speaker||'说话人待核实',delivery].filter(Boolean).map(e).join(' · ');
-   return `<div class="av-row av-dialogue"><div><small>${text||'说话人待核实'} · ${inClip?'计划时段，实际发声待核实':'发声时段待核实'}</small><div>${e(d.text||'台词待核实')}</div></div>${avRangeButton(inClip?d.start:null,d.end,'回听该句')}${replay}</div>`;
+   return `<div class="av-row av-dialogue"><div><small>${text||'说话人待核实'} · ${inClip?timing:'发声时段待核实'}</small><div>${e(d.text||'台词待核实')}</div></div>${avRangeButton(inClip?d.start:null,d.end,'回听该句')}${replay}</div>`;
   }).join('');
+  const replays=(c.replays||[]).map(r=>avRangeButton(r.start,r.end,r.label)).join('');
   const src=c.placeholder?'占位画面':c.take!=null?'素材 '+e(c.take):'素材来源待核实';
   const sourceRange=Number.isFinite(c.source_in)&&Number.isFinite(c.source_out)?' · 原素材 '+avTime(c.source_in)+' 至 '+avTime(c.source_out):'';
-  return `<article class="av-entry"><div class="av-row"><strong>${e(c.shot)}</strong>${avRangeButton(c.start,c.end,'回看镜头')}</div><div class="av-source">${src}${sourceRange}</div>${avFindings(c)}${avClues(c)}${lines||'<p class="av-missing">未记录对白</p>'}</article>`;
+  return `<article class="av-entry"><div class="av-row"><strong>${e(c.shot)}</strong>${avRangeButton(c.start,c.end,'回看镜头')}</div><div class="av-source">${src}${sourceRange}</div>${avFindings(c)}${avClues(c)}${replays}${lines||'<p class="av-missing">未记录对白</p>'}</article>`;
  }).join('');
  return `<div class="av-stats">${stats}</div><p class="av-note">${e(data.note||'按预览剪辑清单定位，实际动作、口型和声音仍需播放核实。')}</p>
   <div class="av-tabs" role="group" aria-label="审片内容"><button type="button" data-av-tab="cuts" aria-pressed="${!!cuts}">切点与衔接</button><button type="button" data-av-tab="clips" aria-pressed="${!cuts}">镜头与对白</button></div>
@@ -327,7 +329,7 @@ function setProjectHTML(html){
  if(!same&&!playing){stopAvPlayback();view.innerHTML=html;previewDeferred=false;return}
  if(same){
   const freshReview=newPanel.querySelector('#av-review'),newLook=newPanel.querySelector('.first-look');
-  if(look&&newLook&&look.dataset.asset===newLook.dataset.asset&&look.dataset.epoch===String(navigationEpoch)){
+  if(look&&newLook&&look.dataset.asset===newLook.dataset.asset&&look.dataset.check===newLook.dataset.check&&look.dataset.epoch===String(navigationEpoch)){
    newLook.replaceWith(look);
   }
   if(freshReview&&oldReview&&freshReview.dataset.binding===oldReview.dataset.binding&&oldReview.dataset.epoch===String(navigationEpoch)){
@@ -361,13 +363,14 @@ function firstLook(p,preview){
  const s=r.screening;
  const head='<strong>独立试看</strong> <span class="muted">AI 首次看无声抽帧 · 不含剧本与旧评分</span>';
  if(s.state!=='observed')return '<div class="release-notice">'+head+'<p>'+e(s.reason)+'</p></div>';
+ const retained=r.cut_check?.retained;
  const choice=s.continue_watching===false?String(s.leave_at)+' 秒想划走':s.continue_watching?'愿意继续看':'观看意愿待核';
  const rows=s.dimensions.map(item=>`<li>
-  <strong>${e(item.label)}${item.blocker?' · 首看疑点待复核':''}</strong>
+  <strong>${e(item.label)}${item.blocker?(retained?' · 首看疑点已复核':' · 首看疑点待复核'):''}</strong>
   <span>${item.score==null?'待核':e(item.score)+'/10　'+e(item.at)+' 秒'}</span>
   <p>${e(item.evidence)}</p>
   ${item.at==null?'':avRangeButton(Math.max(0,item.at-1),item.at+1,'回看')}</li>`).join('');
- return `<div class="release-notice first-look" data-asset="${e(preview.id)}">${head}
+ return `<div class="release-notice first-look" data-asset="${e(preview.id)}" data-check="${retained?e(r.cut_check.form.revision):''}">${head}
   <p><b>${e(choice)}</b> · ${e(s.reason)}</p>
   <p>看懂了什么 · ${e(s.understanding)}</p>
   <p>结尾感受 · ${e(s.ending)}</p>
@@ -385,8 +388,16 @@ function releaseNotice(p,preview){
   const items=r[key]||[];
   return items.length?'<p>'+lead+' · '+e(items.slice(0,8).join('、'))+(items.length>8?' 等 '+items.length+' 项':'')+'</p>':'';
  }).join('');
+ const check=r.cut_check;
+ const recheck=!check?'':check.retained?
+  `<details><summary>查看保留原剪的实片依据</summary>${Object.values(check.form.observations).map(item=>
+    `<p>${e(item.label.replace('首看疑点待复核','首看复核'))} · ${avTime(item.at)} · ${e(item.evidence)}</p>`).join('')}</details>`:
+  `<details><summary>实片复核后保留原剪</summary>
+    <p>完整回看并逐项核实后，在工作台目录运行以下命令读取复核表。保存为 JSON，补齐每项 at 秒数和 evidence 实见实听依据，再用相同命令加 --evidence 文件名提交。</p>
+    <code>python3 -m video_flow.cli retain-cut ${e(p.id)} ${e(preview.id)}</code>
+    <p>只记录本版复核，不重导出，不代签验收。</p></details>`;
  return `<div class="release-notice ${r.state==='failed'?'review-failed':''}" role="status">
-  <strong>${e(r.cut_label)} · ${e(r.label)}</strong>${details}</div>`;
+  <strong>${e(r.cut_label)} · ${e(r.label)}</strong>${details}${recheck}</div>`;
 }
 
 function projectPreviewHTML(p){

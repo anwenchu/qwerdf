@@ -499,16 +499,20 @@ def release_review(db,project,assets,av):
         if (not bound or av.get('shots')!=len(clips) or av.get('cuts')!=len(clips)-1
                 or av.get('unverified')!=0 or av.get('failed') is None):
             pending.append('视听检查范围')
+    questions={}
     if bound:
-        for rev in db.execute("""SELECT r.verdict,s.position FROM events e JOIN reviews r
+        for rev in db.execute("""SELECT r.id,r.verdict,s.position FROM events e JOIN reviews r
              ON e.id='cut-finding-'||r.id JOIN segments s ON s.id=r.segment_id
              WHERE e.kind='cut_finding' AND r.stage='剪辑' AND r.segment_version=s.version
              AND r.script_id=s.script_id AND json_valid(e.payload)
-             AND json_extract(e.payload,'$.preview_asset_id')=? AND json_extract(e.payload,'$.output_sha256')=?""",
+             AND json_extract(e.payload,'$.preview_asset_id')=? AND json_extract(e.payload,'$.output_sha256')=?
+             ORDER BY e.rowid""",
              (aid,manifest['output_sha256'])):
             label=f"第 {rev['position']} 段剪辑"
-            bucket=failed if rev['verdict']=='fail' else pending
-            if label not in bucket:bucket.append(label)
+            if rev['verdict']=='uninspected':
+                questions['cut:'+rev['id']]=dict(label=label,at=None,evidence='')
+            elif label not in failed:
+                failed.append(label)
     viewer=None
     if bound and manifest.get('film_review')==1 and preview.get('file_present') is True:
         from .film_review import read
@@ -521,11 +525,23 @@ def release_review(db,project,assets,av):
                 item['label']=DIMENSIONS[item['key']]
                 if item['blocker']:
                     # Silent samples can require a closer look, never decide the cut.
-                    pending.append('首看疑点待复核 · '+item['label'])
+                    questions['screening:'+item['key']]=dict(label='首看疑点待复核 · '+item['label'],
+                                                            at=item['at'],evidence='')
     if mode=='rough':
-        pending.append('按原片复核剪点')
+        questions['rough']=dict(label='按原片复核剪点',at=None,evidence='')
+    check=None
+    if bound and not failed and preview.get('file_present') is True and (
+            manifest.get('film_review')!=1 or viewer and viewer['state']=='observed'):
+        from .cut_recheck import current
+        check=current(db,manifest,av,questions,viewer)
+    retained=check and check['retained']
+    if not retained:
+        for q in questions.values():
+            if q['label'] not in failed and q['label'] not in pending:
+                pending.append(q['label'])
     state = 'failed' if failed else 'unverified' if pending else 'awaiting_acceptance'
     label = {'failed':'审查未通过','unverified':'待视听核验','awaiting_acceptance':'待成片验收'}[state]
     return dict(asset_id=aid,state=state,label=label,cut_mode=mode,
-                cut_label='按原片剪辑' if mode=='source_decisions' else '粗剪预览',
+                cut_label='实片复核 · 保留原剪' if retained else '按原片剪辑' if mode=='source_decisions' else '粗剪预览',
+                **({'cut_check':check} if check else {}),
                 failed=failed,pending=pending,**({'screening':viewer} if viewer else {}))

@@ -2063,6 +2063,9 @@ if enabled(p):
         request_data={'kind':kind,'segment_id':data.get('segment_id') or None,'shot_id':data.get('shot_id') or None}
         if data.get('segment_version') is not None or data.get('script_id') is not None:
             request_data.update(segment_version=data.get('segment_version'),script_id=data.get('script_id'))
+        if data.get('match_note') is not None:
+            if kind!='video':raise ValueError('接动作对照仅用于视频首拍')
+            request_data['match_note']=data['match_note']
         if 'cut_decisions' in data:
             from . import source_edit
             if kind!='edit' or data.get('segment_id') or data.get('shot_id'):
@@ -2177,6 +2180,10 @@ if enabled(p):
                     raise Conflict('该镜头已有未完成或状态未知的视频任务')
                 from .video_policy import check_kind
                 check_kind(db,shot_id,kind,request_data.get('issue_key'))
+            match=None
+            if kind=='video':
+                from . import action_match
+                match=action_match.check(db,path,p,shot_id,request=data)
             confirmation=None
             if kind in ('video','video_retake'):
                 from .retake import confirmation as confirm_video
@@ -2204,6 +2211,8 @@ if enabled(p):
                        (job, data.get('segment_id') or None, shot_id, kind, 'queued', seg['script_id'] if seg else p['script_id'], seg['version'] if seg else None, str(cost), ts, ts, detail, request_key, issue_key, int(automatic),request_fingerprint))
             if 'cut_decisions' in data:
                 source_edit.bind(self,db,job,data['cut_decisions'])
+            if match:
+                self.event(db,'action_match',dict(job_id=job,**match),'recorded','match-'+job)
             self.event(db, 'job_created', {'job_id': job, 'kind': kind})
             if data.get('retry_of'):
                 self.event(db,'retry_link',{'job_id':job,'retry_of':data['retry_of']})
@@ -2653,6 +2662,9 @@ if enabled(p):
                 if problem:raise Conflict(problem)
             if not shot or not shot['engine_id']:
                 raise Conflict('镜头尚未绑定引擎镜头 ID')
+            if job['kind']=='video':
+                from . import action_match
+                action_match.check(db,path,p,job['shot_id'],job_id=job_id)
             from .single_run import reserve
             reserve(self, db, job, single_run_quote)
             # Old queued first attempts could carry a retry label. Only retakes
@@ -2687,6 +2699,10 @@ if enabled(p):
                         self.require_downstream_shot_reviews(db,path,p,seg)
                         self.require_engine_direction(db,path,p,seg)
                     except (Conflict,ValueError,OSError) as exc:problem=str(exc)
+            if not changed and not pending and not problem and job['kind']=='video':
+                from . import action_match
+                try:action_match.check(db,path,p,job['shot_id'],job_id=job_id)
+                except Conflict as exc:problem=str(exc)
             if not changed and not pending and not problem:return True
             reason=('提交准备期间'+problem+'；未提交') if problem else '提交准备期间项目暂停、版本或配置变化；未提交'
             self._settle_unaccepted(db,project_id,job,reason)

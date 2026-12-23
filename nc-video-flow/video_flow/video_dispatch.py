@@ -25,7 +25,7 @@ def _isolate_corrupt(store,db,project_id,event_id):
     store.touch(db)
 
 
-def enqueue(store,project_id,job_id):
+def enqueue(store,project_id,job_id,*,match_note=None):
     path=store.path_for(project_id);event_id='video-dispatch-'+job_id
     with store.connect(path,True) as db:
         if not store.owns_run(db):raise Conflict('单次项目仅允许对应的单项目服务安排付费任务')
@@ -44,6 +44,9 @@ def enqueue(store,project_id,job_id):
             return {'id':event_id,'state':event['state'],'job_state':job['state']}
         if project['paused'] or project['legacy'] or project['state']=='讨论':raise Conflict('项目已暂停或剧本尚在讨论')
         if job['state']!='queued':raise Conflict('视频任务不在可提交状态')
+        if match_note is not None:
+            from .action_match import refresh
+            refresh(store,db,path,project,job,match_note)
         if event:
             db.execute("UPDATE events SET state='pending',error='',updated=? WHERE id=?",(now(),event_id))
         else:

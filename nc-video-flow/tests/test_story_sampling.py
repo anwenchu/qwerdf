@@ -23,6 +23,11 @@ class StorySamplingTests(unittest.TestCase):
         self.assertTrue({25+10,25+14,25+20,25+30,25+34,25+40}<=set(points))
         self.assertEqual(points[-1],74)
 
+    def test_marked_line_does_not_consume_a_second_slot_for_old_plan(self):
+        clip={'in':1,'out':5,'frame_count':48,'decision':{'lines':[dict(start=2,end=3)]}}
+        shot=dict(dialogue=[dict(at=3,until=4)])
+        self.assertEqual(list(edit_review._beat_frames(clip,shot,24)),[18,23,29])
+
     def test_rehearsal_bounds_do_not_spill_into_adjacent_shots(self):
         clip=dict(shot='A',frame_count=75,**{'in':2,'out':5})
         action=dict(execution=dict(cues=[dict(at=1,until=1.5),dict(at=2.4,until=2.8),

@@ -1,30 +1,13 @@
 """Narrow production-worker repair. User-confirmed rollback remains a separate action."""
 import json
 import os
-import re
 from pathlib import Path
 
 from . import board_read, frame_candidates, run_control
 from .engine import engine_lock, project_engine_dir
 from .single_run import policy
 from .store import Conflict, STAGES
-
-
-def _manifest(path, job_id):
-    """Use supervisor receipts, never a worker's assertion that it saw an image."""
-    from .visual_attachments import manifest_digest
-    if not re.fullmatch(r'j[0-9a-f]{32}', job_id):
-        raise ValueError('无效任务')
-    def read(suffix):
-        f=path/'drafts'/f'codex-{job_id}.{suffix}.json'
-        if f.is_symlink():raise ValueError('无效凭据路径')
-        data=json.loads(f.read_bytes())
-        if data['job_id']!=job_id:raise ValueError('任务不符')
-        return data
-    manifest=read('spec')['visual_attachment_manifest']
-    digest=read('attachments')['manifest_sha256']
-    if manifest_digest(manifest)!=digest:raise ValueError('附图摘要不符')
-    return manifest,digest
+from .visual_attachments import launched_manifest
 
 
 def _alternatives(db, project, segment, bound, sha):
@@ -100,7 +83,7 @@ def _cut_inputs(db,path,sid,version):
             (sid,failed['shot_id'],version,seg['script_id']) or record.get('asset_id') not in (None,bound['id'])
             or record['image_path']!=bound['path'] or record['sha256']!=link['image_sha256']
             or not observation_inputs_current(path,root,record)):return
-    manifest,digest=_manifest(path,link['job_id'])
+    manifest,digest=launched_manifest(path,link['job_id'])
     if digest!=link['manifest_sha256'] or not matches_observation(manifest,link['observation_id'],record):return
     candidates=_alternatives(db,p,seg,bound,record['sha256'])
     if candidates:
@@ -126,7 +109,7 @@ def _checked_cut(db,path,segment,target,job_id,details):
     if (target!='分镜' or segment['id']!=details.get('segment_id') or not current_cut_repair(db,path,details)):
         raise Conflict('首帧衔接修复的当前证据、候选或任务范围已变化')
     try:
-        manifest,_=_manifest(path,job_id)
+        manifest,_=launched_manifest(path,job_id)
         shown=[(x.get('observation_id'),x['asset_id'],x['sha256']) for x in manifest]
         expected=[(details['observation_id'],details['asset_id'],details['image_sha256'])]
         expected.extend((None,x['candidate_id'],x['sha256']) for x in details['candidates'])

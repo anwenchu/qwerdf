@@ -9,11 +9,13 @@ from pathlib import Path
 from .av_evidence import apply_evidence
 from . import av_history, av_inputs
 from .av_media import digest, local_probe, motion_samples, packet_hashes, read_json, sha
-from .dialogue_audio import analyze_audio, dialogue_window
+from .dialogue_audio import analyze_audio
+from .dialogue_timing import dialogue_windows
 from .engine import project_engine_dir, write_atomic
 from .local_performance import annotate
 
 CACHE=Path(__file__).resolve().parents[1]/'work'/'av-reviews'
+SUMMARY_VERSION=2  # Older summaries measured planned dialogue at unedited speed.
 HANDOFF=('type','time_space','character_eyeline','action_props','visual_bridge','sound_bridge','orientation_cue')
 RISK_TEXT={
     'stale_input':'素材不属于当前输入版本', 'unverified_input':'无法核实素材输入版本',
@@ -115,6 +117,12 @@ def timeline(raw, *, manifest=None):
         if not _number(out) or out<=source:raise ValueError('镜头出点无效')
         clip=dict(shot=shot,start=start,end=end,take=take,source_in=source,source_out=out,
                   placeholder=placeholder,issues=[],manifest_version=2 if v2 else 1)
+        decision=item.get('decision')
+        if isinstance(decision,dict) and 'lines' in decision:
+            marks=decision['lines']
+            clip['decision']={'lines':[
+                {k:m.get(k) if isinstance(m,dict) and _number(m.get(k)) else None for k in ('start','end')}
+                for m in marks] if isinstance(marks,list) else None}
         _clip_risks(item,clip,dur)
         clips.append(clip)
         start=end
@@ -164,13 +172,11 @@ def _manifest(root,movie,workflow,media_sha):
 
 
 def _dialogue(shot,c):
-    lines=[]
-    for d in _rows(shot,'dialogue'):
-        window=dialogue_window(d,c['start'],c['end'],c['source_in'])
-        lines.append(dict(speaker=str(d.get('speaker') or ''),text=str(d.get('text') or ''),
-                          delivery=str(d.get('delivery') or 'on_screen'),**window,
-                          timing_source='planned' if window['start'] is not None else 'unknown'))
-    return lines
+    lines=_rows(shot,'dialogue')
+    windows=dialogue_windows(lines,c,c['start'],c['end'])
+    return [dict(speaker=str(d.get('speaker') or ''),text=str(d.get('text') or ''),
+                 delivery=str(d.get('delivery') or 'on_screen'),**window)
+            for d,window in zip(lines,windows)]
 
 
 def _source(root,takes,c):
@@ -221,9 +227,10 @@ def _cut(left,right,handoffs):
         right['issues']=[i for i in right['issues'] if i['code'] not in boundary]
         if a.get('tail_dbfs') is not None and b.get('head_dbfs') is not None:
             cut['level_delta_db']=round(b['head_dbfs']-a['tail_dbfs'],1)
-        x=left['dialogue'][-1].get('end') if left['dialogue'] else None
-        y=right['dialogue'][0].get('start') if right['dialogue'] else None
-        if x is not None and y is not None:
+        outgoing,incoming=left['dialogue'],right['dialogue']
+        if outgoing and incoming and all(line.get('complete') for line in outgoing+incoming):
+            x=max(line['end'] for line in outgoing)
+            y=min(line['start'] for line in incoming)
             cut['pause_seconds']=round(y-x,3)
         lwords,rwords=left.get('speech_segments') or [],right.get('speech_segments') or []
         if lwords and rwords:
@@ -234,7 +241,7 @@ def _cut(left,right,handoffs):
         if cut['pause_seconds'] is not None and cut['pause_seconds']<.18:
             observed=cut.get('asr_gap_seconds')
             hint='' if observed is None else f'，转录间隔约 {observed:.2f} 秒'
-            _issue(cut,'reaction_tight',f"计划句间仅 {cut['pause_seconds']:.2f} 秒{hint}，回听句尾并检查听者反应",
+            _issue(cut,'reaction_tight',f"对白时窗间隔仅 {cut['pause_seconds']:.2f} 秒{hint}，回听句尾并检查听者反应",
                    'info' if observed is not None and observed>=.18 else 'warning')
     return cut
 
@@ -285,6 +292,7 @@ def build_report(root,movie,*,evidence=None,measurements=None,locale=None):
     packets=packet_hashes(video,clips)
     motion=motion_samples(video,clips)
     audio=analyze_audio(video,clips)
+    from .performance_windows import locate
     for i,c in enumerate(clips):
         c['audio']=audio[i]
         c['issues'].extend(audio[i].pop('issues'))
@@ -299,8 +307,8 @@ def build_report(root,movie,*,evidence=None,measurements=None,locale=None):
                 _issue(c,'short_video','实际解码画面未覆盖剪辑清单时长','blocker')
             if m.get('largest_change',0)>14 and m['time'] and c['start']+.18<m['time']<c['end']-.18:
                 _issue(c,'internal_jump','镜内画面变化集中，检查道具位置、场景和动作是否突然改变',t=m['time'])
-            if m.get('near_still_seconds',0)>=2 and c['dialogue']:
-                _issue(c,'held_frame','对白镜头中画面长时间接近静止，核对是否冻结或有意留白','info')
+            if m.get('near_still_seconds',0)>=2:
+                _issue(c,'held_frame','画面长时间接近静止，核对是有意留白还是缺少预期反应','info')
         risks=set(c['risks'])
         c['source_traceable']=bool(c['source_sha256'])
         c['render_input_current']=(False if 'stale_input' in risks else
@@ -312,6 +320,13 @@ def build_report(root,movie,*,evidence=None,measurements=None,locale=None):
                        for s in (source,current))
         c['input_current']=(source==current if comparable else
                             False if c['render_input_current'] is False else None)
+        if c['input_current'] is True:
+            c['replays']=locate(shots.get(c['shot']),c,c['start'],c['end'],clips[-1]['end'])
+            action=next((r for r in c['replays'] if r['label']=='动作与反馈'),None)
+            if (action and m.get('samples',0)>=3 and m.get('largest_change',1)<.8
+                    and m.get('near_still_seconds',0)<2):
+                _issue(c,'held_frame','本镜计划有动作，抽样变化很小，回看动作落点与人物反馈','info',
+                       t=max(c['start'],action['start']))
         if c['input_current'] is False and 'stale_input' not in risks:
             _issue(c,'current_input_changed','原片与当前创作输入不符，旧片观察仅供参考')
         elif c['input_current'] is None and c['manifest_version']==2 and 'unverified_input' not in risks:
@@ -467,7 +482,7 @@ def saved_summary(root,movie,*,expected_sha256=None,expected_manifest=None):
         if file.is_symlink() or not file.is_file() or file.stat().st_size>512*1024:return None
         record=read_json(file)
         summary=record['summary']
-        if (record.get('line_history_version')!=1 or not isinstance(summary,dict)
+        if (record.get('line_history_version')!=SUMMARY_VERSION or not isinstance(summary,dict)
                 or not isinstance(record['sources'],list) or len(record['sources'])>4000
                 or not record.get('evidence_revision') or record['evidence_revision']!=av_history.revision(file.parent)
                 or record['stamp']!=_stamp(root,movie,record['sources'])
@@ -481,7 +496,7 @@ def saved_summary(root,movie,*,expected_sha256=None,expected_manifest=None):
         if len(findings)>12 or any(i.get('level') not in ('blocker','warning') or not _number(i.get('time'))
                                    or not isinstance(i.get('message'),str) for i in findings):
             return None
-        return summary
+        return dict(summary,evidence_revision=record['evidence_revision'])
     except (OSError,ValueError,TypeError,AttributeError,KeyError,RuntimeError,OverflowError):
         return None
 
@@ -498,7 +513,7 @@ def _save_summary(root,movie,report,dependencies=()):
                 refs={k:i[k] for k in ('issue_id','line_index') if k in i}
                 findings.append(dict(keys,**refs,code=i['code'],level=i['level'],time=i['time'],message=i['message'][:240]))
     findings.sort(key=lambda i:(i['level']!='blocker',i['time']))
-    data=dict(line_history_version=1,summary=dict(report['summary'],video_sha256=report['video_sha256'],findings=findings[:12]),
+    data=dict(line_history_version=SUMMARY_VERSION,summary=dict(report['summary'],video_sha256=report['video_sha256'],findings=findings[:12]),
               stamp=_stamp(root,movie,sources),sources=sources,evidence_revision=av_history.revision(_cache(root)))
     side=movie.with_suffix('.json')
     if side.is_file():

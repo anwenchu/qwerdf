@@ -2,6 +2,8 @@
 import math
 import re
 
+from .dialogue_timing import dialogue_windows, project
+
 
 def _number(x):
     return type(x) in (int, float) and 0 <= x < math.inf
@@ -26,10 +28,20 @@ def _windows(items, source, out, start, duration, *, planned):
     keys = ('at', 'until') if planned else ('start', 'end')
     for item in items:
         a, b = (_dict(item).get(k) for k in keys)
-        if _number(a) and _number(b) and source <= a < b <= out:
-            scale = duration / (out - source)
-            result.append((start + (a-source)*scale, start + (b-source)*scale, item))
+        bounds = project(a, b, source, out, start, start + duration)
+        if bounds and source <= a < b <= out:
+            result.append((*bounds, item))
     return sorted(result, key=lambda w: w[0]), len(result) == len(items)
+
+
+def _dialogue(clip, lines, start, end):
+    if not isinstance(lines, list):
+        return [], False
+    windows = dialogue_windows(lines, clip, start, end)
+    result = [(w['start'], w['end'], dict(_dict(line), timing_source=w['timing_source']))
+              for line, w in zip(lines, windows) if w.get('complete')]
+    marks = _dict(clip.get('decision')).get('lines', [])
+    return sorted(result, key=lambda w: w[0]), len(result) == len(lines) and bool(lines or not marks)
 
 
 def _edges(items):
@@ -49,13 +61,7 @@ def reveal_windows(clip, shot, duration):
         return []
     args = (source, out, 0, duration)
     cues, _ = _windows(_dict(shot.get('execution')).get('cues', []), *args, planned=True)
-    lines = shot.get('dialogue', [])
-    marks = _dict(clip.get('decision')).get('lines')
-    # The editor records one source window per native line, in script order.
-    if marks is not None:
-        lines = [dict(_dict(mark), text=_dict(line).get('text')) for mark, line in zip(marks, lines)] if (
-            isinstance(lines, list) and isinstance(marks, list) and len(marks) == len(lines)) else []
-    dialogue, _ = _windows(lines, *args, planned=marks is None)
+    dialogue, _ = _dialogue(clip, shot.get('dialogue', []), 0, duration)
     result = []
     for role, label in (('hook', '开场'), ('turn', '转折'), ('payoff', '回报')):
         phrase = reveal.get(role)
@@ -158,15 +164,14 @@ def build(clips, fps, shots, *, target_seconds=None, av=None, video_sha256=None)
         if not intact or not safe:
             row.append('动作时窗缺损')
         plan = shot.get('dialogue')
-        marked = decision.get('lines')
-        use_marks = bool(isinstance(plan, list) and plan and isinstance(marked, list) and len(marked) == len(plan))
-        lines, complete = _windows(marked if use_marks else plan, *args, planned=not use_marks)
-        if not complete or (marked and not use_marks):
+        lines, complete = _dialogue(c, plan, start, end)
+        if not complete:
             row.append('对白时窗缺损')
             unknown.append(i)
             previous = None
         elif lines:
             for a, b, item in _edges(lines):
+                use_marks = item['timing_source'] == 'marked'
                 speaker = '' if use_marks else _text(item.get('speaker'), 8)
                 text = '' if use_marks else _text(item.get('text'), 16)
                 row.append(f"{'对白标注' if use_marks else '拟对白'}{speaker} {a:.2f}–{b:.2f}"

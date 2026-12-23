@@ -145,16 +145,18 @@ def _beat_frames(clip,shot,fps):
     if not isinstance(decision,dict):decision={}
     execution=shot.get('execution')
     cues=execution.get('cues') if isinstance(execution,dict) else None
-    for spans,a,b in ((decision.get('keep'),'start','end'),(decision.get('lines'),'start','end'),
-                      (cues,'at','until'),(shot.get('dialogue'),'at','until')):
+    from .dialogue_timing import project
+    # An explicit editor mark replaces the planned line, even if the earlier
+    # plan is still present. Do not spend scarce frames on both timelines.
+    lines=(decision['lines'],'start','end') if 'lines' in decision else (shot.get('dialogue'),'at','until')
+    for spans,a,b in ((decision.get('keep'),'start','end'),lines,(cues,'at','until')):
         if not isinstance(spans,list):continue
         for span in spans:
             if not isinstance(span,dict):continue
             left,right=span.get(a),span.get(b)
-            if not all(type(v) in (int,float) and 0<=v<math.inf for v in (left,right)):continue
-            if right<=left or left>=end or right<=start:continue
-            lo=(max(left,start)-start)/(end-start)*n
-            hi=(min(right,end)-start)/(end-start)*n
+            projected=project(left,right,start,end,0,n)
+            if not projected or left>=end or right<=start:continue
+            lo,hi=max(0,projected[0]),min(n,projected[1])
             # Inside the action, then at its landing and the listener's reaction.
             yield min(n-1,int((lo+hi)/2+1e-8))
             yield min(n-1,max(0,math.ceil(hi-1e-8)-1))

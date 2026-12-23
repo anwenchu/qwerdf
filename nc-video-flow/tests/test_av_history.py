@@ -144,6 +144,15 @@ class ReviewHistoryTests(unittest.TestCase):
         with patch.object(av,'sha',side_effect=AssertionError('polling must not hash files')):
             self.assertIsNone(av.saved_summary(self.root,self.movie,expected_manifest=published))
 
+    def test_previous_timing_summary_expires_but_observations_survive(self):
+        self.save('实听末句')
+        path=av._summary_file(self.root,self.movie)
+        old=json.loads(path.read_text())
+        old['line_history_version']=1
+        path.write_text(json.dumps(old))
+        self.assertIsNone(av.saved_summary(self.root,self.movie))
+        self.assertIn('实听末句',str(self.case.review()['clips'][0]['issues']))
+
     def test_legacy_risks_and_shared_dialogue_window(self):
         self.rows[0].update(issues=['视频短于计划，预览以末帧占位补足','素材不属于当前输入版本'])
         self.case.shots[0]['dialogue'][0].update(at=.6,until=1.7)

@@ -79,6 +79,10 @@ def _manifest(db, job_id, engine_id, evidence, quote, issued_at, issuer):
         raise Conflict('没有可提交的视频任务')
     from .video_policy import check_kind
     check_kind(db,job['shot_id'],job['kind'],job['issue_key'],job_id)
+    if job['kind']=='video':
+        from . import action_match
+        path=Path(db.execute('PRAGMA database_list').fetchone()['file']).parent
+        action_match.check(db,path,project,job['shot_id'],job_id=job_id)
     from .retake import verify
     confirmation = verify(db,job)
     segment = db.execute('SELECT * FROM segments WHERE id=?', (job['segment_id'],)).fetchone()

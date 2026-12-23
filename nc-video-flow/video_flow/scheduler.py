@@ -24,8 +24,10 @@ def _origin(db, job):
     if not key.startswith('local:'):
         return {}
     event_id = key[6:].split(':retry:',1)[0]
-    row = db.execute("SELECT kind,payload FROM events WHERE id=? AND kind IN ('local_continuation','preview_failed')",(event_id,)).fetchone()
+    row = db.execute("SELECT kind,payload FROM events WHERE id=? AND kind IN ('local_continuation','preview_failed','video_result')",(event_id,)).fetchone()
     if not row:return {}
+    if row['kind']=='video_result':
+        return {'action':'video_result','video_job_id':json.loads(row['payload']).get('job_id')}
     return {'action':'preview_failed'} if row['kind']=='preview_failed' else json.loads(row['payload'])
 
 
@@ -43,7 +45,43 @@ def require_submission_scope(store, project_id):
                 raise PermissionError('复核已下载视频期间只允许本地审片和剪辑，禁止新建或重发视频')
 
 
-def ready_segments(store, db, exclude=()):
+def _action_links(store, db):
+    """Defer only unmade followers. The submission check still verifies the actual media."""
+    from pathlib import Path
+    from .action_match import dependencies
+    from .engine import project_engine_dir
+    project=dict(db.execute('SELECT id,engine_dir FROM project').fetchone())
+    try:
+        path=Path(db.execute('PRAGMA database_list').fetchone()['file']).parent
+        links=dependencies(project_engine_dir(dict(project,path=path)))
+    except (ValueError,OSError,TypeError,KeyError,AttributeError,RuntimeError):
+        # Leave malformed plans visible for diagnosis, never authorize a shoot here.
+        return set(), {}
+    waiting, followers=set(), {}
+    if not links:return waiting, followers
+    shots=db.execute("""SELECT h.id,h.engine_id,h.segment_id,s.stage,s.status,
+        EXISTS(SELECT 1 FROM jobs j WHERE j.shot_id=h.id AND j.kind IN ('video','video_retake')
+            AND j.state IN ('queued','submitting','submitted','running','unknown')) AS active,
+        EXISTS(SELECT 1 FROM jobs j WHERE j.shot_id=h.id AND j.kind IN ('video','video_retake')
+            AND j.script_id=s.script_id AND j.segment_version=s.version AND j.state IN ('completed','failed')
+            UNION ALL SELECT 1 FROM assets a WHERE a.shot_id=h.id AND a.kind='video'
+            AND a.state IN ('candidate','selected') AND a.script_id=s.script_id
+            AND coalesce(a.effective_version,a.segment_version)=s.version) AS settled
+        FROM shots h JOIN segments s ON s.id=h.segment_id ORDER BY s.position,h.position,h.id""").fetchall()
+    for before,after in zip(shots,shots[1:]):
+        edge=links.get(after['engine_id'])
+        if (not edge or not before['engine_id'] or edge.get('from')!=before['engine_id']
+                or after['stage']!='视频' or after['active'] or after['settled'] or after['status']=='blocked'):
+            continue
+        if before['active'] or (not before['settled'] and before['status']!='blocked'
+                               and before['stage'] not in ('剪辑','完成')):
+            waiting.add(after['id'])
+        else:
+            followers[before['id']]=after['segment_id']
+    return waiting, followers
+
+
+def ready_segments(store, db, exclude=(), *, waiting=None):
     """Pick work unaffected by a local wait. Leave completed takes to result review."""
     busy = set(exclude)
     for row in db.execute("""SELECT payload FROM events WHERE
@@ -58,19 +96,23 @@ def ready_segments(store, db, exclude=()):
         sid = seg['id']
         if sid in busy or (sid,seg['version']) in busy or not store.can_continue_segment(db,seg):
             continue
-        if seg['stage']=='视频' and not db.execute("""SELECT 1 FROM shots s WHERE s.segment_id=?
+        if seg['stage']=='视频':
+            if waiting is None:
+                waiting,_=_action_links(store,db)
+            unmade=db.execute("""SELECT s.id FROM shots s WHERE s.segment_id=?
             AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.shot_id=s.id AND j.kind IN ('video','video_retake')
             AND (j.state IN ('queued','submitting','submitted','running','unknown')
                  OR (j.segment_version=? AND j.script_id=? AND j.state IN ('completed','failed'))))
             AND NOT EXISTS (SELECT 1 FROM assets a WHERE a.shot_id=s.id AND a.kind='video'
-                AND a.state IN ('selected','candidate') AND a.script_id=? AND coalesce(a.effective_version,a.segment_version)=?)
-            LIMIT 1""",(sid,seg['version'],seg['script_id'],seg['script_id'],seg['version'])).fetchone():
-            continue
+                AND a.state IN ('selected','candidate') AND a.script_id=? AND coalesce(a.effective_version,a.segment_version)=?)""",
+                (sid,seg['version'],seg['script_id'],seg['script_id'],seg['version']))
+            if not any(shot[0] not in waiting for shot in unmade):
+                continue
         ready.append(sid)
     return ready
 
 
-def _queue_ready(store, db, p, job, decision, previous):
+def _queue_ready(store, db, p, job, decision, previous, *, after_video=None):
     from .store import LOCAL_PENDING_WHERE
     excluded = {decision.get('segment_id')}
     if decision['outcome']=='waiting_provider':
@@ -84,13 +126,27 @@ def _queue_ready(store, db, p, job, decision, previous):
             if row:
                 data = json.loads(row['payload'])
                 excluded.add(data.get('request',data).get('segment_id'))
-    ids = ready_segments(store, db, excluded if decision['outcome']!='done' else ())
+    if after_video:
+        # A result worker may already have advanced its own segment to editing.
+        # Target the next shot explicitly instead of reopening that earlier stage.
+        waiting,followers=_action_links(store,db)
+        row=db.execute("""SELECT shot_id FROM jobs WHERE id=? AND kind IN ('video','video_retake')
+                          AND state IN ('completed','failed')""",(after_video,)).fetchone()
+        sid=followers.get(row[0]) if row else None
+        if not sid or sid not in ready_segments(store,db,waiting=waiting):return False
+        ids=[sid]
+    else:
+        ids = ready_segments(store, db, excluded if decision['outcome']!='done' else ())
     if not ids:
         return False
-    if db.execute(f"SELECT 1 FROM events WHERE {LOCAL_PENDING_WHERE} AND kind='local_continuation' AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.action') END='continue_ready'").fetchone():
-        return True
-    fingerprint = store.production_fingerprint(db)
     targets = {r['id']:r['version'] for r in db.execute('SELECT id,version FROM segments') if r['id'] in ids}
+    for row in db.execute(f"""SELECT payload FROM events WHERE {LOCAL_PENDING_WHERE}
+            AND kind='local_continuation' AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.action') END='continue_ready'"""):
+        pending=json.loads(row[0])
+        if not after_video or (pending.get('script_id')==p['script_id'] and sid in (pending.get('segment_ids') or [])
+                               and (pending.get('segment_versions') or {}).get(sid)==targets[sid]):
+            return True
+    fingerprint = store.production_fingerprint(db)
     if (previous.get('action')=='continue_ready' and previous.get('fingerprint')==fingerprint
             and previous.get('segment_ids')==ids):
         return True
@@ -382,6 +438,10 @@ def on_exit(store, db, path, job, state, decision, progress, stop, recoverable_e
         if decision.get('recovery')=='review_download' and not single:
             if _queue_download_review(store,db,p,job,decision):
                 return
+        if (not single and decision['outcome'] in ('done','superseded')
+                and previous.get('action') in ('video_result','review_download') and previous.get('video_job_id')
+                and _queue_ready(store,db,p,job,decision,previous,after_video=previous['video_job_id'])):
+            return
     _general(store,db,job,p,path,previous,state,recoverable_exit,detail)
 
 
@@ -407,6 +467,12 @@ def _general(store,db,job,p,path,previous,state,recoverable_exit,detail):
         if preview_work and not (recoverable_exit or stale_work or policy(db)):
             if not _queue_ready(store,db,p,job,{'outcome':'done'},previous):
                 _waiting_preview(store,db,p,job,blocked=blocked_preview)
+            return
+        if ((waiting or unknown) and other_work and not (recoverable_exit or stale_work or policy(db))
+                and _action_links(store,db)[0]):
+            # A provisional preview may have already consumed the edit turn.
+            # Never wake a generic worker solely to wait for the same take.
+            _queue_ready(store,db,p,job,{'outcome':'done'},previous)
             return
         if recoverable_exit or other_work or (not waiting and not unknown and not price_wait):
             fingerprint=store.production_fingerprint(db)

@@ -56,6 +56,14 @@ class OfflineReviewTests(unittest.TestCase):
         self.assertEqual(self.candidate.read_text(), 'alternate')
         self.assertEqual(list(self.output.parent.iterdir()), [self.output])
 
+    def test_editor_marks_and_plans_have_distinct_playback_labels(self):
+        self.shots[0]['dialogue'] = [dict(start=.1, end=.5, timing_source='marked'),
+                                     dict(start=.7, end=1.6, timing_source='planned')]
+        self.report['cuts'][0]['pause_seconds'] = .6
+        content = self.render()
+        for label in ('剪辑标注', '计划时段', '对白时窗间隔'):
+            self.assertIn(label, content)
+
     def test_escaped_fields_no_absolute_paths_or_remote_resources(self):
         payload = '</script><img src="https://example.org/" onerror="bad()">'
         self.report.update(title=payload, note=payload)

@@ -140,7 +140,8 @@ def _lines(planned, heard, times, origin, duration, issue, missing):
             missing.append(label+'表演反应')
         start, end = expected.get('start'), expected.get('end')
         if _number(start) and _number(end) and (b+origin <= start or a+origin >= end):
-            issue('timing', 'warning', label+'实听时段与计划窗口不重叠，请核对剪点', a)
+            source = '剪辑标注' if expected.get('timing_source') == 'marked' else '计划'
+            issue('timing', 'warning', label+f'实听时段与{source}窗口不重叠，请核对剪点', a)
 
 
 def line_issue_id(signature, index, code):

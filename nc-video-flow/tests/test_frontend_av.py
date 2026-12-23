@@ -48,6 +48,22 @@ class FrontendAvTests(unittest.TestCase):
         done=subprocess.run(['node','-e',BOOTSTRAP+body],input=dashboard_source(),capture_output=True,text=True,timeout=10)
         self.assertEqual(done.returncode,0,done.stderr)
 
+    def test_keep_cut_displays_original_concern_and_separate_evidence(self):
+        self.execute(r'''
+const preview={id:'edit',script_id:'v',state:'candidate'};
+const question={label:'首看疑点待复核 · 动作',at:1.25,evidence:'门后露出 <影子>'};
+const check={retained:false,form:{revision:'rev',observations:{rough:question}}};
+const r={asset_id:'edit',cut_check:check,screening:{state:'observed',
+ dimensions:[{label:'动作',at:1.25,score:3,blocker:true,evidence:'没见人走近'}]}};
+const p={id:'proj',script_id:'v',release_review:r};
+assert(context.releaseNotice(p,preview).includes('retain-cut proj edit'));
+check.retained=true;
+const note=context.releaseNotice(p,preview),look=context.firstLook(p,preview);
+assert(note.includes('1.25 秒')&&note.includes('&lt;影子&gt;')&&!note.includes('待复核'));
+assert(look.includes('首看疑点已复核')&&look.includes('没见人走近')&&look.includes('3/10'));
+assert.strictEqual(context.releaseNotice(p,{...preview,state:'historical'}),'');
+''')
+
     def test_first_look_has_version_scope_and_escapes_observations(self):
         self.execute(r'''
 const p={script_id:'v',release_review:{asset_id:'p',screening:{state:'observed',
@@ -62,15 +78,21 @@ assert.strictEqual(context.firstLook(p,{...preview,id:'old'}),'');
 assert.strictEqual(context.firstLook(p,{...preview,state:'historical'}),'');
 ''')
 
-    def test_report_preserves_source_issues_and_only_uses_planned_ranges(self):
+    def test_report_preserves_source_issues_and_only_uses_known_ranges(self):
         self.execute(r'''
+report.clips[0].replays=[{start:7.3,end:8.45,label:'收声与反应'}];
 const html=context.avReviewHTML(report);
+assert(html.includes('收声与反应')&&html.includes('data-av-start="7.3" data-av-end="8.45"'));
 for(const text of ['切点与衔接','镜头与对白','部分核实','含占位','<strong>阻断','5.25 秒','动作跳变 &lt;script&gt;',
  '来源 &lt;清单&gt;','口型待核对','对白节奏偏快','雨声','方位线索','向左','&lt;左边&gt;','迟疑',
  '计划时段，实际发声待核实','素材 T2','原素材 1 秒 至 5.5 秒','回看范围待核实'])assert(html.includes(text),text);
 assert(html.includes('data-av-start="6.125" data-av-end="7.75"'));
 assert(html.includes('data-av-start="4.25" data-av-end="6.25"'));
 assert(!html.includes('data-av-start="8"')&&!html.includes('<script>')&&!html.includes('审查通过'));
+const marked=context.avReviewHTML({...report,clips:[{...report.clips[0],dialogue:[
+ {start:8,end:9,timing_source:'marked'}, {start:9,end:10,timing_source:'marked'}]}]});
+assert(marked.includes('剪辑标注，需回听核实')&&marked.includes('data-av-start="8" data-av-end="9"'));
+assert(!marked.includes('data-av-start="9"'));
 const single=context.avReviewHTML({...report,cuts:[]});
 assert(single.includes('data-av-tab="clips" aria-pressed="true"'));
 assert(!single.includes('自动识别文字'));

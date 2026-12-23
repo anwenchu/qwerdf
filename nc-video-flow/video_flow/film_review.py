@@ -104,8 +104,10 @@ def prepare(store,project,job,details,task,sample):
     task.prompt+=json.dumps(feedback,ensure_ascii=False,separators=(',',':'))+'\n'
     if not sample:return
     try:
+        from .performance_windows import cut
         task.prompt+=film_timeline.build(sample['clips'],sample['fps'],sample['shots'],
             target_seconds=project.get('duration'),av=project.get('av_review'),video_sha256=details['output_sha256'])
+        task.prompt+=cut(sample)
     except (ValueError,KeyError,TypeError,OverflowError,AttributeError):
         task.prompt+='排演时间轴待核，须核对本版原片和剪辑清单。'
     task.prompt+=('\n现在对本版实片做专业复看。先依据实际可见可听内容，'

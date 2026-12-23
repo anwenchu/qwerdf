@@ -8,6 +8,7 @@ from array import array
 from pathlib import Path
 
 from .engine import environment
+from .dialogue_timing import dialogue_window, dialogue_windows
 
 
 _RATE = 48000
@@ -120,31 +121,17 @@ def _issue(row, code, level, message, time):
     row['issues'].append(dict(code=code, level=level, message=message, time=round(time, 3)))
 
 
-def dialogue_window(line, start, end, source_in=0):
-    """Map the planned source interval to preview time without claiming it was heard."""
-    at = _number(line.get('at')) if isinstance(line, dict) else None
-    until = _number(line.get('until')) if isinstance(line, dict) else None
-    source_in = _number(source_in)
-    if at is None or until is None or not 0 <= at < until or source_in is None or source_in < 0:
-        return dict(at=None, until=None, start=None, end=None, trimmed=None, cut_at=None)
-    a, b = start + (at - source_in), start + (until - source_in)
-    lo, hi = round(max(start, a), 6), round(min(end, b), 6)
-    trimmed = lo - a > .050001 or b - hi > .050001 or hi <= lo
-    return dict(at=at, until=until, start=lo if lo < hi else None, end=hi if lo < hi else None,
-                trimmed=trimmed, cut_at=(start if a < start else end) if trimmed else None)
-
-
-def _dialogue(row, lines, start, end, source_in, track):
+def _dialogue(row, lines, start, end, clip, track):
     timed = []
-    for index, line in enumerate(lines, 1):
-        planned = dialogue_window(line,start,end,source_in)
-        lo, hi = planned['start'], planned['end']
-        window = dict(index=index, start=lo, end=hi, trimmed=planned['trimmed'], silence_ratio=None)
+    for index, timing in enumerate(dialogue_windows(lines, clip, start, end), 1):
+        lo, hi = timing['start'], timing['end']
+        window = dict(index=index, **timing, silence_ratio=None)
         row['dialogue_windows'].append(window)
-        if planned['trimmed']:
+        label = '剪辑标注' if timing['timing_source'] == 'marked' else '计划'
+        if timing['trimmed']:
             _issue(row, 'dialogue_trimmed', 'blocker' if lo is None else 'warning',
-                   f'第 {index} 句计划时窗被完全剪去' if lo is None else f'第 {index} 句计划时窗被部分裁切，需试听',
-                   planned['cut_at'])
+                   f'第 {index} 句{label}时窗被完全剪去' if lo is None else f'第 {index} 句{label}时窗被部分裁切，需试听',
+                   timing['cut_at'])
         if lo is None:
             continue
         timed.append((lo, hi))
@@ -155,7 +142,7 @@ def _dialogue(row, lines, start, end, source_in, track):
                 window['silence_ratio'] = ratio
                 if ratio >= .9 and hi - lo >= .18:
                     _issue(row, 'silent_dialogue', 'blocker' if hi - lo >= .5 else 'warning',
-                           f'第 {index} 句计划时窗内至少九成为低电平，需试听核对', lo)
+                           f'第 {index} 句{label}时窗内至少九成为低电平，需试听核对', lo)
     if any(w['trimmed'] is None for w in row['dialogue_windows']):
         _issue(row, 'dialogue_timing_missing', 'info', '对白缺少有效源时窗，无法逐句核对', start)
         if row['status'] == 'measured' and row['silence_ratio'] == 1 and end - start >= .5:
@@ -163,11 +150,11 @@ def _dialogue(row, lines, start, end, source_in, track):
     if timed and len(timed) == len(lines):
         last = max(b for _, b in timed)
         gap = row['reaction_gap_seconds'] = round(end - last, 3)
-        if not any(w['trimmed'] for w in row['dialogue_windows']):
+        if all(w.get('complete') for w in row['dialogue_windows']):
             if gap < .12:
-                _issue(row, 'dialogue_near_cut', 'warning', '计划句尾距剪点不足 120 毫秒，需试听尾音', last)
+                _issue(row, 'dialogue_near_cut', 'warning', '对白窗尾距剪点不足 120 毫秒，需试听尾音', last)
             elif gap < .25:
-                _issue(row, 'short_reaction_gap', 'info', '计划句尾到剪点的反应停顿不足 250 毫秒，需核对节奏', last)
+                _issue(row, 'short_reaction_gap', 'info', '对白窗尾到剪点的反应停顿不足 250 毫秒，需核对节奏', last)
 
 
 def analyze_audio(video: Path, clips: list[dict], *, ffmpeg=None) -> list[dict]:
@@ -221,5 +208,5 @@ def analyze_audio(video: Path, clips: list[dict], *, ffmpeg=None) -> list[dict]:
                 delta = row['head_dbfs'] - rows[i - 1]['tail_dbfs']
                 if abs(delta) >= 15:
                     _issue(row, 'cut_level_jump', 'warning', f'剪点前后 120 毫秒响度相差 {abs(delta):.1f} dB，需试听', start)
-        _dialogue(row, lines, start, end, _number(clip.get('source_in', 0)), track)
+        _dialogue(row, lines, start, end, clip, track)
     return rows

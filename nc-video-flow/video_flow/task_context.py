@@ -88,6 +88,12 @@ def prepare_task(store, project, job, production, engine):
                                             retry=bool(event.get('launch_attempts')))
             else:
                 task.prompt += _continuation(store, project['id'], details)
+        if (stage=='视频' and os.environ.get('VIDEO_FLOW_SIMULATION')!='1'
+                and not details.get('reuse_only') and details.get('action') in (None,'continue_ready')
+                and kind not in ('rollback_requested','preview_failed')):
+            from .action_match import attach
+            repair=details.get('failed_job_id') if reason=='视频提交前检查未通过' else None
+            attach(store, project, task, focus if details.get('action')=='continue_ready' or repair else [], repair=repair)
         if os.environ.get('VIDEO_FLOW_SIMULATION') == '1':
             from .simulation_prompts import guidance
             task.prompt += guidance(project, kind, reason, task.images)
@@ -174,7 +180,7 @@ def _bound_review(project, job, production, engine):
 先用 job {pid} --kind review --segment <段落ID> --segment-version <版本> --script-id <段落稿> --request-key progress:{jid}:review 登记本轮进度，
 用 job-update 标明 running 和具体镜号，结束时按实际结果更新。禁止生成、导入、改绑、重选或重发图片和视频，禁止再次发起观察。
 对每组本轮附图执行 visual-check {pid} <观察ID> --details，须 current_version 和 inputs_match 均为 true，binding_state 为 matched。
-按剧本与分镜复看主图、参考、身份、解剖、左右手、道具、起始动作、视线、空间和前后接切。分别写出可见依据及关键不确定项。不可照抄旧结论或把文字描述当作看图。
+按剧本与分镜复看主图、参考、身份、解剖、左右手、道具、起始动作、视线、空间和前后接切。对照最终请求与 context.rehearsal 检查脸、手、施力目标有没有表演空间，后果是否提前泄露。分别写出可见依据及关键不确定项。不可照抄旧结论或把文字描述当作看图。
 用 review {pid} <段落ID> --stage 首帧 --shot <镜头ID> --version <版本> --script-id <段落稿> --job-id {jid} --verdict <pass或fail或uninspected> --evidence <证据> 并带下述附图参数。
 {FRAME_RESOLUTIONS}
 只处理附图镜头，保留其他镜头的有效证据。关键疑点须保留待检查，真实阻断如实记录，不能强行通过。
@@ -222,10 +228,12 @@ def _video(store, project, production, job_id, details, task):
             task.manifest.append({'path':image,'sha256':source['sha256'],
                 'observation_id':None,'asset_id':None,'video_job_id':source['job_id'],
                 'video_take_id':source['take_id'],'video_sha256':source['source_sha256'],
-                'audio_track':source['audio_track']})
-            prompt += ('\n本会话附图是该视频的六格等间隔抽样，视频任务 '+source['job_id']+
+                'audio_track':source['audio_track'],'sample_times':source['sample_times']})
+            prompt += (f'\n附图 {len(task.images)} 来自视频任务 '+source['job_id']+
                        '，take '+source['take_id']+'，源文件 SHA256 '+source['source_sha256']+
-                       '，时长约 '+str(round(source['duration'],2))+' 秒。逐格观察仅用于发现可见问题；'
+                       '，时长约 '+str(round(source['duration'],2))+' 秒。逐行从左到右的原片帧时间（秒）为 '+
+                       str(source['sample_times'])+'，不足六格留黑。同版排演仅辅助定位，缺时标时取样覆盖首尾。'
+                       '按实片核对剪入剪出、动作接触与后果、说话者和听者的反应。逐格观察仅用于发现可见问题。'
                        '抽样不覆盖全部画面，也没有声音，不能据此判断动态、对白、口型或整段质量通过。'
                        '技术探测音轨：'+({True:'存在音轨',False:'没有音轨',None:'无法确认'}[source['audio_track']])+
                        '；音轨存在不代表有声音或对白正确，没有音轨时应结合镜头声音设计判断问题。'
@@ -233,6 +241,8 @@ def _video(store, project, production, job_id, details, task):
                        '通过视频逐镜 review 记录实际看见的抽样内容、视频任务 ID、take 和源文件 SHA256，明确声音与格间动态待检查；'
                        '逐镜 review 加 `--video-sample-job '+job_id+'`，由服务核对该任务的附图启动凭据及当前源视频；整段 review 不加。'
                        '核对失败时不要声称来源已核实，先排查版本和素材。抽样与音轨探测不是完整视听审查，不得将其记为视频通过。')
+            from .performance_windows import take
+            prompt += take(source)
         except (OSError,ValueError,KeyError,StopIteration,subprocess.SubprocessError):
             if directory:
                 from .visual_attachments import cleanup
@@ -388,6 +398,7 @@ def _continuation(store, project_id, details):
         prompt += ('\n视频在提交前检查失败，尚未发送；任务 ID：'+str(details.get('failed_job_id'))+
                    '。读取任务状态和具体阻断原因，核对当前版本、首帧、价格及预算；'
                    '自行修复可确认的问题。只有原任务仍为 queued 且确认未提交时，才能在修复后对同一任务重新请求提交；'
+                   '接动作对照失效时，须用本轮附图重新核对，确认可接才用 submit 项目ID 原任务ID --match-note "本次实见对照"。'
                    '结果不明不得重复提交。无法修复时记录原因，继续其他段落。')
     if details.get('reason')=='阶段审查未通过':
         prompt += ('\n本次接续需要处理未通过阶段审查的段落，段落 ID：'+

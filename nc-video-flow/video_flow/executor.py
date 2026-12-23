@@ -163,7 +163,8 @@ def preview_timeline_issues(project, manifest):
 
 def preview_silent_dialogue_issues(output, shots, clips, ffmpeg):
     """Use the same measured windows as the review, preserving the preview's public messages."""
-    from .dialogue_audio import analyze_audio, dialogue_window
+    from .dialogue_audio import analyze_audio
+    from .dialogue_timing import dialogue_windows
     error='对白音量检查未完成，需试听核对'
     timeline=[];issues=[];offset=0.;has_windows=False
     try:
@@ -178,15 +179,23 @@ def preview_silent_dialogue_issues(output, shots, clips, ffmpeg):
                 return [error]
             end=round(offset+duration,6)
             lines=shot.get('dialogue') or []
-            row=dict(shot=name,start=offset,end=end,source_in=source,
-                     placeholder=bool(clip.get('placeholder')),dialogue=lines)
+            out=float(clip.get('out',source+duration))
+            if not math.isfinite(out) or out<=source:
+                return [error]
+            row=dict(shot=name,start=offset,end=end,source_in=source,source_out=out,
+                     placeholder=bool(clip.get('placeholder')),dialogue=lines,
+                     decision=clip.get('decision'),padding=clip.get('padding'))
             timeline.append(row)
-            if lines and (source>0 or duration<planned-.05):
+            windows=dialogue_windows(lines,row,offset,end)
+            # Legacy manifests lack the source out point. Only an explicit
+            # range can establish that an edit retained every dialogue window.
+            if (lines and (source>0 or out<planned-.05)
+                    and ('out' not in clip or not all(w.get('complete') for w in windows))):
                 issues.append(f'{name}：镜头已裁切，对白规划时间需重新核对')
-            for line in lines:
-                win=dialogue_window(line,offset,end,source)
+            for win in windows:
+                label='标注' if win['timing_source']=='marked' else '规划'
                 if win['trimmed']:
-                    issues.append(f'{name}：对白规划区间被裁切，需试听核对')
+                    issues.append(f'{name}：对白{label}区间被裁切，需试听核对')
                 if win['start'] is None or win['end']-win['start']<.5 or row['placeholder']:
                     issues.append(f'{name}：对白缺少可用时间窗口，静音检查未覆盖')
                 else:
@@ -198,7 +207,8 @@ def preview_silent_dialogue_issues(output, shots, clips, ffmpeg):
                     if window['start'] is None or window['end']-window['start']<.5:continue
                     if window['silence_ratio'] is None:issues.append(error)
                     elif window['silence_ratio']>=.9:
-                        issues.append(f"{row['shot']}：对白规划区间近乎静音，需试听核对")
+                        label='标注' if window['timing_source']=='marked' else '规划'
+                        issues.append(f"{row['shot']}：对白{label}区间近乎静音，需试听核对")
     except (OSError,KeyError,ValueError,TypeError,AttributeError,OverflowError):
         issues.append(error)
     return list(dict.fromkeys(issues))
