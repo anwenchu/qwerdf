@@ -6,7 +6,7 @@ import json
 import math
 from pathlib import Path
 
-from .av_media import sha
+from .av_media import read_json, sha
 from .engine import project_engine_dir
 
 
@@ -71,6 +71,26 @@ def publish(store, db, job, asset, record):
     store.event(db, 'preview_manifest', data, 'recorded', 'manifest-' + asset['id'])
 
 
+def cut_problem(db, project, manifest, path):
+    """The same clip lengths must hold after a render, recovery or handoff."""
+    if not project['api_seconds']:
+        return ''
+    if not manifest.get('verified'):
+        return '缺少可核对每段时长的有效剪辑清单'
+    from .source_edit import frame_rate, validate_cut
+    try:
+        root = project_engine_dir(dict(project, path=path))
+        config = read_json(root / 'project.json')
+        if frame_rate(manifest.get('fps')) != frame_rate(config.get('fps')):
+            return '剪辑清单与项目帧率不符'
+        validate_cut(db, project, config, read_json(root / 'shots.json'), manifest['clips'], rendered=True)
+    except ValueError as exc:
+        return str(exc)
+    except (OSError, KeyError, TypeError, RecursionError, OverflowError):
+        return '无法核对当前分镜和剪辑清单'
+    return ''
+
+
 def single_issue(store, db, project, asset, policy):
     """An immutable reservation, verified download and actual cut must name the same take."""
     from . import payment, single_run
@@ -91,6 +111,9 @@ def single_issue(store, db, project, asset, policy):
             return '预览与本次运行或定稿版本不符'
         if manifest['timeline_sha256'] != hashlib.sha256(store.timeline_snapshot(db).encode()).hexdigest():
             return '导出后时间线已变化'
+        problem = cut_problem(db, project, manifest, root)
+        if problem:
+            return problem
         for name, digest in ((manifest['path'], manifest['output_sha256']),
                              (str(Path(manifest['path']).with_suffix('.json')), manifest['manifest_sha256'])):
             if sha(_file(root, name)) != digest:

@@ -74,7 +74,7 @@ def client(project_path, project_id, path, body=None, timeout=30, *, port=None, 
 def _production_write_allowed(route):
     """Managed file queues are writable by the worker, never a user approval channel."""
     if route in {'revise', 'script-impact', 'creative', 'engine-review', 'production-plan',
-                 'production-script', 'creative-settings', 'art-definitions', 'art-ref-plan',
+                 'production-script', 'paper-cut', 'creative-settings', 'art-definitions', 'art-ref-plan',
                  'art-ref-accept', 'art-ref-select', 'art-import', 'visual-reference', 'segments',
                  'timeline', 'timeline-sync', 'jobs', 'assets'}:
         return True

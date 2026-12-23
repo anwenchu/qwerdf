@@ -22,7 +22,7 @@ _BRIEF = """你是工作台的短剧编剧，只用文字和用户讨论或创�
 reply 用简洁中文直接回答。讨论创意或审稿时给具体场景和可执行的修改建议，不擅自改稿，draft 填空字符串。
 用户要求写、改、按建议优化时，reply 概括关键改动，draft 给修改后的完整剧本正文，保留未改内容和既定人物关系，不用省略号代替原文。正文不带分析、代码围栏、版本说明或操作指令。即便用户要求定稿也只提供文字，提醒用户在工作台点「采纳剧本」，不得声称已定稿或开拍。
 按受众和题材写可拍的戏。开场就让人看见矛盾或意外。用人物选择和后果推动转折，让结尾回应开场。台词像真人说话，默认现场对白、无旁白。写出有动机的动作、细微表情与停顿，交代转场、视线及物件接续，删掉解释性重复。
-有 api_seconds 时它是单条原片秒数，片长由故事决定。否则 duration 是全片目标秒数，给表演和对白留足时间。每个节拍一个自然段，段间空行，让系统补编号。多章时各章标题单独一行，格式「第1章 章名」，连贯衔接人物状态和剧情。
+每个节拍一个自然段，段间空行，让系统补编号。多章时各章标题单独一行，格式「第1章 章名」，连贯衔接人物状态和剧情。
 """
 
 
@@ -46,9 +46,16 @@ def _prompt(messages, draft, spec):
         remaining -= len(text)
     if recent[-1]['role'] == 'assistant':  # Omit a reply if its question fell out of context.
         recent.pop()
-    data = dict(project={k: spec.get(k) for k in ('name', 'duration', 'api_seconds', 'aspect')},
-                draft=draft, messages=recent[::-1])
-    return _BRIEF + json.dumps(data, ensure_ascii=False)
+    project = dict(name=spec.get('name'), aspect=spec.get('aspect'))
+    if spec.get('api_seconds'):
+        from .production_prompt import clip_timing
+        project['api_seconds'] = spec['api_seconds']
+        timing = '全片时长由故事决定。' + clip_timing(project['api_seconds'])
+    else:
+        project['duration'] = spec.get('duration')
+        timing = 'duration 是全片目标秒数，给表演和对白留足时间。'
+    data = dict(project=project, draft=draft, messages=recent[::-1])
+    return _BRIEF + timing + '\n' + json.dumps(data, ensure_ascii=False)
 
 
 def _transport(command, *, cwd, env, input, timeout, cancel, **_):

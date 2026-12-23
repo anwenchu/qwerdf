@@ -44,6 +44,14 @@ print(%r)
 """ % (str(self.trace), 20 if wait else 0, '\n'.join(map(json.dumps, events))))
         self.exe.chmod(0o700)
 
+    def test_existing_timeline_does_not_set_the_next_draft_length(self):
+        prompt = writer._prompt(self.messages, '旧稿', self.spec)
+        self.assertIn('每次 API 生成 10 秒', prompt)
+        self.assertNotIn('"duration"', prompt)
+        legacy = writer._prompt(self.messages, '旧稿', dict(self.spec, api_seconds=None))
+        self.assertIn('"duration": 60', legacy)
+        self.assertNotIn('每次 API', legacy)
+
     def test_isolated_one_turn_returns_full_revision_with_no_production_access(self):
         answer = dict(reply='缩短开场。', draft='第1章 雨停\n\n她拿走了伞。')
         self.fake(answer)

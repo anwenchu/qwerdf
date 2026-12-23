@@ -97,6 +97,10 @@ def apply(store, project_id, script_id, expected, content, note, request_key, af
             actual_root,script_text,script_hash,engine_project=source(db,path,script_id)
             if actual_root!=root:raise Conflict('引擎目录已变化')
             if store.pending_storyboard_write(db):raise Conflict('已有创作或分镜写入结果待核对')
+            from .paper_cut import current, needs_plan
+            project = db.execute('SELECT * FROM project').fetchone()
+            if needs_plan(db, project) and not current(db, script_id):
+                raise Conflict('请先用 paper-cut 登记全稿纸面分镜，再完成创作交接')
             versions=scope_versions(db,affected)
             if content.get('script_sha256')!=script_hash:raise Conflict('创作交接未绑定实际正式剧本')
             beats=content.get('beats');characters=content.get('characters')

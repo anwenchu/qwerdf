@@ -20,10 +20,17 @@ def load(store, db, path, include_progress):
     if current and current['state']=='confirmed':
         p['chapters'] = outlines(current['content'])
     p['segments'] = [dict(x) for x in db.execute('SELECT * FROM segments ORDER BY position, id')]
+    paper_cut = board_read.paper_cut_summary(db, p, p['segments'], include_shots=True)
+    if paper_cut:
+        p['paper_cut'] = paper_cut
     p['segment_scripts']=store.current_segment_scripts(db,p['segments'],with_chapters=True)
     from .production_script import selected_starts
     p['production_script_starts']=selected_starts(db,p['script_id'])
     p['shots'] = [dict(x) for x in db.execute('SELECT shots.* FROM shots JOIN segments ON shots.segment_id=segments.id ORDER BY segments.position, shots.position, shots.id')]
+    if p.get('paper_cut') and not p['shots']:
+        from .paper_cut import creative_ready
+        from .engine import project_engine_dir
+        p['creative_ready'] = creative_ready(db, project_engine_dir(p), p['script_id'])
     # The engine storyboard can also change outside the service.  Its
     # digest lets an already-open detail page warn before showing stale
     # shot text, without claiming that the new content was reviewed.

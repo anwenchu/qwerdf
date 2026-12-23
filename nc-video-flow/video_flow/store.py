@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import math
 import os
 import re
 import stat
@@ -70,7 +71,7 @@ PRAGMA foreign_keys=ON;
 CREATE TABLE project (id TEXT PRIMARY KEY, name TEXT NOT NULL, duration INTEGER NOT NULL,
  aspect TEXT NOT NULL, budget TEXT NOT NULL, state TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0,
  version INTEGER NOT NULL DEFAULT 1, script_id TEXT, created TEXT NOT NULL, updated TEXT NOT NULL,
- legacy INTEGER NOT NULL DEFAULT 0, engine_dir TEXT NOT NULL DEFAULT 'production', video_model TEXT, video_resolution TEXT);
+ legacy INTEGER NOT NULL DEFAULT 0, engine_dir TEXT NOT NULL DEFAULT 'production', video_model TEXT, video_resolution TEXT, api_seconds INTEGER);
 CREATE TABLE scripts (id TEXT PRIMARY KEY, content TEXT NOT NULL, state TEXT NOT NULL,
  note TEXT NOT NULL DEFAULT '', created TEXT NOT NULL, base_script TEXT);
 CREATE TABLE segments (id TEXT PRIMARY KEY, position INTEGER NOT NULL, title TEXT NOT NULL,
@@ -170,7 +171,7 @@ class Store:
     def _migrate_schema(self, db):
         """Upgrade earlier local preview databases without overwriting existing records."""
         definitions = {
-            'project': [('legacy', 'INTEGER NOT NULL DEFAULT 0'), ('engine_dir', "TEXT NOT NULL DEFAULT 'production'"), ('video_model','TEXT'), ('video_resolution','TEXT')],
+            'project': [('legacy', 'INTEGER NOT NULL DEFAULT 0'), ('engine_dir', "TEXT NOT NULL DEFAULT 'production'"), ('video_model','TEXT'), ('video_resolution','TEXT'), ('api_seconds','INTEGER')],
             'shots': [('engine_id', 'TEXT')],
             'jobs': [('issue_key', 'TEXT'), ('automatic', 'INTEGER NOT NULL DEFAULT 1'), ('engine_take', 'TEXT'), ('acceptance', "TEXT NOT NULL DEFAULT 'unknown'"), ('supervisor_pid','INTEGER'), ('input_snapshot','TEXT'), ('request_fingerprint','TEXT')],
             'segments': [('video_issue', "TEXT NOT NULL DEFAULT ''")],
@@ -252,15 +253,20 @@ class Store:
         if write and changed:
             self.refresh_snapshot(path)
 
-    def create(self, name, duration, aspect, budget, model=None, resolution=None):
+    def create(self, name, duration, aspect, budget, model=None, resolution=None, *, api_seconds=None):
         name = str(name or '').strip()
         if not name or len(name) > 100 or name in ('.', '..') or any(c in name for c in '/\\\0'):
             raise ValueError('项目名称无效')
+        if api_seconds is not None:
+            if duration is not None or not re.fullmatch(r'[1-9]|1[0-5]', str(api_seconds)):
+                raise ValueError('单次 API 视频时长须为 1 至 15 的整数秒，不能同时指定总片长')
+            api_seconds = int(api_seconds)
+            duration = 0  # No timeline yet.
         try:
             duration = int(duration)
         except (TypeError, ValueError):
             raise ValueError('时长应为秒数')
-        if not 1 <= duration <= 3600 or aspect not in ('9:16', '16:9', '1:1'):
+        if (api_seconds is None and not 1 <= duration <= 3600) or aspect not in ('9:16', '16:9', '1:1'):
             raise ValueError('时长或画幅无效')
         budget = str(amount(budget))
         from .settings import defaults, validate
@@ -280,8 +286,8 @@ class Store:
         try:
             with sqlite3.connect(folder / DB_NAME) as db:
                 db.executescript(SCHEMA)
-                db.execute('INSERT INTO project(id,name,duration,aspect,budget,state,created,updated,video_model,video_resolution) VALUES(?,?,?,?,?,?,?,?,?,?)',
-                           (project_id, name, duration, aspect, budget, '讨论', ts, ts,model,resolution))
+                db.execute('INSERT INTO project(id,name,duration,aspect,budget,state,created,updated,video_model,video_resolution,api_seconds) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                           (project_id, name, duration, aspect, budget, '讨论', ts, ts,model,resolution,api_seconds))
             project_registry._pin(folder/DB_NAME,project_id,enroll=True)
             for child in ('assets', 'outputs', 'drafts'):
                 (folder / child).mkdir()
@@ -1217,9 +1223,27 @@ class Store:
             self.event(db,'video_settings_changed',{'model':model,'resolution':resolution})
             self.touch(db)
 
+    @contextmanager
+    def _timeline_write(self, path):
+        from .engine import engine_lock, project_engine_dir, sync_duration
+        from contextlib import nullcontext
+        with self.connect(path) as db:
+            project = dict(db.execute('SELECT * FROM project').fetchone())
+        root = project_engine_dir(dict(project, path=path)) if project['api_seconds'] else None
+        with (engine_lock(root) if root and root.exists() else nullcontext()):
+            with self.connect(path, True) as db:
+                yield db
+                if root:
+                    from .api_timing import validate_segments
+                    spans = db.execute('SELECT position,start,end FROM segments ORDER BY position').fetchall()
+                    total = validate_segments(project['api_seconds'], spans)
+                    db.execute('UPDATE project SET duration=? WHERE duration!=?', (total,total))
+                    if root.exists():
+                        sync_duration(root, total, project['api_seconds'])
+
     def add_segment(self, project_id, data, require_version=False):
         path = self.path_for(project_id)
-        with self.connect(path, True) as db:
+        with self._timeline_write(path) as db:
             p = db.execute('SELECT * FROM project').fetchone()
             if p['paused'] or p['legacy']:
                 raise Conflict('项目已暂停或尚未完成接入核对')
@@ -1229,9 +1253,16 @@ class Store:
                 raise Conflict('新版剧本影响范围尚未核对，不能创建段落')
             if require_version and (not data.get('script_id') or data['script_id']!=p['script_id']):
                 raise Conflict('剧本版本已变化或未提供，请重新读取状态')
+            if p['api_seconds']:
+                from .paper_cut import needs_plan
+                from .single_run import policy
+                if needs_plan(db, p):
+                    raise Conflict('先完成全片纸面分镜，用 paper-cut 一次登记预剪段落')
+                if policy(db) and db.execute('SELECT 1 FROM segments').fetchone():
+                    raise Conflict('单次执行只允许一个段落')
             position = int(data['position'])
             start, end = float(data['start']), float(data['end'])
-            if position < 1 or not 0 <= start < end <= p['duration']:
+            if position < 1 or not 0 <= start < end or not math.isfinite(end) or (not p['api_seconds'] and end > p['duration']):
                 raise ValueError('段落顺序或时间无效')
             if db.execute('SELECT 1 FROM segments WHERE position=?', (position,)).fetchone():
                 raise Conflict('段落序号已使用')
@@ -1280,6 +1311,9 @@ class Store:
                     try:payload['beat_start']=excerpt_span(current['content'],excerpt)[0]
                     except ValueError:pass  # Manifest checks ordered coverage, including repetitions.
             if segment_records(db,[segment]).get(segment_id)==payload:return
+            from .paper_cut import needs_plan
+            if needs_plan(db, project) and project['script_id'] == segment['script_id']:
+                raise Conflict('请通过 paper-cut 同步调整预剪与原文范围')
             self.event(db,'segment_script',payload)
             self.invalidate_passed_review(db,segment,'段落剧本原文已更新，需要重新审查整个段落')
             self.touch(db)
@@ -1287,9 +1321,12 @@ class Store:
     def update_timeline(self, project_id, changes):
         """Atomically adjust existing segments, preserving their stable IDs."""
         if not isinstance(changes,list) or not changes:raise ValueError('需要段落调整列表')
-        with self.connect(self.path_for(project_id),True) as db:
+        with self._timeline_write(self.path_for(project_id)) as db:
             project=db.execute('SELECT * FROM project').fetchone()
             if project['paused'] or project['legacy'] or project['state']=='讨论':raise Conflict('项目已暂停或剧本尚在讨论')
+            from .paper_cut import needs_plan
+            if needs_plan(db, project):
+                raise Conflict('请用 paper-cut 重新排演和调整预剪时长')
             rows={r['id']:dict(r) for r in db.execute('SELECT * FROM segments')}
             seen=set();updates=[]
             for item in changes:
@@ -1302,7 +1339,7 @@ class Store:
                 try:
                     position=int(item['position']);start=float(item['start']);end=float(item['end'])
                 except (KeyError,TypeError,ValueError,OverflowError):raise ValueError('段落顺序或时间无效')
-                if isinstance(item['position'],bool) or position!=item['position'] or position<1 or not 0<=start<end<=project['duration']:raise ValueError('段落顺序或时间无效')
+                if isinstance(item['position'],bool) or position!=item['position'] or position<1 or not 0<=start<end or not math.isfinite(end) or (not project['api_seconds'] and end>project['duration']):raise ValueError('段落顺序或时间无效')
                 title=item.get('title')
                 if not isinstance(title,str) or not title.strip():raise ValueError('段落标题不能为空')
                 new={'position':position,'start':start,'end':end,'title':title.strip()}
@@ -1430,6 +1467,20 @@ class Store:
                 raise Conflict('请先将段落回退到剧本或分镜，再添加镜头')
             created = []
             positions = {row[0] for row in db.execute('SELECT position FROM shots WHERE segment_id=?', (segment_id,))}
+            if project['api_seconds']:
+                from .paper_cut import current, needs_plan
+                from .single_run import policy
+                if policy(db) and (positions or len(rows) != 1):
+                    raise Conflict('单次执行只允许一条原片')
+                if needs_plan(db, project):
+                    from .engine import project_engine_dir
+                    from .paper_cut import creative_ready, matches
+                    spans = db.execute('SELECT * FROM segments ORDER BY position').fetchall()
+                    if not matches(current(db, project['script_id']), project, spans):
+                        raise Conflict('先用 paper-cut 登记全片预剪，再分配原片')
+                    root = project_engine_dir(dict(project,path=path))
+                    if self.pending_storyboard_write(db) or not creative_ready(db,root,project['script_id']):
+                        raise Conflict('先完成当前可拍剧本的 creative 交接，再分配原片')
             for item in rows:
                 position = int(item['position'])
                 if position < 1 or position in positions:
@@ -1929,6 +1980,13 @@ class Store:
                 for field in ('cinema','sound','execution'):
                     if not isinstance(item.get(field),dict) or not item[field]:missing.append(field)
                 if missing:raise Conflict(f"{shot['engine_id']} 缺少表演、声音或执行方案：{', '.join(missing)}；不能继续制作")
+        if project['api_seconds']:
+            from .api_timing import validate_config, validate_group
+            try:
+                validate_config(project, engine_project)
+                validate_group(project['api_seconds'], segment, selected)
+            except ValueError as exc:
+                raise Conflict(str(exc)) from exc
         if not marker['preserve']:
             from .production_script import manifest
             from .scoped_preflight import check_segment
@@ -2928,6 +2986,13 @@ if enabled(p):
             if (preview and preview.get('film_review')==1 and preview.get('creative_version')==2
                     and not single_run.policy(db)):
                 manifest['film_review']=1
+            # A superseded input remains historical. Only compare an edit to
+            # the segment windows of the snapshot that actually produced it.
+            if project['api_seconds'] and job['input_snapshot'] == self.timeline_snapshot(db):
+                problem = delivery.cut_problem(db, project, manifest, path)
+                if problem:
+                    invalid_reason = invalid_reason or problem
+                    manifest.update(verified=False, note=problem)
             delivery.publish(self, db, job, asset, manifest)
             issues=[asset['issues']] if asset['issues'] else []
             if db.execute("SELECT 1 FROM events WHERE kind='timeline_sync_pending' AND state='pending'").fetchone():

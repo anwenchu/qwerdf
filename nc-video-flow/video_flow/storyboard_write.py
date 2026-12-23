@@ -44,7 +44,7 @@ def _script_context(db, project, segment):
     records=segment_records(db,[segment])
     sid=segment['id']
     record=records.get(sid) or {}
-    if sid not in records and db.execute('SELECT COUNT(*) FROM segments').fetchone()[0]==1:
+    if not project['api_seconds'] and sid not in records and db.execute('SELECT COUNT(*) FROM segments').fetchone()[0]==1:
         script=db.execute('SELECT content FROM scripts WHERE id=?',(segment['script_id'],)).fetchone()
         if not script:raise Conflict('段落剧本版本不存在')
         record={'excerpt':script['content'],'start':0,'end':len(script['content'])}
@@ -199,6 +199,14 @@ def apply(store, project_id, segment_id, version, script_id, expected, changes, 
                 if len(matches)!=1:raise Conflict('引擎镜头不存在或重复')
                 shot=matches[0];old[shot_id]={k:{'exists':k in shot,'value':shot.get(k)} for k in fields}
                 shot.update(fields);new[shot_id]=fields
+                if p['api_seconds']:
+                    from .api_timing import validate_shot
+                    validate_shot(p['api_seconds'], shot)
+            if p['api_seconds']:
+                from .api_timing import validate_group
+                group = [item for item in shots if item.get('id') in allowed]
+                if len(group) == len(allowed):
+                    validate_group(p['api_seconds'], s, group)
             if not created and all(old[sid][key]['exists'] and old[sid][key]['value']==value
                                    for sid,fields in changes.items() for key,value in fields.items()) and all(
                                    old_metadata[k]['exists'] and old_metadata[k]['value']==v for k,v in (metadata or {}).items()):

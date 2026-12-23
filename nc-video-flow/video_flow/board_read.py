@@ -329,6 +329,21 @@ def current_review(db, path, project, assets):
     return None
 
 
+def paper_cut_summary(db, project, segments, *, include_shots=False):
+    """Only describe a timed paper edit while it still matches the board."""
+    if not project.get('api_seconds') or not project.get('script_id') or not segments:
+        return None
+    from .paper_cut import current, matches
+    plan = current(db, project['script_id'])
+    if not matches(plan, project, segments):
+        return None
+    groups = plan['segments']
+    if include_shots:
+        for segment, group in zip(segments, groups):
+            segment['paper_shots'] = group['shots']
+    return dict(script_id=project['script_id'], shot_count=sum(len(s['shots']) for s in groups))
+
+
 def progress(db, path, project, snapshot_warning='', *, observed=None):
     """One snapshot, no script bodies, prompts, logs, request payloads or private paths."""
     from .service_identity import single_run_status
@@ -343,6 +358,8 @@ def progress(db, path, project, snapshot_warning='', *, observed=None):
         observed = annotate_media(db, path, project, segments, assets, db.execute('SELECT id,segment_id FROM shots'))
     single = project['single_run'] if 'single_run' in project else single_run_status(db)
     info = {k: project[k] for k in ('id','version','script_id','state','paused','automation_enabled')}
+    if project.get('api_seconds'):
+        info.update(api_seconds=project['api_seconds'], duration=project['duration'])
     info['single_run'] = single
     info['allowed_actions'] = allowed_actions(db, project)
     info['event_seq'] = db.execute('SELECT COALESCE(MAX(rowid),0) FROM events').fetchone()[0]
@@ -541,7 +558,11 @@ def release_review(db,project,assets,av):
                 pending.append(q['label'])
     state = 'failed' if failed else 'unverified' if pending else 'awaiting_acceptance'
     label = {'failed':'审查未通过','unverified':'待视听核验','awaiting_acceptance':'待成片验收'}[state]
+    duration = manifest.get('timeline_duration')
+    timed = (project.get('api_seconds') and bound and preview.get('file_present') is True
+             and type(duration) in (int, float) and 0 < duration < float('inf'))
     return dict(asset_id=aid,state=state,label=label,cut_mode=mode,
                 cut_label='实片复核 · 保留原剪' if retained else '按原片剪辑' if mode=='source_decisions' else '粗剪预览',
+                **({'timeline_duration':duration} if timed else {}),
                 **({'cut_check':check} if check else {}),
                 failed=failed,pending=pending,**({'screening':viewer} if viewer else {}))

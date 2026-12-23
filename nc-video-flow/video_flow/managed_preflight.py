@@ -44,6 +44,9 @@ def validate(root,project,data,job_id,engine_shot):
         _,mapping=verify(db,root,flow['script_id'])
         scopes=manifest(db,flow,mapping)
         check_frozen_plan(db,mapping,scopes)
+        if flow['api_seconds']:
+            from .api_timing import validate_board
+            validate_board(db, flow, project, scopes, data)
         if mapping.get('chapters'):
             from art import approved_asset, item_for
             from .av_media import read_json

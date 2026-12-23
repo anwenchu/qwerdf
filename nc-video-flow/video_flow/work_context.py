@@ -137,6 +137,12 @@ def read(store, project_id, segment_id=None):
             p['segment_versions']={s['id']:s['version'] for s in segments}
             base=(p['script_impact'] or {}).get('base_script')
             p['scripts']=dict(db.execute('SELECT id,content FROM scripts WHERE id IN (?,?)',(base,p['script_id'])))
+        if p['api_seconds'] and focus:
+            from .paper_cut import current, matches
+            plan = current(db, p['script_id'])
+            if matches(plan, p, segments):
+                window = {s['id'] for s in focus}
+                p['paper_cut'] = [s for s in plan['segments'] if s['id'] in window]
         for segment in focus:
             sid=segment['id']
             p['shots'].extend(dict(s) for s in db.execute(

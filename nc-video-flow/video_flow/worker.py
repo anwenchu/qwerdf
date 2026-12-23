@@ -25,7 +25,7 @@ def _command_label(command, segments):
     argument=r'''(?:"[^"]*"|'[^']*'|[^\s;&|]+)'''
     selector=rf'(?:(?:--project-dir(?:\s+|=){argument}|--port(?:\s+|=)[0-9]+)\s+)*'
     match=re.search(r'(?:^|&&|\|\||;|\s-lc\s+[\'"])\s*(?:[\w./-]+/)?python[0-9.]*\s+(?:-B\s+)?-m\s+video_flow\.cli\s+'+selector+r'([a-z][a-z-]*)\b',command)
-    labels={'status':'读取项目状态','progress':'核对当前进度','context':'读取段落和相邻交接','production-script':'核对制作稿与全片清单','revision-context':'核对剧本版本','revise':'登记剧本修改',
+    labels={'status':'读取项目状态','progress':'核对当前进度','context':'读取段落和相邻交接','production-script':'核对制作稿与全片清单','paper-cut':'登记导演分镜与全片预剪','revision-context':'核对剧本版本','revise':'登记剧本修改',
             'creative':'更新创作设计','creative-settings':'更新人物与场景设定','production-plan':'登记制作计划',
             'segment':'登记段落','segment-script':'登记段落剧本','shot':'登记镜头','shots':'批量登记本段镜头','storyboard':'更新分镜','storyboard-snapshot':'读取分镜基准',
             'timeline':'调整段落时间与顺序','timeline-sync':'核对段落时间与顺序','shot-order':'调整镜头顺序',

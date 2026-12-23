@@ -29,6 +29,15 @@ def bind(store,db,job,plan):
                                       ORDER BY s.position,sh.position,sh.id""")]
     if [c.get('shot') for c in plan['clips']]!=expected:
         raise Conflict('选剪清单与当前看板镜头顺序不一致')
+    project = dict(db.execute('SELECT * FROM project').fetchone())
+    if project['api_seconds']:
+        from .av_media import read_json
+        from .engine import project_engine_dir
+        root = project_engine_dir(dict(project, path=store.path_for(project['id'])))
+        try:
+            validate_cut(db, project, read_json(root / 'project.json'), read_json(root / 'shots.json'), plan['clips'])
+        except (OSError, ValueError) as exc:
+            raise Conflict('选剪未登记，' + str(exc)) from exc
     store.event(db,'source_edit',dict(job_id=job,decisions=plan,sha256=signature(plan),
         timeline=hashlib.sha256(store.timeline_snapshot(db).encode()).hexdigest()),'recorded','source-edit-'+job)
 
@@ -58,6 +67,35 @@ def _frame(seconds,fps):
     if abs(pos-round(pos))>.001:
         raise ValueError('选剪入出点未按任务帧率对齐')
     return round(pos)
+
+
+def validate_cut(db, project, config, board, clips=None, *, rendered=False):
+    """Validate the story timeline, then check each cut against its own planned frame count."""
+    from .api_timing import kept_frames, validate_board
+    seconds = project['api_seconds']
+    validate_board(db, project, config, None, board)
+    fps = frame_rate(config.get('fps'))
+    shots = board['shots']
+    if (rendered or clips is not None) and (not isinstance(clips, list) or len(clips) != len(shots) or any(
+            not isinstance(clip, dict) or clip.get('shot') != shot['id'] for shot,clip in zip(shots,clips))):
+        raise ValueError('剪辑须按看板顺序覆盖每段的全部镜头')
+    for index, shot in enumerate(shots):
+        # The renderer floors each individual window, not their sum. A retimed
+        # source decision may shift a window, never borrow frames from another shot.
+        frames = kept_frames(shot, fps)
+        if clips is None:
+            continue
+        clip = clips[index]
+        if clip.get('padding') or (rendered and 'padded' in (clip.get('risks') or ())):
+            raise ValueError(f"{shot['id']} 不能延长末帧补时")
+        start, end = clip.get('in'), clip.get('out')
+        if not rendered:
+            start, end = _frame(start, fps) / fps, _frame(end, fps) / fps
+        if (any(type(t) not in (int, float) for t in (start, end))
+                or not 0 <= start < end <= seconds + 1e-6
+                or abs(end - start - frames / fps) > 1e-6
+                or (rendered and (type(clip.get('frame_count')) is not int or clip['frame_count'] != frames))):
+            raise ValueError(f"{shot['id']} 应从 {seconds} 秒原片内剪入 {frames} 帧，不能用其他镜头补时")
 
 
 def windows(clips,fps=None):

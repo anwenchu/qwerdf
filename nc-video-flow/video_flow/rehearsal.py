@@ -1,4 +1,5 @@
 """Read the current segment as a timed scene, without assuming the actors performed it."""
+from .api_timing import kept_frames, validate_group
 from .av_media import read_json
 from .engine import project_engine_dir
 from .source_edit import frame_rate
@@ -14,13 +15,16 @@ def _seconds(value):
     return value
 
 
-def _shot(shot, fps):
+def _shot(shot, fps, fixed=False, native=True):
     edit = shot.get('edit') or {}
     seconds = _seconds(shot['seconds'])
     start = _seconds(edit.get('in', 0))
-    end = _seconds(edit.get('out', seconds))
+    end = seconds if edit.get('out') is None and start == 0 else _seconds(edit.get('out', seconds))
     if not start < end <= seconds:
         raise ValueError('剪入区间超出原片')
+    frames = kept_frames(shot, fps) if fixed else round((end-start)*fps)
+    if fixed:
+        end = start + frames / fps
     row = dict(shot=shot['id'], keep=[start, end],
                handles=[round(start * fps), round((seconds-end) * fps)],
                focus=_brief((shot.get('cinema') or {}).get('focus')))
@@ -28,9 +32,11 @@ def _shot(shot, fps):
     for key, items in [('cue', (shot.get('execution') or {}).get('cues')), ('text', shot.get('dialogue'))]:
         for item in items or []:
             a, b = _seconds(item['at']), _seconds(item['until'])
+            if fixed and key == 'text' and not native:
+                a, b = start + a, start + b
             if b <= a or b > seconds:
                 raise ValueError('动作或台词时窗无效')
-            if a < start or b > end:
+            if a < start or b > end + 1e-7:
                 warnings.append('剪点切入动作或台词')
             if key == 'text':
                 visible = f"{_brief(item.get('speaker'))}「{_brief(item.get(key))}」"
@@ -53,14 +59,15 @@ def _shot(shot, fps):
         warnings.append('仅列前十拍，须读完整分镜')
     if warnings:
         row['check'] = list(dict.fromkeys(warnings))
-    return row, round(seconds*fps), round((end-start)*fps)
+    return row, round(seconds*fps), frames
 
 
 def segment(project, target):
     """Report nominal source headroom, distinct from time inside the planned cut."""
     try:
         root = project_engine_dir(project)
-        fps = frame_rate(read_json(root/'project.json')['fps'])
+        config = read_json(root/'project.json')
+        fps = frame_rate(config['fps'])
         board = read_json(root/'shots.json')['shots']
         ids = [s['engine_id'] for s in project['shots'] if s['segment_id'] == target['id']]
         if not ids:
@@ -68,8 +75,13 @@ def segment(project, target):
         chosen = [s for s in board if s['id'] in ids]
         if [s['id'] for s in chosen] != ids or len(set(ids)) != len(ids):
             raise ValueError('分镜与看板未对齐')
-        rows, total, kept = zip(*(_shot(s, fps) for s in chosen))
-        needed = round(_seconds(target['end'])*fps) - round(_seconds(target['start'])*fps)
+        fixed = project.get('api_seconds')
+        if fixed:
+            validate_group(fixed, target, chosen)
+        native = config.get('audio_mode', 'native') == 'native'
+        rows, total, kept = zip(*(_shot(s, fps, fixed, native) for s in chosen))
+        # The renderer floors each raw window independently, including in the middle of a scene.
+        needed = sum(kept) if fixed else round(_seconds(target['end'])*fps) - round(_seconds(target['start'])*fps)
         result = dict(fps=fps, target_frames=needed, planned_frames=sum(kept),
                       source_spare_frames=sum(total)-needed, shots=rows)
         if min(needed, *kept) <= 0:

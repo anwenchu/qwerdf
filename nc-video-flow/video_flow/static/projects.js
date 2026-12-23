@@ -45,7 +45,7 @@ function badge(label,tone='neutral'){return `<span class="badge ${tone}">${e(lab
 
 // Workspace list, project creation and script handoff.
 
-function homeSignature(projects){return JSON.stringify(projects.map(p=>[p.id,p.name,p.paused,p.state,p.duration,p.aspect,p.video_resolution,p.updated,p.identity_conflict,p.path,p.release_review]))}
+function homeSignature(projects){return JSON.stringify(projects.map(p=>[p.id,p.name,p.paused,p.state,p.api_seconds,p.duration,p.aspect,p.video_resolution,p.updated,p.identity_conflict,p.path,p.release_review]))}
 async function refreshHomeConfig(){
  if(project||modal.open||busy)return;
  const epoch=navigationEpoch,sequence=++refreshSequence;
@@ -57,6 +57,18 @@ async function refreshHomeConfig(){
  }catch(_){if(epoch===navigationEpoch&&sequence>=appliedRefreshSequence)connectionStatus(false)}
 }
 
+function cutSeconds(value){return Number.isFinite(value)?String(Number(value.toFixed(3))):'—'}
+function plannedShots(p){
+ return p.paper_cut?.script_id===p.script_id&&p.paper_cut?.shot_count>0?p.paper_cut.shot_count:0;
+}
+function projectTime(p){
+ if(!p.api_seconds)return p.duration+' 秒';
+ const parts=['原片 '+p.api_seconds+' 秒/条'],actual=p.release_review?.timeline_duration;
+ if(plannedShots(p)&&p.duration>0)parts.push('预剪 '+cutSeconds(p.duration)+' 秒');
+ else if(Array.isArray(p.shots)&&!p.shots.length&&!actual)parts.push('待分镜估时');
+ if(actual>0)parts.push('预览 '+cutSeconds(actual)+' 秒');
+ return parts.join(' · ');
+}
 function draftConflictNotice(p){
  const draft=(p.scripts||[]).filter(s=>s.state==='conflict').at(-1);
  if(!draft)return '';
@@ -85,7 +97,7 @@ function renderHomeProjects(projects){
   hero.innerHTML=first?`${projectCover(first,true)}<div class="spot-shade"></div>
    <div class="spot-copy"><span class="spot-label">${icon('history',16)} 最近更新</span>
     <h2 title="${e(first.name)}">${e(first.name)}</h2>
-    <div class="spot-meta">${icon('clock',15)} ${e(first.duration)} 秒<i></i>${icon('frame',16)} ${e(first.aspect)}<i></i>${e(first.video_resolution)}<i></i>${e(projectLabel(first))}</div>
+    <div class="spot-meta">${icon('clock',15)} ${e(projectTime(first))}<i></i>${icon('frame',16)} ${e(first.aspect)}<i></i>${e(first.video_resolution)}<i></i>${e(projectLabel(first))}</div>
     <div class="spot-actions"><button class="button" data-continue>${first.state==='讨论'?'继续写剧本':'进入工作台'} ${icon('arrow-right',17)}</button>
      ${first.release_review?.asset_id?`<button class="button glass" data-watch>${icon('play',15)} 播放预览</button>`:''}</div>
    </div>`:'';
@@ -129,10 +141,10 @@ function renderLibrary(updated=false){
   if(p.identity_conflict)return `<article class="conflict-card issue" role="status"><b>已停止执行</b><h3>${e(p.name)}</h3><p>${e(p.state)}</p><p>${e(p.path)}</p>${p.id?'请将备份移出项目根目录，保留原项目。':''}</article>`;
   const subtitle=p.release_review?.cut_label||p.state;
   return `<button type="button" class="project-card" data-id="${e(p.id)}">
-   <span class="thumb">${projectCover(p)}<span class="duration">${e(p.duration)}s</span></span>
+   <span class="thumb">${projectCover(p)}<span class="duration">${p.api_seconds?e(p.api_seconds)+'s/条':e(p.duration)+'s'}</span></span>
    <span class="project-title" title="${e(p.name)}"><b>${e(p.name)}</b>${subtitle&&subtitle!==projectLabel(p)?`<small>${e(subtitle)}</small>`:''}</span>
    ${badge(projectLabel(p),stateTone(p))}
-   <span class="spec">${e(p.duration)} 秒 · ${e(p.aspect)} · ${e(p.video_resolution)}</span>
+   <span class="spec">${e(projectTime(p))} · ${e(p.aspect)} · ${e(p.video_resolution)}</span>
    <time>${e(date(p.updated))}</time>${icon('chevron-right',17)}
   </button>`;
  }).join('');
@@ -226,16 +238,16 @@ function newProject(){
  const options=(items,selected)=>items.map(m=>`<option ${m===selected?'selected':''}>${e(m)}</option>`).join('');
  showModal(`<div class="panel-title"><h2>新建短剧</h2><button type="button" class="square" data-dismiss aria-label="关闭">${icon('close')}</button></div>
   <label for="name">项目名称</label><input id="name" autofocus autocomplete="off" placeholder="给你的故事起个名字" required>
-  <div class="form-grid"><div><label for="duration">时长（秒）</label><input id="duration" type="number" value="60" min="1" max="3600" required></div>
+  <div class="form-grid"><div><label for="duration">每条原片时长（秒）</label><input id="duration" type="number" value="10" min="1" max="15" step="1" aria-describedby="billing-note" required></div>
    <div><label for="aspect">画幅</label><select id="aspect"><option value="9:16">9:16　竖屏</option><option value="16:9">16:9　横屏</option><option value="1:1">1:1　方形</option></select></div></div>
   <label for="video-model">视频模型</label><select id="video-model">${options(appConfig.video_models,appConfig.default_video_model)}</select>
   <div class="form-grid"><div><label for="video-resolution">视频分辨率</label><select id="video-resolution">${options(appConfig.video_resolutions,appConfig.default_video_resolution)}</select></div>
    <div><label for="budget">重做预算（美元）</label><input id="budget" type="number" min="0" step="0.01" value="10" aria-describedby="billing-note" required></div></div>
-  <p class="muted" id="billing-note">创建后进入剧本讨论。图片使用内置 GPT Image。首拍单独计费，重做需逐镜确认。</p>
+  <p class="muted" id="billing-note">定稿后先按对白和动作设计分镜，再安排原片。一个故事段可含多镜，每镜可单独剪短。图片使用内置 GPT Image。首拍按整条原片单独计费，重做需逐镜确认。</p>
   <button class="text-btn" type="button" id="model-check">检查账号可用模型</button><span class="muted" id="model-check-result" role="status"></span>
   <div class="modal-actions"><button class="button secondary" data-cancel type="button">取消</button><button class="button" data-submit>创建项目</button></div>`,async()=>{
   const input=id=>document.querySelector('#'+id).value.trim();
-  const p=await api('/api/projects',{name:input('name'),duration:input('duration'),aspect:input('aspect'),budget:input('budget'),video_model:input('video-model'),video_resolution:input('video-resolution')});
+  const p=await api('/api/projects',{name:input('name'),api_seconds:input('duration'),aspect:input('aspect'),budget:input('budget'),video_model:input('video-model'),video_resolution:input('video-resolution')});
   libraryFilter='';
   await openProject(p.id,'script');
  });

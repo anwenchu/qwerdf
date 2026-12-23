@@ -20,7 +20,7 @@ WORKER_GUIDE = """正式剧本原文与制作稿的约定（优先于旧的手�
 - 段落原文用 context 的 segment_scripts.get(段落ID)，空值或缺项表示尚无有效摘录。scripts 是版本到原文的映射，通常为空，仅在尚未拆段或改稿比对时提供全文。
 - 全片拆段或创作需原文时运行 production-script <项目ID> --script-id <context 顶层 script_id>。返回的 source 是该版原文，按 beats 中每拍的 source[start:end] 或 manifest 中每段的 source[source_start:source_end] 直接取文，不用正则拆制作稿。长稿按需取片段，不反复打印全稿。
 - 原文无编号时，按戏剧动作检查默认分拍。若需要调整，在写该版 creative 和分镜之前用同一命令加 --starts <JSON文件> --request-key <唯一ID> 传入递增的原文字符起点数组，首项为 0。按 Python 字符下标，先核对切分后可完整还原原文。已有显式编号则沿用。creative.script_sha256 和分镜元数据使用制作稿 sha256、required_beats，不能使用 source_sha256。
-- 先按片序建立全部段落和时间窗，从 0 连续覆盖目标时长。逐段用 segment-script 登记未加自动标记的连续原文，附 --source-start <该段原文零基起点>，保留对白、标题等全部非空内容。优先沿节拍切段；确需跨段拆同一节拍时，从后段起显式加 --shared-beat B001，每个参与段用一镜承接该节拍并按清单写 beat_part。段内一拍拆多镜按引擎规则连续填写 beat_part 的 index/count。
+- 常规 api_seconds 项目先按全稿排演和纸面分镜，用 paper-cut 建段。仅旧版目标片长或单次执行先按片序建立全部段落和时间窗，从 0 连续覆盖全稿。逐段用 segment-script 登记未加自动标记的连续原文，附 --source-start <该段原文零基起点>，保留对白、标题等全部非空内容。优先沿节拍切段；确需跨段拆同一节拍时，从后段起显式加 --shared-beat B001，每个参与段用一镜承接该节拍并按清单写 beat_part。
 - 再读 production-script，manifest_error 为空后按 manifest 各段 required_beats、时间窗和相邻段推进。清单不要求其他段分镜已完成。段落原文来自它绑定的 script_id，共享制作稿来自当前正式版本。不能跨段漏拍、重复或倒序。
 - beat_aliases 是已核实的旧编号到新编号映射，保留未改的分镜、首帧和视频。若某段有 review_reason，仅复核所列段的切分和衔接，回到分镜阶段后用 segment-script 重新登记原文、按当前制作稿填写共享编号并复核分镜。"""
 
@@ -215,6 +215,15 @@ def manifest(db, project, marker):
     segments = db.execute('SELECT * FROM segments ORDER BY position,id').fetchall()
     if not segments:
         raise Conflict('请先建立全片段落清单')
+    seconds = project['api_seconds']
+    if seconds is not None:
+        from .api_timing import validate_segments
+        try:
+            total = validate_segments(seconds, segments)
+        except ValueError as exc:
+            raise Conflict(str(exc)) from exc
+        if total != project['duration']:
+            raise Conflict('全片分段与计划片长不一致')
     records = segment_records(db, segments)
     source = db.execute('SELECT content FROM scripts WHERE id=?', (project['script_id'],)).fetchone()['content']
     if marker['script_id'] != project['script_id'] or digest(source) != marker['source_sha256']:
@@ -229,7 +238,8 @@ def manifest(db, project, marker):
             raise Conflict(f"第 {segment['position']} 段时间窗不连续或重叠")
         elapsed = end
         item = records.get(sid)
-        if sid not in records and len(segments) == 1 and segment['script_id'] == project['script_id']:
+        if (seconds is None and sid not in records and len(segments) == 1
+                and segment['script_id'] == project['script_id']):
             item = {'excerpt': source.strip()}
         if not item:
             raise Conflict(f"第 {segment['position']} 段尚未登记剧本原文")
@@ -319,7 +329,8 @@ def describe(store, project_id, script_id, starts=None, request_key=None):
                 _, _, previous_hash, _ = source(db, path, script_id)
                 row = db.execute('SELECT content,state FROM scripts WHERE id=?', (script_id,)).fetchone()
                 compile_script(row['content'], script_id, starts, preserve=row['state'] == 'imported')
-                if selected_starts(db, script_id) is not None or store.pending_storyboard_write(db):
+                from .paper_cut import current
+                if current(db, script_id) or selected_starts(db, script_id) is not None or store.pending_storyboard_write(db):
                     raise Conflict('本版分拍已固定或创作写入待核对')
                 for name in ('creative.json','shots.json'):
                     file = root/name
@@ -342,4 +353,7 @@ def describe(store, project_id, script_id, starts=None, request_key=None):
             scopes, error = manifest(db, project, marker), ''
         except Conflict as exc:
             scopes, error = [], str(exc)
-        return {**marker, 'source':original, 'manifest':scopes, 'manifest_error':error}
+        from .paper_cut import current, matches
+        plan = current(db, script_id)
+        return {**marker, 'source':original, 'manifest':scopes, 'manifest_error':error,
+                'paper_cut':plan if matches(plan,project,scopes) else None, 'project_version':project['version']}

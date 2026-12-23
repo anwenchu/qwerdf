@@ -59,6 +59,7 @@ def main():
     guide = sub.add_parser('guide', help='离线查看某个制作阶段的操作说明')
     guide.add_argument('project')
     guide.add_argument('--stage', choices=STAGES, required=True)
+    guide.add_argument('--api-seconds', type=int, choices=range(1,16), help='项目单条原片秒数，仅用于离线说明')
     sub.add_parser('list')
     baseline=sub.add_parser('hold-baseline');baseline.add_argument('project')
     reconcile=sub.add_parser('hold-reconcile');reconcile.add_argument('project');reconcile.add_argument('--note',required=True)
@@ -116,6 +117,9 @@ def main():
     segment_script=sub.add_parser('segment-script'); segment_script.add_argument('project'); segment_script.add_argument('segment'); segment_script.add_argument('file'); segment_script.add_argument('--version',type=int,required=True); segment_script.add_argument('--script-id',required=True)
     segment_script.add_argument('--source-start',type=int,help='该段原文首字符在绑定剧本中的零基位置')
     segment_script.add_argument('--shared-beat',help='接续上一段拆开的节拍，如 B001')
+    paper=sub.add_parser('paper-cut',help='按导演排演与剪点，一次登记全片预剪段落')
+    paper.add_argument('project'); paper.add_argument('file')
+    paper.add_argument('--script-id',required=True); paper.add_argument('--replace-version', type=int)
     production_script=sub.add_parser('production-script',help='查看制作稿及全片清单，或在创作前指定分拍位置')
     production_script.add_argument('project');production_script.add_argument('--script-id',required=True)
     production_script.add_argument('--starts',help='递增字符起点数组的 JSON 文件，首项为 0')
@@ -157,7 +161,7 @@ def main():
     if a.project_dir: os.environ['VIDEO_FLOW_PROJECT_PATH'] = a.project_dir
     if a.command=='guide':
         from .production_prompt import guide as stage_guide
-        print(stage_guide(a.project, a.stage))
+        print(stage_guide(a.project, a.stage, api_seconds=a.api_seconds))
         return
     if a.command=='list': result=call('/projects',port=a.port)
     elif a.command=='hold-baseline': result=call(root+'/hold-baseline',{},a.port)
@@ -247,6 +251,9 @@ def main():
         with open(a.file,encoding='utf-8',newline='') as f: excerpt=f.read()
         result=call(root+f'/segments/{a.segment}/script',{'excerpt':excerpt,'version':a.version,'script_id':a.script_id,
                     'source_start':a.source_start,'shared_beat':a.shared_beat},a.port)
+    elif a.command=='paper-cut':
+        with open(a.file,encoding='utf-8') as f:plan=json.load(f)
+        result=call(root+'/paper-cut',{'script_id':a.script_id,'plan':plan,'replace_version':a.replace_version},a.port)
     elif a.command=='production-script':
         starts=None
         if a.starts:

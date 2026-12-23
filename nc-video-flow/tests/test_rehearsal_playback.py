@@ -35,6 +35,17 @@ class RehearsalTests(unittest.TestCase):
         self.assertIn('反应互换',creative_instructions('剧本','p'))
         self.assertIn('优先同镜',creative_instructions('分镜','p'))
 
+    def test_per_source_rounding_and_explicit_null_out(self):
+        self.project.update(api_seconds=10)
+        self.project['shots'].append(dict(engine_id='B',segment_id='seg'))
+        self.shot.update(seconds=10,edit={'in':1,'out':3.12},dialogue=[],execution={})
+        other = dict(id='B',seconds=10,edit={'in':0,'out':None})
+        (self.path/'shots.json').write_text(json.dumps({'shots':[self.shot,other]}))
+        report = rehearsal.segment(self.project,dict(id='seg',start=5,end=17.12))
+        self.assertEqual((report['target_frames'],report['planned_frames']),(290,290))
+        self.assertAlmostEqual(report['shots'][0]['keep'][1],1+50/24)
+        self.assertNotIn('check',report)
+
     def test_no_spare_and_no_room_after_last_word(self):
         self.shot.update(seconds=3,edit={})
         data=self.read()

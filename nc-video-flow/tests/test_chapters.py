@@ -80,6 +80,11 @@ class Chapters(unittest.TestCase):
         chapters.prepare(task,p,job)
         self.assertEqual(len(task.chapters),3)
         self.assertIn('钥匙',task.chapter_shared)
+        timed = Task()
+        chapters.prepare(timed,dict(p,api_seconds=7),job)
+        self.assertIn('每次 API 生成 7 秒',timed.chapter_shared)
+        self.assertIn('各章按戏接切，不按原片长度凑整',timed.chapter_shared)
+        self.assertNotIn(f"全片 {p['duration']} 秒",timed.chapter_shared)
         self.assertEqual([c['chapter'] for c in p['chapters']],[1,2,3])
         self.assertNotIn('text',p['chapters'][0])
         for project,request in ((dict(p,single_run={'run_id':'once'}),job),

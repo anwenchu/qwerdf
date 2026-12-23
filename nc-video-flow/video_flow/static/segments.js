@@ -256,6 +256,11 @@ function chooseRollback(event){
  select.selectedIndex=0;
  rollback(select.dataset.rollback,target);
 }
+function segmentTime(p,s){
+ if(!p.api_seconds)return s.start+'–'+s.end+' 秒';
+ if(!plannedShots(p)&&!p.shots.length)return '待分镜估时';
+ return (plannedShots(p)?'预剪 ':'原计划 ')+cutSeconds(s.start)+'–'+cutSeconds(s.end)+' 秒';
+}
 function segmentCard(p,s,compact=false,counts=segmentCounts(p,s)){
  const {shots,frames,videos,jobs}=counts;
  const chapter=compact&&hasChapters(p)&&s.chapter?'第 '+s.chapter+' 章':'';
@@ -272,7 +277,7 @@ function segmentCard(p,s,compact=false,counts=segmentCounts(p,s)){
   <button type="button" class="segment-open" data-open-segment="${e(s.id)}">
    <span class="segment-index">${number}</span>
    <span class="segment-name"><b>${e(s.title||'第 '+number+' 段')}</b>
-    <small>${chapter?e(chapter)+' · ':''}${e(s.start)}–${e(s.end)} 秒　·　${shots.length} 个镜头</small></span>
+    <small>${chapter?e(chapter)+' · ':''}${e(segmentTime(p,s))}　·　${p.api_seconds?'原片计划 '+shots.length+' 条':shots.length+' 个镜头'}</small></span>
    <span class="segment-state ${s.status==='blocked'?'bad':''}" title="${e(status)}">${e(!compact&&s.status==='待检查'&&status==='待检查'?s.stage+'待检查':status)}</span>${icon('chevron-right',18)}
   </button>
   ${compact?'':segmentSteps(s)}
@@ -319,11 +324,12 @@ function chapterGroup(p,segments){
   pending?badge(pending+' 段待核','warn'):'',
   active.size?badge([...active].join('、')+'进行中','active'):''
  ].join('')||(next?badge(next.stage+'阶段'):badge(segments.every(s=>s.stage==='完成')?'段落已完成':'已进入剪辑','good'));
- const first=segments[0];
+ const first=segments[0],planned=plannedShots(p);
+ const timing=planned?`<span>本章预剪 ${cutSeconds(segments.at(-1).end-first.start)} 秒</span>`:'';
  return `<details class="chapter-group" data-chapter="${e(first.chapter||1)}">
   <summary>
    <span class="chapter-title">${e(chapterLabel(first))}</span>${icon('chevron-down',17)}
-   <span class="chapter-progress">${shots?`<span>首帧 ${frames}/${shots}</span><span>视频 ${videos}/${shots}</span>`:'<span>尚无分镜</span>'}<span>进入剪辑 ${editing}/${segments.length} 段</span></span>
+   <span class="chapter-progress">${timing}${shots?`<span>首帧 ${frames}/${shots}</span><span>视频 ${videos}/${shots}</span>`:planned?'<span>待登记原片计划</span>':'<span>尚无分镜</span>'}<span>进入剪辑 ${editing}/${segments.length} 段</span></span>
    <span class="chapter-status">${status}</span>
   </summary>${cards}
  </details>`;
@@ -340,17 +346,19 @@ function segmentBoardHTML(p){
  const multi=hasChapters(p)&&groups.every((group,i)=>group[0].chapter&&
   (!i||groups[i-1][0].chapter<group[0].chapter));
  const chapterCount=p.chapters?.length||(multi?groups.length:0);
- const options=group=>group.map(s=>`<option value="${e(s.id)}">${e(String(s.position).padStart(2,'0'))} · ${e(s.start)}–${e(s.end)} 秒 · ${e(s.stage)}${s.status==='blocked'?'受阻':''} · ${e(s.title)}</option>`).join('');
+ const options=group=>group.map(s=>`<option value="${e(s.id)}">${e(String(s.position).padStart(2,'0'))} · ${e(segmentTime(p,s))} · ${e(s.stage)}${s.status==='blocked'?'受阻':''} · ${e(s.title)}</option>`).join('');
  const jump=!multi&&p.segments.length<3?'':`<label class="segment-jump">定位段落 ${icon('chevron-down',14)}
   <select aria-label="定位段落"><option disabled selected value="">选择段落</option>${multi?groups.map(group=>`<optgroup label="${e(chapterLabel(group[0]))}">${options(group)}</optgroup>`).join(''):options(p.segments)}</select></label>`;
  const head=`<div class="segments-title"><h2>段落进度 <span class="count">${p.segments.length}</span></h2>
   ${jump}${switchButtons('mode',[['list','list','段落列表'],['board','board','阶段看板']],segmentMode)}</div>`;
  if(!p.segments.length){
   if(chapterCount>1)return head+`<p class="segment-hint">共 ${chapterCount} 章，按全剧段落顺序统一剪辑。</p>`+
-   p.chapters.map(c=>`<div class="chapter-group"><div class="chapter-pending"><b>${e(chapterLabel(c))}</b><span>待拆段</span></div></div>`).join('');
+   p.chapters.map(c=>`<div class="chapter-group"><div class="chapter-pending"><b>${e(chapterLabel(c))}</b><span>${p.api_seconds?'待分镜估时':'待拆段'}</span></div></div>`).join('');
+  if(p.api_seconds)return head+`<div class="empty">${icon('layers',36)}<b>${p.script_id?'等待导演分镜':'等待剧本定稿'}</b><p>按对白、动作和剪点排好分镜后，这里会显示故事段和预剪时间。</p></div>`;
   return head+`<div class="empty">${icon('layers',36)}<b>${p.script_id?'等待拆分段落':'还没有段落'}</b><p>Codex 拆分段落和镜头后，这里会显示每段的制作进度。</p></div>`;
  }
- const hint=(chapterCount>1?`共 ${chapterCount} 章，按全剧段落顺序统一剪辑。`:'')+(reason||(board?'拖动段落到较早的阶段即可回退。后续阶段由系统推进。':''));
+ const old=p.api_seconds&&!plannedShots(p)&&!p.shots.length?'旧版分段尚未绑定镜头，片长待分镜确认。':'';
+ const hint=old+(chapterCount>1?`共 ${chapterCount} 章，按全剧段落顺序统一剪辑。`:'')+(reason||(board?'拖动段落到较早的阶段即可回退。后续阶段由系统推进。':''));
  const content=board?`<div class="board">${stages.map(stage=>{
   const matches=p.segments.filter(s=>s.stage===stage);
   return `<div class="column" data-stage="${stage}">

@@ -126,7 +126,7 @@ function segmentHeaderHTML(p,s){
   </div>
   <div class="sd-title">
    ${hasChapters(p)?`<div class="sd-chapter">${e(chapterLabel(s))}</div>`:''}
-   <div class="sd-meta">段落 ${e(String(s.position).padStart(2,'0'))}<span>${e(s.start)}–${e(s.end)} 秒</span><span id="segment-version">版本 ${e(s.version)}</span></div>
+   <div class="sd-meta">段落 ${e(String(s.position).padStart(2,'0'))}<span>${e(segmentTime(p,s))}</span><span id="segment-version">版本 ${e(s.version)}</span></div>
    <h1>${e(s.title)}</h1>
   </div>
   <div class="sd-status" role="status"><span id="segment-stage">${e(s.stage)} · ${e(segmentStatus(p,s))}</span>
@@ -178,7 +178,7 @@ function shotsHTML(p,s,shots,active){
    return `<button type="button" data-shot="${e(x.id)}" aria-pressed="${x.id===active?.id}">
     <span class="sd-thumb">${image?`<img loading="lazy" src="${e(assetURL(image,p.id))}" alt="">`:icon('image',18)}</span>
     <span class="sd-shot-label"><b>${e(detailShotName(x))}</b><span>${e(x.title)}</span><small class="shot-state" data-tone="${e(summaries[i].tone)}">${e(summaries[i].label)}</small></span>
-   </button>`}).join(''):'<p class="muted">尚无镜头</p>'}</div></div>`;
+   </button>`}).join(''):'<p class="muted">'+(s.paper_shots?.length?'待登记原片计划':'尚无镜头')+'</p>'}</div></div>`;
 }
 
 function segmentScriptHTML(p,s){
@@ -228,6 +228,24 @@ function detailReviews(p,s,shot){
   (history.length?`<details class="sd-fold"><summary>历史审查（${history.length}）</summary>${history.map(r=>item(r)).join('')}</details>`:'');
 }
 
+function paperShotsHTML(s){
+ const shots=s.paper_shots;
+ if(!Array.isArray(shots)||!shots.length)return '';
+ let cursor=s.start;
+ const rows=shots.map((shot,i)=>{
+  const start=cursor;
+  cursor+=shot.seconds;
+  return `<div><dt>镜 ${i+1}<br>${e(cutSeconds(shot.seconds))} 秒</dt>
+    <dd><small class="muted">预剪 ${e(cutSeconds(start))}–${e(cutSeconds(cursor))} 秒</small><br>${e(shot.action)}<br><span class="muted">剪点 · ${e(shot.cut)}</span></dd></div>`;
+ }).join('');
+ return `<div class="panel-title"><h2>本段纸面分镜</h2></div><dl class="sd-fields">${rows}</dl>`;
+}
+function shotCutText(p,d){
+ const start=d.edit?.in??0,end=d.edit?.out??(start===0?d.seconds:null);
+ if(d.seconds!==p.api_seconds||!Number.isFinite(start)||!Number.isFinite(end)||start<0||start>=end||end>d.seconds)
+  return '原片时长或剪点待核对';
+ return `原片 ${d.seconds} 秒 · 预剪 ${cutSeconds(start)}–${cutSeconds(end)} 秒 · 剪入 ${cutSeconds(end-start)} 秒`;
+}
 async function loadDetailShot(p,shot){
  const body=document.querySelector('#sd-plan');
  if(!body||body.dataset.loaded||!shot)return;
@@ -236,6 +254,7 @@ async function loadDetailShot(p,shot){
  try{
   const d=await api(`/api/projects/${encodeURIComponent(p.id)}/shots/${encodeURIComponent(shot.id)}`);
   const fields=[['对白',readableDialogue(d.dialogue,d.speaker_names)],['画面',d.visual],['动作',d.action],['镜头',d.camera],['起始状态',d.start_state],['结束状态',d.end_state],...cinemaFields(d.cinema)];
+  if(p.api_seconds)fields.unshift(['镜头时长',shotCutText(p,d)]);
   const text=v=>e(typeof v==='string'?v:JSON.stringify(v,null,2));
   const summary=fields.filter(x=>x[1]&&(!Array.isArray(x[1])||x[1].length)).map(([k,v])=>`<div><dt>${e(k)}</dt><dd>${text(v)}</dd></div>`).join('');
   const prompt=d.prompt?`<details class="sd-fold"><summary>查看完整生成提示词</summary><p>${text(d.prompt)}</p></details>`:'';
@@ -378,7 +397,8 @@ function openSegment(id,preferredShot=null,tab='media'){
  const selected=shots.find(x=>x.id===preferredShot)||shots[0];
  const assets=detailMedia(p,s,selected);
  const order=[['media','图片与视频'],['plan','分镜与对白'],['reviews','审查记录'],['script','本段剧本'],['observations','首帧观察'],['activity','工作记录']];
- if(!selected&&['media','plan'].includes(tab)&&!assets.length)tab='script';
+ const paper=paperShotsHTML(s);
+ if(!selected&&['media','plan'].includes(tab)&&!assets.length)tab=paper?'plan':'script';
  const group=['media','plan','reviews'].includes(tab);
  const reviews=detailReviews(p,s,selected);
  const prev=view.querySelector?.('.sd-page'),same=prev?.dataset?.segment===s.id;
@@ -395,7 +415,8 @@ function openSegment(id,preferredShot=null,tab='media'){
     ${selected?`<div class="sd-current" aria-live="polite"><b>${e(detailShotName(selected))}</b><strong>${e(selected.title)}</strong></div>
        <p class="muted" id="sd-active-status">${activeShotStatus(p,selected)}</p>`:''}
     <div id="segment-media" data-sd-view="media" data-signature="${e(detailMediaKey(s,assets))}" ${tab==='media'?'':'hidden'}>${mediaGroups(assets,selected?[selected]:[],p,s,tab==='media')}</div>
-    <div id="sd-plan" data-sd-view="plan" ${tab==='plan'?'':'hidden'}>${selected?'':'尚无镜头'}</div>
+    <div id="sd-plan" data-sd-view="plan" ${tab==='plan'?'':'hidden'}>${selected?'':paper||'尚无镜头'}</div>
+    ${selected&&paper?`<details data-sd-view="plan" class="sd-fold" ${tab==='plan'?'':'hidden'}><summary>查看本段纸面分镜和剪点</summary>${paper}</details>`:''}
     <div id="sd-reviews" data-sd-view="reviews" data-signature="${e(detailReviewKey(p,s,selected))}" ${tab==='reviews'?'':'hidden'}>${reviews}</div>
    </section>
   </div>

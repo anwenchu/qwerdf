@@ -12,6 +12,7 @@ def collect(store, db, path):
     single = single_run_status(db)
     preview=db.execute("SELECT id,path FROM assets WHERE kind='preview' AND state IN ('candidate','selected') AND script_id=? ORDER BY rowid DESC LIMIT 1",(p['script_id'],)).fetchone()
     segments = [dict(x) for x in db.execute('SELECT * FROM segments ORDER BY position,id')]
+    paper_cut = board_read.paper_cut_summary(db, p, segments)
     reviews = [dict(x) for x in db.execute('SELECT * FROM reviews ORDER BY rowid DESC')]
     store.annotate_storyboard_reviews(db,path,p,segments,reviews)
     store.annotate_frame_readiness(db,path,p,segments)
@@ -53,11 +54,11 @@ def collect(store, db, path):
         OR (kind IN ('rollback_requested','video_result','preview_failed','local_continuation') AND state='conflict') ORDER BY rowid""")]
     return dict(project=p, single=single, preview=preview, release_review=board_read.catalog_release(db,path,p), segments=segments, excerpts=excerpts,
                 pending=pending, outstanding=outstanding, visual_requests=visual_requests,
-                codex_ids=codex_ids, shot_names=shot_names, jobs=jobs)
+                codex_ids=codex_ids, shot_names=shot_names, jobs=jobs, paper_cut=paper_cut)
 
 
 def write(path, *, project, single, preview, segments, excerpts, pending, outstanding,
-          visual_requests, codex_ids, shot_names, jobs, release_review=None):
+          visual_requests, codex_ids, shot_names, jobs, release_review=None, paper_cut=None):
     from .store import asset_file_present, now
     p = project
     latest_preview = preview
@@ -109,6 +110,17 @@ def write(path, *, project, single, preview, segments, excerpts, pending, outsta
     except (OSError,ValueError,TypeError,AttributeError):
         hold_text='无法读取，需先核对'
     text.insert(9, f'- 引擎停止标记（摘要生成时）：{hold_text}')
+    if p.get('api_seconds'):
+        info = [f"原片 {p['api_seconds']} 秒/条"]
+        if paper_cut:
+            info.extend([f"{len(segments)} 个故事段", f"分镜 {paper_cut['shot_count']} 镜", f"预剪 {p['duration']:g} 秒"])
+        elif not shot_names:
+            info.append('待分镜估时')
+        if paper_cut or shot_names:
+            info.append(f"已登记原片计划 {sum(bool(s) for s in shot_names.values())} 条")
+        if preview and present is True and release_review and release_review.get('timeline_duration'):
+            info.append(f"预览 {round(release_review['timeline_duration'], 3):g} 秒")
+        text.insert(7, '- ' + '｜'.join(info))
     if not segments:
         text.append('尚无段落。')
     chapter = None
@@ -116,7 +128,10 @@ def write(path, *, project, single, preview, segments, excerpts, pending, outsta
         if s.get('chapter') and s['chapter'] != chapter:
             chapter = s['chapter']
             text.extend(['',f"### 第{chapter}章 {s['chapter_title']}".rstrip(),''])
-        text.append(f"- {s['position']}. {s['title']} ({s['start']:g}–{s['end']:g}秒)｜{s['stage']}｜{s['status']}｜{s['issue'] or '无已记录问题'}")
+        span = f"{s['start']:g}–{s['end']:g}秒"
+        if p.get('api_seconds'):
+            span = '预剪 ' + span if paper_cut else '原计划 ' + span if shot_names else '待分镜估时'
+        text.append(f"- {s['position']}. {s['title']} ({span})｜{s['stage']}｜{s['status']}｜{s['issue'] or '无已记录问题'}")
         text.append(f"  > 段落 ID：{s['id']}｜版本：{s['version']}｜绑定剧本：{s['script_id'] or '尚未绑定'}")
         if s['storyboard_review_stale']:
             text.append('  > 待复审：'+s['storyboard_review_reason'])

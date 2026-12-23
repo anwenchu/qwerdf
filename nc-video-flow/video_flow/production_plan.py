@@ -46,6 +46,9 @@ def apply(store,project_id,script_id,plan,expected_board_sha256,request_key):
                 _,mapping=verify(db,root,script_id)
                 coverage={'source_sha256':mapping['source_sha256'],'script_sha256':mapping['sha256'],
                           'manifest':manifest(db,project,mapping)}
+                if project['api_seconds']:
+                    from .api_timing import validate_board
+                    validate_board(db, project, config, coverage['manifest'], json.loads(board.read_bytes()))
                 if mapping.get('chapters'):
                     from .chapters import shared_cast
                     coverage['shared_cast'] = shared_cast(db,coverage['manifest'],config,

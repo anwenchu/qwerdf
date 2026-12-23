@@ -95,6 +95,8 @@ def _manifest(db, job_id, engine_id, evidence, quote, issued_at, issuer):
     if not all(re.fullmatch('[0-9a-f]{64}', evidence[k])
                for k in ('body_sha256', 'provider_sha256', 'input_sha256')):
         raise Conflict('视频请求缺少输入摘要')
+    if project['api_seconds'] and quoted_spec(quote)[2] != project['api_seconds']:
+        raise Conflict('视频请求时长与项目单次 API 设置不一致')
     if (quote['source'] != pricing.SOURCE or not pricing.is_fresh(quote['verified_at'])
             or quoted_spec(quote)[:2] != (project['video_model'], project['video_resolution'])):
         raise Conflict('视频报价来源、日期或项目规格无效')
@@ -114,7 +116,7 @@ def _manifest(db, job_id, engine_id, evidence, quote, issued_at, issuer):
                 or run.get('aspect') != evidence.get('aspect_ratio')
                 or any(run.get(key) != project[field]
                        for key, field in (('model','video_model'), ('resolution','video_resolution'),
-                                          ('aspect','aspect'), ('duration','duration')))):
+                                          ('aspect','aspect'), ('duration','api_seconds' if project['api_seconds'] else 'duration')))):
             raise Conflict('单次运行已结束或原授权规格缺失、已变化')
         reservation = db.execute("SELECT payload FROM events WHERE id=? AND kind='single_run_reservation' AND state='reserved'",
                                  (RESERVATION,)).fetchone()
@@ -504,7 +506,7 @@ def delivery_receipt(db, job_id):
                 or manifest['project_script_id'] != project['script_id'] or job['script_id'] != project['script_id']
                 or manifest['evidence']['aspect_ratio'] != run['aspect'] or manifest['target'] != TARGET
                 or any(run[key] != project[field] for key,field in
-                       (('model','video_model'),('resolution','video_resolution'),('aspect','aspect'),('duration','duration')))
+                       (('model','video_model'),('resolution','video_resolution'),('aspect','aspect'),('duration','api_seconds' if project['api_seconds'] else 'duration')))
                 or quoted_spec(quote) != quoted_spec(reserved)
                 or quoted_spec(quote)[:3] != (run['model'],run['resolution'],run['duration'])):
             return None

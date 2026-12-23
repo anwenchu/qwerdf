@@ -21,6 +21,25 @@ class HttpFlowTests(unittest.TestCase):
         content=None if data is None else json.dumps(data).encode()
         req=urllib.request.Request(self.base+path,data=content,headers=headers or {'Content-Type':'application/json'})
         with urllib.request.urlopen(req,timeout=3) as resp:return json.load(resp)
+    def test_api_video_duration_is_not_a_project_limit(self):
+        project=self.call('/api/projects',dict(name='新建长剧',api_seconds='10',aspect='9:16',budget=0))
+        pid=project['id']
+        self.assertEqual((project['api_seconds'],project['duration']),(10,0))
+        script=self.store.save_draft(pid,'测试剧本')
+        self.store.confirm_script(pid,script,'confirm')
+        with self.assertRaises(urllib.error.HTTPError) as err:
+            self.call(f'/api/projects/{pid}/segments',dict(position=1,title='第一场',start=0,end=10,script_id=script))
+        self.assertEqual(err.exception.code,409)
+        from video_flow.production_script import compile_script
+        plan = dict(script_sha256=compile_script('测试剧本',script)[1]['sha256'],
+                    review=dict(performance='逐句试读，留足停顿', pace='切到听者的反应'),
+                    segments=[dict(title='第一场',first='B001',last='B001', shots=[
+                        dict(action='全景试演',cut='转近景',seconds=35),dict(action='特写试演',cut='落幕',seconds=40)])])
+        response=self.call(f'/api/projects/{pid}/paper-cut',dict(script_id=script,plan=plan))
+        self.assertEqual(response['duration'],75)
+        listed=self.call('/api/projects')['projects'][0]
+        self.assertEqual((listed['api_seconds'], listed['duration']),(10,75))
+
     def test_storyboard_snapshot_endpoint_returns_exact_versioned_base(self):
         import hashlib,subprocess,sys
         project=self.store.create('分镜快照',10,'9:16',1);pid=project['id']

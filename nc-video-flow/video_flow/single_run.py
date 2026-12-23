@@ -31,7 +31,7 @@ def configure(store, project_id, limit):
         if project['legacy'] or db.execute("SELECT 1 FROM jobs WHERE state IN ('queued','running','submitting','submitted','unknown')").fetchone():
             raise Conflict('旧项目或已经有在途、结果不明的任务，不能切换单次策略')
         store.event(db, 'single_run_policy', {'limit':limit, 'max_submissions':1, 'run_id':uid('run-'),
-                    'script_id':project['script_id'], 'duration':project['duration'], 'aspect':project['aspect'],
+                    'script_id':project['script_id'], 'duration':project['api_seconds'] or project['duration'], 'aspect':project['aspect'],
                     'model':project['video_model'], 'resolution':project['video_resolution'],
                     'retakes':False}, 'recorded', POLICY)
         store.touch(db)
@@ -52,7 +52,7 @@ def reserve(store, db, job, quote):
         raise Conflict('视频报价缺失或超过本次总费用上限')
     project = db.execute('SELECT * FROM project').fetchone()
     if (any(config.get(k) != project[field] for k,field in (
-            ('model','video_model'), ('resolution','video_resolution'), ('duration','duration'), ('aspect','aspect')))
+            ('model','video_model'), ('resolution','video_resolution'), ('duration','api_seconds' if project['api_seconds'] else 'duration'), ('aspect','aspect')))
             or quote.get('model') != config['model'] or quote.get('resolution') != config['resolution']
             or amount(quote.get('duration')) != config['duration']):
         raise Conflict('单次执行报价与授权规格不符，未预留费用')

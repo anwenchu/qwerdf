@@ -25,7 +25,7 @@ function referenceCandidateState(p,c){
 }
 
 function timelineMismatch(project){
- if(!project.segments.length)return '';
+ if(!project.segments.length||project.api_seconds&&!plannedShots(project))return '';
  const end=Math.max(...project.segments.map(s=>Number(s.end))),target=Number(project.duration);
  if(!Number.isFinite(end)||!Number.isFinite(target)||Math.abs(end-target)<=0.05)return '';
  return `段落时间轴 ${end} 秒，项目目标 ${target} 秒；剪辑范围仍需核对。`;
@@ -87,6 +87,15 @@ const workspaceTabs=[
  ['overview','board','制作总览'],['script','file-text','剧本'],['media','image','素材库'],
  ['review','film','成片审查'],['activity','log','运行记录']
 ];
+function projectSpecs(p){
+ const media=e(p.aspect)+' <i></i> '+e(p.video_resolution);
+ if(!p.api_seconds)return `<div class="project-spec">${e(p.duration)} 秒 <i></i> ${media} <i></i> ${p.segments.length} 段 · ${p.shots.length} 镜</div>`;
+ const planned=plannedShots(p),registered=p.shots.filter(s=>s.engine_id).length;
+ const count=planned?`${p.segments.length} 个故事段 · 分镜 ${planned} 镜 · 已登记原片计划 ${registered} 条`
+  :p.shots.length?`${p.segments.length} 段 · 已登记 ${registered} 镜`:'';
+ return `<div class="project-spec">${e(projectTime(p))} <i></i> ${media}</div>`+
+  (count?`<div class="project-spec">${e(count)}</div>`:'');
+}
 function projectHeaderHTML(p,current){
  const reserved=p.jobs.filter(j=>j.kind==='video_retake'&&j.state!=='cancelled').reduce((sum,j)=>sum+Number(j.cost||0),0);
  const readOnly=p.legacy?'disabled title="旧项目尚未完成接入核对"':'';
@@ -94,7 +103,7 @@ function projectHeaderHTML(p,current){
   <div class="project-identity">
    <button class="square" id="back" title="全部项目" aria-label="返回全部项目">${icon('arrow-left',19)}</button>
    <div><div class="project-name"><h1>${e(p.name)}</h1>${badge(projectLabel(p),stateTone(p))}</div>
-    <div class="project-spec">${e(p.duration)} 秒 <i></i> ${e(p.aspect)} <i></i> ${e(p.video_resolution)} <i></i> ${p.segments.length} 段 · ${p.shots.length} 镜</div></div>
+    ${projectSpecs(p)}</div>
   </div>
   <div class="project-actions">
    <button id="pause" class="button secondary" ${p.single_run?.terminal?'hidden disabled':readOnly}>${icon(p.paused?'play':'pause',15)}${p.legacy?'待核对':p.paused?'继续项目':'暂停项目'}</button>
@@ -153,7 +162,7 @@ function adoptScript(p){
  const payload={script_id:draft.id,version:p.version,automation_enabled:p.automation_enabled};
  showModal(`<h2>采纳这版剧本？</h2>
   <p>《${e(p.name)}》 · ${e(date(draft.created))} 保存 · ${e(draft.content.length)} 字符</p>
-  <p>${p.script_id?'这版将替换当前定稿。系统会核对改动，保留已有素材，付费重拍仍需逐镜确认。':'这版将成为全片定稿，Codex 会在制作时拆分段落和镜头。'}</p>
+  <p>${p.script_id?'这版将替换当前定稿。系统会核对改动，保留已有素材，付费重拍仍需逐镜确认。':p.api_seconds?'这版将成为全片定稿。制作时先试读对白、安排动作和剪点，再按分镜确定预剪时长与原片条数。':'这版将成为全片定稿，Codex 会在制作时拆分段落和镜头。'}</p>
   <p class="${starts?'issue':'muted'}">${adoptionHint(p)}${starts?`<br>${e(p.video_model)} · ${e(p.video_resolution)}。重做预算不限制首拍费用。`:''}</p>
   <div class="modal-actions"><button type="button" class="button secondary" data-cancel>取消</button>
   <button type="button" class="button" data-submit>${starts?'采纳并开始制作':'确认采纳'}</button></div>`,async()=>{

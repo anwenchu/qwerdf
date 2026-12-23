@@ -88,7 +88,7 @@ class Handler(BaseHTTPRequestHandler):
             from .runtime_settings import set_enabled
             return self.reply(200,set_enabled(s,d.get('enabled')))
         if path == '/api/projects':
-            return self.reply(201, s.create(d.get('name'), d.get('duration'), d.get('aspect'), d.get('budget'),d.get('video_model'),d.get('video_resolution')))
+            return self.reply(201, s.create(d.get('name'), d.get('duration'), d.get('aspect'), d.get('budget'),d.get('video_model'),d.get('video_resolution'),api_seconds=d.get('api_seconds')))
         if len(parts) < 4 or parts[:2] != ['api', 'projects']:
             raise FileNotFoundError('接口不存在')
         pid, action = parts[2], parts[3]
@@ -167,6 +167,8 @@ class Handler(BaseHTTPRequestHandler):
             if not detail: raise FileNotFoundError('引擎中没有对应镜头')
             fields = ('id','seconds','purpose','visual','action','camera','start_state','end_state','dialogue','prompt','timeline','beat_refs','cinema')
             result={key:detail.get(key) for key in fields}
+            if isinstance(detail.get('edit'), dict):
+                result['edit'] = {k:detail['edit'][k] for k in ('in','out') if k in detail['edit']}
             try:
                 config=json.loads((engine/'project.json').read_text(encoding='utf-8'))
                 characters=config.get('characters',[])
@@ -328,6 +330,9 @@ class Handler(BaseHTTPRequestHandler):
             from .engine_review import apply
             return self.reply(200,apply(s,pid,d.get('script_id'),d.get('stage'),d.get('note'),d.get('request_key'),
                                         d.get('report'),d.get('segment_id'),d.get('version'),d.get('segment_script_id')))
+        if action == 'paper-cut' and len(parts) == 4:
+            from .paper_cut import apply
+            return self.reply(200,apply(s,pid,d.get('script_id'),d.get('plan'),d.get('replace_version')))
         if action == 'production-script' and len(parts) == 4:
             from .production_script import describe
             return self.reply(200,describe(s,pid,d.get('script_id'),d.get('starts'),d.get('request_key')))

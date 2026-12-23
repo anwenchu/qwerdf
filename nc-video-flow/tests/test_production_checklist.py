@@ -1,5 +1,7 @@
 """Use the real CLI parser but never start a worker, a service, or an engine."""
 import argparse
+from contextlib import redirect_stdout
+from io import StringIO
 import re
 import unittest
 from unittest.mock import patch
@@ -79,6 +81,40 @@ class ChecklistTests(unittest.TestCase):
         self.assertIn('script-impact p', text)
         self.assertIn('impact_fingerprint', text)
         self.assertIn('不重复创建段落', text)
+
+    def test_per_clip_rules_survive_resume_and_direction(self):
+        self.project.update(api_seconds=8, duration=0)
+        initial = self.build()
+        self.project.update(segments=[self.segment], duration=8, shots=[])
+        resumed = self.build()
+        self.assertIn('不重复建段', resumed)
+        self.assertIn('--replace-version', resumed)
+        self.assertIn('先做全片纸面分镜', initial)
+        self.assertIn('paper-cut p', initial)
+        self.assertNotIn('`segment p', initial)
+        self.project['shots'] = [dict(id='h')]
+        director = self.build()
+        for text in (initial, resumed, director):
+            self.assertIn('每次 API 生成 8 秒', text)
+            self.assertNotIn('一段一镜一条视频', text)
+            self.assertIn('任意原片都可选剪', text)
+            self.assertIn('弹幕', text)
+            self.assertIn('--api-seconds 8', text)
+            self.assertNotIn('仅末条',text)
+            self.assertNotIn('按目标时长试演', text)
+        command = re.search(r'`(shots p [^`]+)`',director).group(1)
+        args = self.parse(re.sub('<[^>]*>', '1', command))
+        self.assertEqual((args.segment,args.version,args.script_id), (self.segment['id'],7,'prior'))
+        self.assertIn('剪入时长之和', director)
+        self.assertIn('全片目标时长', production_prompt.guide('p','剧本'))
+
+    def test_offline_guide_for_per_clip_projects(self):
+        for stage in production_prompt.STAGES:
+            out = StringIO()
+            with patch('sys.argv',['cli','guide','p','--stage',stage,'--api-seconds','10']), redirect_stdout(out):
+                cli.main()
+            self.assertIn('每次 API 生成 10 秒', out.getvalue())
+            self.assertNotIn('仅末条',out.getvalue())
 
     def test_worker_reports_new_operation_without_dumping_arguments(self):
         cmd = 'cd app && python3 -m video_flow.cli --project-dir "/private/fixture x" shots p '+self.segment['id']+' private.json'

@@ -32,8 +32,7 @@ def check_segment(selected, scope, *, native=True):
                 or start < 0 or seconds <= 0 or (end is not None and (end <= start or end > start + seconds + .02))):
             raise Conflict('镜头时长或剪辑窗口无效')
         stop = round(elapsed + (seconds if end is None else end-start), 9)
-        # The native soundtrack is cut with the image. A line wholly outside
-        # the retained range cannot reach the edit, even with perfect sync.
+        # A cut must preserve the complete native line.
         lines=shot.get('dialogue')
         for line in (lines if native and isinstance(lines,list) else []):
             if not isinstance(line,dict):continue
@@ -41,6 +40,9 @@ def check_segment(selected, scope, *, native=True):
             if (all(type(v) in (float,int) and math.isfinite(v) for v in (a,b))
                     and 0<=a<b and (b<=start or a>=(end if end is not None else start+seconds))):
                 raise Conflict(str(shot.get('id',''))+' 的计划对白完全位于剪辑窗口外，请先核对入出点')
+            if (all(type(v) in (float,int) for v in (a,b)) and 0 <= a < b
+                    and (a < start - 1e-6 or b > (end if end is not None else start+seconds) + 1e-6)):
+                raise Conflict(str(shot.get('id',''))+' 的剪辑窗口截断了原声对白，请调整入出点')
         if 'timeline' in shot and shot['timeline'] != {'start':elapsed, 'end':stop}:
             raise Conflict('镜头 timeline 与已登记的全片时间窗不一致')
         elapsed = stop
@@ -140,6 +142,11 @@ def validate(root, project, data, shot_ids, scope=None):
         if ids!=shot_ids:raise Conflict('局部预检必须提供来自全片清单的段落范围')
         scope={'required_beats':script_beats,'start':0,'end':target}
     selected=copy.deepcopy([shots[i] for i in indexes])
+    if project.get('api_seconds'):
+        from .api_timing import validate_group
+        if scope['end'] > target + 1e-6:
+            raise ValueError('段落超出全片预剪时间')
+        validate_group(project['api_seconds'], scope, selected)
     selected=check_segment(selected,scope,native=project.get('audio_mode','native')=='native')
     required=scope['required_beats']
     if not required or [x for x in script_beats if x in required]!=required:

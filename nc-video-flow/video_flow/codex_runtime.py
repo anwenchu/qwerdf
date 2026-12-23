@@ -82,7 +82,7 @@ def launch_paths(project_path, engine, job_id, snapshots):
 def result_prompt(contract, staging, policy, project):
     prefix='本次只在指定项目制作。'
     if policy:
-        prefix=(f"本次为单次执行。授权范围为 {project['duration']} 秒、{project['aspect']}、"
+        prefix=(f"本次为单次执行。授权范围为 {policy.get('duration',project['duration'])} 秒、{project['aspect']}、"
                 f"{project['video_model']}、{project['video_resolution']}。总视频费用至多 {policy['limit']} 美元，"
                 "仅一段一镜，最多提交一次。失败、明确阻断或结果不明立即记录并停止。禁止重拍、重发或反复测试。"
                 "使用已确认剧本、角色现场对白、内置 GPT Image 首帧，完成后本地导出预览。")

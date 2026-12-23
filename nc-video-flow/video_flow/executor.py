@@ -143,7 +143,9 @@ def preview_timeline_issues(project, manifest):
     issues=[]
     try:
         target=float(project['duration']);duration=float(manifest['timeline_duration'])
-        if math.isfinite(target) and math.isfinite(duration) and abs(duration-target)>0.05:
+        # For fixed raw clips delivery checks exact frames per shot. Rounding
+        # each planned window down can add up to more than 50 ms across a cut.
+        if not project.get('api_seconds') and math.isfinite(target) and math.isfinite(duration) and abs(duration-target)>0.05:
             issues.append(f'预览拼接时长 {duration:g} 秒，项目目标 {target:g} 秒，需核对剪辑范围')
         segments=sorted(project.get('segments',[]),key=lambda s:s['position'])
         previous=0.0
@@ -537,10 +539,14 @@ def render_preview(store, project_id, job_id, started_job=None):
     inputs={'order':actual,'engine':engine_inputs,'media':media_snapshot,'review':review_integrity_before}
     try:
         decisions=source_edit.payload(store,project_id,job)
+        clips=json.loads(decisions)['clips'] if decisions else None
+        if project.get('api_seconds'):
+            with store.connect(Path(project['path'])) as db:
+                source_edit.validate_cut(db, project, config, {'shots': shots}, clips)
         if decisions:
             inputs['cut_decisions_sha256']=hashlib.sha256(decisions).hexdigest()
             inputs['source_fps']=source_edit.frame_rate(config.get('fps'))
-            inputs['source_windows']=source_edit.windows(json.loads(decisions)['clips'],inputs['source_fps'])
+            inputs['source_windows']=source_edit.windows(clips,inputs['source_fps'])
         (production/'outputs').mkdir(exist_ok=True)
         with preview_recovery.launch(store,project_id,job,production,inputs) as fd:
             if fd is None:return
