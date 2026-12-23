@@ -345,7 +345,10 @@ class PreviewSelectionTests(unittest.TestCase):
             state=store.get(pid);self.assertEqual(next(j for j in state['jobs'] if j['id']==job)['state'],'completed')
             asset=next(a for a in state['assets'] if a['kind']=='preview')
             self.assertIn('S001：',asset['issues']);self.assertIn('视频短于计划，预览以末帧占位补足',asset['issues'])
-            self.assertIn('S001：对白规划区间近乎静音，需试听核对',asset['issues'])
+            # Silence added by the renderer is not the missing original dialogue.
+            self.assertIn('对白镜头没有原声音轨',asset['issues'])
+            self.assertIn('S001：对白缺少可用时间窗口，静音检查未覆盖',asset['issues'])
+            self.assertNotIn('对白规划区间近乎静音',asset['issues'])
             self.assertEqual(asset['review'],'uninspected')
             manifest=json.loads((Path(p['path'])/asset['path']).with_suffix('.json').read_text())
             self.assertEqual(manifest['clips'][0]['take'],'old');self.assertAlmostEqual(manifest['timeline_duration'],3,delta=.1)

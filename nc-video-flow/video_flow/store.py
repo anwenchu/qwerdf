@@ -299,9 +299,13 @@ class Store:
         return project_registry.projects(self, include_conflicts=True)
 
     @staticmethod
-    def current_segment_scripts(db,segments):
+    def current_segment_scripts(db,segments,*,with_chapters=False):
         from .production_script import segment_records
-        return {sid:(item or {}).get('excerpt','') for sid,item in segment_records(db,segments).items()}
+        records = segment_records(db,segments)
+        if with_chapters:
+            from .chapters import annotate
+            annotate(db,segments,records)
+        return {sid:(item or {}).get('excerpt','') for sid,item in records.items()}
 
     def annotate_storyboard_reviews(self,db,path,project,segments,reviews):
         for segment in segments:
@@ -637,6 +641,12 @@ class Store:
     def event(db, kind, payload, state='recorded', event_id=None):
         eid = event_id or uid('e')
         ts = now()
+        # Capture opt-in when the notice is created. Enabling a webhook later
+        # must not replay project history or take ownership of confirmations.
+        if state == 'pending' and kind in ('preview_ready','coordination_required','budget_blocked'):
+            from .handoff import webhook_enabled
+            if webhook_enabled():
+                payload = {**payload, 'notify_bot': True}
         db.execute('INSERT INTO events(id,kind,payload,state,created,updated,error) VALUES(?,?,?,?,?,?,?)', (eid, kind, json.dumps(payload, ensure_ascii=False), state, ts, ts, ''))
         return eid
 
@@ -1229,6 +1239,8 @@ class Store:
             if not script or excerpt not in script['content']:
                 raise ValueError('段落原文必须来自该段绑定的剧本版本')
             start,end=excerpt_span(script['content'],excerpt,source_start)
+            from .chapters import outlines, require_span
+            require_span(outlines(script['content']),start,end)
             payload={'segment_id':segment_id,'script_id':script_id,'excerpt':excerpt,
                      'start':start,'end':end,'shared_beat':shared_beat}
             if (project['script_id']!=script_id and not db.execute(
@@ -3401,5 +3413,7 @@ if enabled(p):
                 asset=db.execute("SELECT state,script_id FROM assets WHERE id=? AND kind='preview'",(payload.get('asset_id'),)).fetchone()
                 if not asset or asset['state']=='historical' or asset['script_id']!=project['script_id']:
                     raise Conflict('该预览已过期，不能重新交接')
-            db.execute("UPDATE events SET state='pending',error='',next_attempt=0,updated=? WHERE id=?",(now(),event_id))
+            payload['notify_bot'] = True  # An explicit retry authorizes this rejected notice only.
+            db.execute("UPDATE events SET state='pending',payload=?,error='',next_attempt=0,updated=? WHERE id=?",
+                       (json.dumps(payload,ensure_ascii=False),now(),event_id))
             self.touch(db)

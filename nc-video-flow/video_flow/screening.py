@@ -107,6 +107,27 @@ def _answer(result):
     return json.loads(message.strip().removeprefix('```json').removesuffix('```').strip())
 
 
+def isolated_turn(codex, root, runtime, schema, prompt, *, images=(), timeout=90, transport=None):
+    """One ephemeral turn. Only staged inputs are readable, no tools or project context."""
+    env = {k:v for k,v in environment(codex=True).items()
+           if not k.startswith(('VIDEO_FLOW_', 'FFMPEG_', 'FFPROBE_'))}
+    flags = codex_runtime.flags(runtime, {root:'read'})
+    command = [codex, 'exec', *flags, '--ephemeral', '--skip-git-repo-check',
+               '-c', 'project_doc_max_bytes=0', '-c', 'features.memories=false',
+               '-c', 'features.shell_tool=false', '--web-search', 'disabled',
+               '--no-read-memories','--no-subagents','--ignore-rules']
+    for feature in ('apps','browser_use','computer_use','remote_plugin','image_generation',
+                    'plugins','hooks','unified_exec','view_image'):
+        command.extend(['--disable',feature])
+    command.extend(['--output-schema', str(schema)])
+    if images:
+        command.extend(['--image', *images])
+    command.extend(['--json', '-'])
+    result = (transport or subprocess.run)(command, cwd=str(root), env=env, text=True, capture_output=True,
+                                            input=prompt, timeout=timeout)
+    return _answer(result)
+
+
 def _snapshot(path):
     source = Path(path)
     if source.is_symlink() or source.suffix.lower() != '.png':
@@ -143,20 +164,9 @@ def run(images, times, duration, *, digests=None, transport=None):
                 copy.write_bytes(data)
                 snapshots.append(str(copy))
                 hashes.append(digest)
-            env = {k:v for k,v in environment(codex=True).items()
-                   if not k.startswith(('VIDEO_FLOW_', 'FFMPEG_', 'FFPROBE_'))}
-            flags = codex_runtime.flags(codex_runtime.settings(observer=True), {root:'read'})
-            command = [os.environ.get('VIDEO_FLOW_CODEX') or str(DEFAULT_CODEX), 'exec', *flags, '--ephemeral', '--skip-git-repo-check',
-                       '-c', 'project_doc_max_bytes=0', '-c', 'features.memories=false',
-                       '-c', 'features.shell_tool=false', '--web-search', 'disabled',
-                       '--no-read-memories','--no-subagents','--ignore-rules']
-            for feature in ('apps','browser_use','computer_use','remote_plugin','image_generation',
-                            'plugins','hooks','unified_exec','view_image'):
-                command.extend(['--disable',feature])
-            command.extend(['--output-schema',str(schema),'--image',*snapshots,'--json','-'])
-            result = (transport or subprocess.run)(command, cwd=str(root), env=env, text=True, capture_output=True,
-                                                    input=_prompt(times, duration), timeout=90)
-            raw = _answer(result)
+            raw = isolated_turn(os.environ.get('VIDEO_FLOW_CODEX') or str(DEFAULT_CODEX), root,
+                                codex_runtime.settings(observer=True), schema, _prompt(times, duration),
+                                images=snapshots, transport=transport)
             if any(_snapshot(src)[1] != h or _snapshot(snap)[1] != h
                    for src,snap,h in zip(images,snapshots,hashes)):
                 return unavailable('观察期间抽样图变化，未采用反馈')

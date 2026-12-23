@@ -15,8 +15,12 @@ def load(store, db, path, include_progress):
     p['allowed_actions'] = board_read.allowed_actions(db, p)
     p['snapshot_warning'] = store._snapshot_errors.get(str(path), '')
     p['scripts'] = [dict(x) for x in db.execute('SELECT * FROM scripts ORDER BY created, rowid')]
+    from .chapters import outlines
+    current = next((s for s in p['scripts'] if s['id']==p['script_id']),None)
+    if current and current['state']=='confirmed':
+        p['chapters'] = outlines(current['content'])
     p['segments'] = [dict(x) for x in db.execute('SELECT * FROM segments ORDER BY position, id')]
-    p['segment_scripts']=store.current_segment_scripts(db,p['segments'])
+    p['segment_scripts']=store.current_segment_scripts(db,p['segments'],with_chapters=True)
     from .production_script import selected_starts
     p['production_script_starts']=selected_starts(db,p['script_id'])
     p['shots'] = [dict(x) for x in db.execute('SELECT shots.* FROM shots JOIN segments ON shots.segment_id=segments.id ORDER BY segments.position, shots.position, shots.id')]

@@ -146,12 +146,13 @@ function connectionStatus(connected,retrying=true){
  local.dataset.signature=signature;
  if(!connected){local.innerHTML=retrying?'<span class="offline" role="status">连接中断，正在重试</span>':'<span class="offline">服务不可用</span>';return}
  const on=config?.automation_enabled,compat=config?.engine_compatibility;
- const bot=config?.bot_status==='invalid_url'?'地址格式无效':config?.bot_configured?'已配置':'未配置';
+ const bot=config?.bot_status==='disabled'?'已关闭':config?.bot_status==='invalid_url'?'地址格式无效':config?.bot_configured?'已配置':'未配置';
  const label=compat?.compatible===false?'引擎不可用':config?.simulation?'模拟环境':scoped?'单项目运行':'本地在线';
  local.innerHTML=`<details class="popover service"><summary><span class="status-dot ${compat?.compatible===false?'disconnected':''}"></span>${label} ${icon('chevron-down',14)}</summary>
   <div class="menu"><strong>本地服务</strong><dl>
   <dt>项目范围</dt><dd>${scoped?'仅当前项目':'全部项目'}</dd>
   <dt>视频 Key</dt><dd>${config?.video_key_configured?'已配置':'未配置'}</dd>
+  <dt>任务调度</dt><dd>本机服务</dd>
   <dt>Bot 通知</dt><dd>${scoped?'不发送':bot}</dd>
   <dt>自动制作</dt><dd>${on?'已开启':'未启用'}</dd></dl>
   ${config?.background_visual_review_verified===false?'<p class="warn">首帧 AI 质量待实作验证</p>':''}

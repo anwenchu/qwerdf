@@ -85,7 +85,8 @@ def claim(store,project_id):
         if project['paused'] or project['legacy'] or project['state']=='讨论':return None
         if db.execute("SELECT 1 FROM events WHERE kind='video_dispatch' AND state='claimed' LIMIT 1").fetchone():return None
         rows=db.execute("SELECT id,payload FROM events WHERE kind='video_dispatch' AND state='pending' ORDER BY rowid").fetchall()
-        for row in rows:
+        from .chapters import prioritize_dispatch
+        for row in prioritize_dispatch(db,rows):
             try:
                 payload=json.loads(row['payload']);job_id=payload['job_id']
                 if not isinstance(job_id,str) or row['id']!='video-dispatch-'+job_id:raise ValueError('invalid dispatch')

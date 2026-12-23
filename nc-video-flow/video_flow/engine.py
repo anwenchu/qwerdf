@@ -139,9 +139,11 @@ def prepare(project):
         if not script:
             raise ValueError('找不到已确认或已迁移的来源剧本')
         content, mapping = compile_script(script['content'], script['id'], project.get('production_script_starts'),
-                                          preserve=imported and script['state']=='imported')
+                                          preserve=imported and script['state']=='imported',
+                                          chaptered=saved.get('script_id')!=script['id'] or 'chapters' in saved)
         if existing_content == content and all(saved.get(k) == v for k,v in mapping.items()):
             return target
+        saved.pop('chapters',None)
         saved.update(mapping)
         write_atomic(journal, json.dumps({'before_sha256':current_hash, 'after':saved, 'initial':created}))
         if existing_content != content:

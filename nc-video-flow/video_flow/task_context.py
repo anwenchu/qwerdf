@@ -22,6 +22,8 @@ class Task:
     directories: list = field(default_factory=list)
     manifest: list = field(default_factory=list)
     requires_review_images: bool = False
+    chapters: list = field(default_factory=list)
+    chapter_shared: str = ''
 
     def cleanup(self):
         from .visual_attachments import cleanup
@@ -57,6 +59,8 @@ def prepare_task(store, project, job, production, engine):
         task.prompt = _bound_review(project, job, production, engine)
     else:
         task.prompt = build(project, job, production, engine, stage=stage, focus=focus)
+        from .chapters import prepare
+        prepare(task,project,job)
     try:
         if kind == 'rollback_requested':
             task.prompt += _rollback(details)

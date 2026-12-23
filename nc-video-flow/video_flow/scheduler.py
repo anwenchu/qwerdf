@@ -108,8 +108,10 @@ def ready_segments(store, db, exclude=(), *, waiting=None):
                 (sid,seg['version'],seg['script_id'],seg['script_id'],seg['version']))
             if not any(shot[0] not in waiting for shot in unmade):
                 continue
-        ready.append(sid)
-    return ready
+        ready.append(dict(seg))
+    from .chapters import annotate, interleave
+    annotate(db,ready)
+    return [s['id'] for s in interleave(ready)]
 
 
 def _queue_ready(store, db, p, job, decision, previous, *, after_video=None):
@@ -192,7 +194,16 @@ def preview_needed(store,db,p,action):
         return store.needs_blocked_preview(db,p['script_id']) and bool(db.execute(
             """SELECT 1 FROM segments WHERE stage IN ('剪辑','完成')
                UNION ALL SELECT 1 FROM assets WHERE kind='video' LIMIT 1""").fetchone())
-    return video_outstanding(db) and store.needs_waiting_video_preview(db,p['script_id'])
+    if not video_outstanding(db):
+        return False
+    # A multi-chapter placeholder render would hold the shared engine during submission.
+    if db.execute("""SELECT 1 FROM jobs WHERE kind IN ('video','video_retake')
+            AND state IN ('queued','submitting','submitted','running') LIMIT 1""").fetchone():
+        from .chapters import outlines
+        source = db.execute('SELECT content FROM scripts WHERE id=?',(p['script_id'],)).fetchone()
+        if source and outlines(source[0]):
+            return False
+    return store.needs_waiting_video_preview(db,p['script_id'])
 
 
 def _waiting_preview(store,db,p,job,*,blocked=False):

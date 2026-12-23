@@ -28,6 +28,18 @@ def main():
         from video_flow.visual_attachments import validate_launch
         validate_launch(spec)
         with log_path.open('a',encoding='utf-8') as output:
+            if spec.get('chapters') and not spec.get('visual_attachment_manifest'):
+                from video_flow.chapter_direction import advise
+
+                def progress(message):
+                    event = dict(type='item.completed', source='chapter_direction',
+                                 item=dict(type='agent_message', text=message))
+                    output.write(json.dumps(event, ensure_ascii=False)+'\n')
+                    output.flush()
+
+                advice = advise(spec['command'][0], spec['chapters'], shared=spec.get('chapter_shared', ''),
+                                runtime=spec.get('contract'), progress=progress)
+                spec['prompt'] = advice + spec['prompt']
             process=subprocess.Popen(spec['command'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT,text=True,bufsize=1,cwd=spec['cwd'],env=child_env)
             started=True

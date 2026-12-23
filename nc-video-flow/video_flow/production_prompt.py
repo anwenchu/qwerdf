@@ -23,7 +23,10 @@ def task_scope(project, kind='', details=None):
     ids.discard(None)
     segments = sorted(project.get('segments', []), key=lambda s: s.get('position', 0))
     focus = [i for i, row in enumerate(segments) if row['id'] in ids]
-    primary = next((s for s in segments if s['id'] == details.get('segment_id')), None)
+    target = details.get('segment_id')
+    if details.get('action')=='continue_ready' and details.get('segment_ids'):
+        target = details['segment_ids'][0]
+    primary = next((s for s in segments if s['id'] == target), None)
     if primary is None:
         primary = segments[focus[0]] if focus else next((s for s in segments if s.get('stage') != '完成'), None)
     stage = primary.get('stage', '分镜') if primary else '剧本'
@@ -41,9 +44,15 @@ def task_scope(project, kind='', details=None):
         stage = '分镜'
     if not focus and primary:
         focus = [segments.index(primary)]
+    if target and primary and primary['id']==target and details.get('action')=='continue_ready':
+        order = {sid:i for i,sid in enumerate(details['segment_ids'])}
+        focus.sort(key=lambda i:order.get(segments[i]['id'],len(order)))
     indexes = sorted({k for i in focus[:3] for k in (i-1,i,i+1) if 0 <= k < len(segments)})
     summary = [{k: segments[i].get(k) for k in ('position','id','script_id','version','stage','start','end')}
+               | {k:segments[i][k] for k in ('chapter','chapter_title') if k in segments[i]}
                | {'target': i in focus} for i in indexes]
+    if details.get('action')=='continue_ready' and primary:
+        summary.sort(key=lambda row:row['id']!=primary['id'])
     return (stage if stage in STAGES else '剪辑'), summary
 
 

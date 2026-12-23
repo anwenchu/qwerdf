@@ -194,6 +194,14 @@ def create(store,project_id,segment_id,shot_id,version,script_id,asset_id,reques
             plan=_plan(root,asset_id)
             from .art_reference import validate_references
             validate_references(db,project['script_id'],plan.get('references',[]))
+            shared = db.execute("""SELECT json_extract(payload,'$.shared_cast') FROM events
+                WHERE kind='production_plan' AND state='completed' AND json_extract(payload,'$.script_id')=?
+                ORDER BY rowid DESC LIMIT 1""",(project['script_id'],)).fetchone()
+            if shared and shared[0]:
+                from .chapters import require_cast_refs
+                engine_id = db.execute('SELECT engine_id FROM shots WHERE id=?',(shot_id,)).fetchone()[0]
+                require_cast_refs(json.loads(shared[0]).get(engine_id,()),
+                                  [r['asset_id'] for r in plan.get('references',[])],engine_id)
             plan['mode']='reuse' if reuse else 'generate'
             plan.update(segment_script_id=script_id,project_script_id=project['script_id'])
             payload={**request,'project_script_id':project['script_id'],'request_fingerprint':fingerprint,'plan':plan}

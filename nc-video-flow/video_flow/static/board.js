@@ -127,15 +127,16 @@ function scriptPane(p){
  return `<section data-pane="script" class="wide panel script-pane">
   <div class="panel-title"><h2>${confirmed?'当前定稿':active?'讨论稿':'剧本讨论'}</h2>
    <button id="script" class="button ${active?'secondary':''}" ${p.legacy?'disabled title="旧项目尚未完成接入核对"':''}>${icon('copy',16)} 复制剧本讨论指令</button></div>
-  ${active?scriptText(active.content):`<div class="empty">${icon('file-text',36)}<b>先和 Codex 写剧本</b><p>复制讨论指令发给 Codex。确认定稿后，自动制作才会接手。</p></div>`}
+  ${active?scriptText(active.content):`<div class="empty">${icon('file-text',36)}<b>先和 Codex 写剧本</b><p>复制讨论指令发给 Codex。多章剧本用「第1章 章名」分行标记，整片定稿后按章推进，统一剪辑。</p></div>`}
   ${scripts.filter(s=>s!==active&&s.state!=='conflict').reverse().map(s=>`<details class="script-version"><summary>${e(s.state==='draft'?'草稿':'其他版本')} · ${e(date(s.created))}</summary>${scriptText(s.content)}</details>`).join('')}
  </section>`;
 }
 
 function mediaPane(p){
+ const multi=hasChapters(p);
  const sections=p.segments.map(s=>{
   const gallery=shotGallery(p,s);
-  return gallery?`<section class="panel"><div class="panel-title"><h2>${e(String(s.position).padStart(2,'0'))}　${e(s.title)}</h2></div>${gallery}</section>`:'';
+  return gallery?`<section class="panel"><div class="panel-title"><h2>${multi?e(chapterLabel(s))+' · 段落 ':''}${e(String(s.position).padStart(2,'0'))}　${e(s.title)}</h2></div>${gallery}</section>`:'';
  }).join('');
  const references=referenceCandidatesHTML(p);
  return `<div class="wide stack" data-pane="media">${sections}${references}<div class="section-heading" hidden></div>
@@ -163,7 +164,7 @@ function handoffAlertsHTML(p){
  const rejected=p.events.filter(x=>['script_confirmed','preview_ready','coordination_required','budget_blocked'].includes(x.kind)&&x.state==='delivery_rejected');
  const uncertain=p.events.filter(x=>x.kind!=='script_confirmed'&&['preview_ready','coordination_required','budget_blocked'].includes(x.kind)&&x.state==='delivery_unknown');
  return `${p.snapshot_warning?`<div class="issue" style="margin-bottom:20px">${e(p.snapshot_warning)}；请以本页面为准，系统会自动重试更新项目状态文件。</div>`:''}
-  ${rejected.map(event=>`<div class="issue" style="margin-bottom:20px">Bot 通知未接收：${e(activityText(event,p))}。${event.error?.includes('交接事件数据无效')?'请检查项目记录。':`检查配置后可重试。 <button class="button secondary" data-retry-handoff="${e(event.id)}">重新排队</button>`}</div>`).join('')}
+  ${rejected.map(event=>`<div class="issue" style="margin-bottom:20px">Bot 通知未接收：${e(activityText(event,p))}。${event.error?.includes('交接事件数据无效')?'请检查项目记录。':appConfig?.bot_status!=='configured'?'通知未启用，不会重发。':`检查配置后可重试。 <button class="button secondary" data-retry-handoff="${e(event.id)}">重新排队</button>`}</div>`).join('')}
   ${uncertain.map(event=>`<div class="issue" style="margin-bottom:20px">Bot 通知结果不明：${e(activityText(event,p))}；请先核实，不会自动重发。</div>`).join('')}
   ${p.events.filter(x=>['rollback_requested','video_result','preview_failed','local_continuation'].includes(x.kind)&&x.state==='conflict').map(x=>`<div class="issue" style="margin-bottom:20px">本地续作记录损坏待核对（${e(x.id)}）；保留原记录，其他任务可继续。</div>`).join('')}`;
 }
@@ -281,6 +282,7 @@ function wireProjectActions(p,current){
 function readBoardState(){
  if(view.className!=='workbench')return null;
  const opened=new Set();
+ for(const group of view.querySelectorAll('.chapter-group[open]'))opened.add('chapter:'+group.dataset.chapter);
  for(const fold of view.querySelectorAll('.segment details[open]')){
   opened.add(fold.closest('.segment').dataset.id+(fold.matches('.segment-warnings')?':issues':':counts'));
  }
@@ -305,6 +307,9 @@ function restoreBoardState(p,state){
  if(state.options)view.querySelector('.project-options').open=true;
  const older=view.querySelector('.older-jobs');
  if(older&&state.olderJobs)older.open=true;
+ for(const group of view.querySelectorAll('.chapter-group')){
+  if(state.opened.has('chapter:'+group.dataset.chapter))group.open=true;
+ }
  for(const fold of view.querySelectorAll('.segment details')){
   if(state.opened.has(fold.closest('.segment').dataset.id+(fold.matches('.segment-warnings')?':issues':':counts')))fold.open=true;
  }

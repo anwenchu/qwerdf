@@ -49,11 +49,13 @@ function videoReviewHistory(p,shot){
  return `<details class="history-group"><summary>查看视频检查记录（最近 ${reviews.length} 条）</summary>${reviews.map(r=>`<p><b>段落版本 ${e(r.segment_version)} · ${e(({pass:'已通过',fail:'未通过',uninspected:'待检查'}[r.verdict]||r.verdict))}${r.video_sample_evidence?' · 记录时已核对抽样来源':''}</b><br>${e(r.evidence||'无说明')}</p>`).join('')}<p>记录对应检查时的版本；素材或设定变化后需重新核对。</p></details>`;
 }
 
-function segmentStatus(p,seg){
- const jobs=p.jobs.filter(j=>j.segment_id===seg.id&&j.segment_version===seg.version&&j.script_id===seg.script_id).filter(j=>{
+function segmentJobs(p,seg){
+ return p.jobs.filter(j=>j.segment_id===seg.id&&j.segment_version===seg.version&&j.script_id===seg.script_id).filter(j=>{
   if(j.state!=='failed'||!['video','video_retake'].includes(j.kind))return true;
   return !supersededFailure(p,j);
  });
+}
+function segmentStatus(p,seg,jobs=segmentJobs(p,seg)){
  const parts=[];
  if(seg.storyboard_review_stale)parts.push(seg.storyboard_review_reason||'分镜待复审');
  else if(p.legacy||seg.status==='blocked'||seg.status==='待检查')parts.push(statusLabel(seg.status));
@@ -225,16 +227,20 @@ function segmentSteps(s){
  ).join('')}</ol>`;
 }
 
-function segmentCard(p,s,compact=false){
+function segmentCounts(p,s){
  const shots=detailShots(p,s);
  // New service responses carry canonical counts. Retain support for older local services.
  const count=kind=>shots.filter(x=>p.assets.some(a=>a.shot_id===x.id&&a.kind===kind&&a.usable!==false&&a.bound!==false&&assetAvailable(a)&&
   currentSegmentAsset(p,s,a)&&(p.legacy||['candidate','selected'].includes(a.state)))).length;
- const frames=s.media?.images??count('image'),videos=s.media?.videos??count('video');
+ return {shots,frames:s.media?.images??count('image'),videos:s.media?.videos??count('video'),jobs:segmentJobs(p,s)};
+}
+function segmentCard(p,s,compact=false,counts=segmentCounts(p,s)){
+ const {shots,frames,videos,jobs}=counts;
+ const chapter=compact&&hasChapters(p)&&s.chapter?'第 '+s.chapter+' 章':'';
  const old=kind=>shots.filter(x=>p.assets.some(a=>a.shot_id===x.id&&a.kind===kind&&['needs_review','historical'].includes(a.state))).length;
  const historic=!p.legacy&&p.engine_dir==='.'?` · 待核对旧首帧 ${old('image')} · 旧视频 ${old('video')}`:'';
  const missing=missingAssetStatus(p,s),work=segmentWork(p,s),earlier=oldVersionWork(p,s);
- const status=segmentStatus(p,s),number=e(String(s.position).padStart(2,'0'));
+ const status=segmentStatus(p,s,jobs),number=e(String(s.position).padStart(2,'0'));
  const warn=[missing,earlier,timelinePending(p,s)?'等待同步引擎分镜':'',s.issue].filter(Boolean);
  const affected=shots.filter(x=>shotReview(p,x)?.tone==='bad').map(detailShotName);
  const warningTitle=warn[0]&&(/[a-f0-9]{20}|[\n{]/i.test(warn[0])||warn[0].length>86)
@@ -248,7 +254,7 @@ function segmentCard(p,s,compact=false){
   <button type="button" class="segment-open" data-open-segment="${e(s.id)}">
    <span class="segment-index">${number}</span>
    <span class="segment-name"><b>${e(s.title||'第 '+number+' 段')}</b>
-    <small>${e(s.start)}–${e(s.end)} 秒　·　${shots.length} 个镜头</small></span>
+    <small>${chapter?e(chapter)+' · ':''}${e(s.start)}–${e(s.end)} 秒　·　${shots.length} 个镜头</small></span>
    <span class="segment-state ${s.status==='blocked'?'bad':''}" title="${e(status)}">${e(!compact&&s.status==='待检查'&&status==='待检查'?s.stage+'待检查':status)}</span>${icon('chevron-right',18)}
   </button>
   ${compact?'':segmentSteps(s)}
@@ -266,21 +272,74 @@ function segmentCard(p,s,compact=false){
  </article>`;
 }
 
+function chapterLabel(s){
+ return s.chapter?'第 '+s.chapter+' 章'+(s.chapter_title?' · '+s.chapter_title:''):'待归章';
+}
+function hasChapters(p){
+ return p.chapters?.length>1||p.segments.some(s=>s.chapter>1);
+}
+function chapterGroup(p,segments){
+ let shots=0,frames=0,videos=0,editing=0,blocked=0,pending=0;
+ const active=new Set();
+ const cards=segments.map(s=>{
+  const counts=segmentCounts(p,s),{jobs}=counts;
+  shots+=counts.shots.length;frames+=counts.frames;videos+=counts.videos;
+  if(['剪辑','完成'].includes(s.stage))editing++;
+  const reviews=counts.shots.filter(x=>shotReview(p,x)).map(x=>shotSummary(p,x).tone);
+  if(s.status==='blocked'||s.media?.missing||reviews.includes('bad')||jobs.some(j=>j.state==='failed'))blocked++;
+  else if(s.status==='待检查'||s.issue||s.storyboard_review_stale||s.frame_readiness_issue||s.media?.unknown||
+    reviews.includes('warn')||jobs.some(j=>j.state==='unknown')||oldVersionWork(p,s))pending++;
+  for(const j of jobs){
+   if(['submitting','submitted','running'].includes(j.state))
+    active.add(({director:'分镜',art:'美术',review:'审查',video:'视频',video_retake:'视频重做'})[j.kind]||s.stage);
+  }
+  return segmentCard(p,s,false,counts);
+ }).join('');
+ const next=segments.find(s=>!['剪辑','完成'].includes(s.stage));
+ const status=[
+  blocked?badge(blocked+' 段异常','bad'):'',
+  pending?badge(pending+' 段待核','warn'):'',
+  active.size?badge([...active].join('、')+'进行中','active'):''
+ ].join('')||(next?badge(next.stage+'阶段'):badge(segments.every(s=>s.stage==='完成')?'段落已完成':'已进入剪辑','good'));
+ const first=segments[0];
+ return `<details class="chapter-group" data-chapter="${e(first.chapter||1)}">
+  <summary>
+   <span class="chapter-title">${e(chapterLabel(first))}</span>${icon('chevron-down',17)}
+   <span class="chapter-progress">${shots?`<span>首帧 ${frames}/${shots}</span><span>视频 ${videos}/${shots}</span>`:'<span>尚无分镜</span>'}<span>进入剪辑 ${editing}/${segments.length} 段</span></span>
+   <span class="chapter-status">${status}</span>
+  </summary>${cards}
+ </details>`;
+}
 function segmentBoardHTML(p){
  const board=segmentMode==='board',reason=rollbackReason(p);
- const jump=p.segments.length<3?'':`<label class="segment-jump">定位段落 ${icon('chevron-down',14)}
-  <select aria-label="定位段落"><option disabled selected value="">选择段落</option>${p.segments.map(s=>`<option value="${e(s.id)}">${e(String(s.position).padStart(2,'0'))} · ${e(s.start)}–${e(s.end)} 秒 · ${e(s.stage)}${s.status==='blocked'?'受阻':''} · ${e(s.title)}</option>`).join('')}</select></label>`;
+ // Group in timeline order. Positions and the preview belong to the entire project.
+ const groups=[];
+ for(const s of p.segments){
+  if(!groups.length||groups.at(-1)[0].chapter!==s.chapter)groups.push([]);
+  groups.at(-1).push(s);
+ }
+ // When a revised excerpt is pending, keep it in place without guessing its chapter.
+ const multi=hasChapters(p)&&groups.every((group,i)=>group[0].chapter&&
+  (!i||groups[i-1][0].chapter<group[0].chapter));
+ const chapterCount=p.chapters?.length||(multi?groups.length:0);
+ const options=group=>group.map(s=>`<option value="${e(s.id)}">${e(String(s.position).padStart(2,'0'))} · ${e(s.start)}–${e(s.end)} 秒 · ${e(s.stage)}${s.status==='blocked'?'受阻':''} · ${e(s.title)}</option>`).join('');
+ const jump=!multi&&p.segments.length<3?'':`<label class="segment-jump">定位段落 ${icon('chevron-down',14)}
+  <select aria-label="定位段落"><option disabled selected value="">选择段落</option>${multi?groups.map(group=>`<optgroup label="${e(chapterLabel(group[0]))}">${options(group)}</optgroup>`).join(''):options(p.segments)}</select></label>`;
  const head=`<div class="segments-title"><h2>段落进度 <span class="count">${p.segments.length}</span></h2>
   ${jump}${switchButtons('mode',[['list','list','段落列表'],['board','board','阶段看板']],segmentMode)}</div>`;
- if(!p.segments.length)return head+`<div class="empty">${icon('layers',36)}<b>还没有段落</b><p>剧本确认后，Codex 将根据故事拆分段落和镜头。</p></div>`;
- const hint=reason|| (board?'拖动段落到较早的阶段即可回退。后续阶段由系统推进。':'');
+ if(!p.segments.length){
+  if(chapterCount>1)return head+`<p class="segment-hint">共 ${chapterCount} 章，按全剧段落顺序统一剪辑。</p>`+
+   p.chapters.map(c=>`<div class="chapter-group"><div class="chapter-pending"><b>${e(chapterLabel(c))}</b><span>待拆段</span></div></div>`).join('');
+  return head+`<div class="empty">${icon('layers',36)}<b>还没有段落</b><p>剧本确认后，Codex 将根据故事拆分段落和镜头。</p></div>`;
+ }
+ const hint=(chapterCount>1?`共 ${chapterCount} 章，按全剧段落顺序统一剪辑。`:'')+(reason||(board?'拖动段落到较早的阶段即可回退。后续阶段由系统推进。':''));
  const content=board?`<div class="board">${stages.map(stage=>{
   const matches=p.segments.filter(s=>s.stage===stage);
   return `<div class="column" data-stage="${stage}">
    <div class="column-head">${stage}<span class="count">${matches.length}</span></div>
    ${matches.map(s=>segmentCard(p,s,true)).join('')}
   </div>`;
- }).join('')}</div>`:p.segments.map(s=>segmentCard(p,s)).join('');
+ }).join('')}</div>`:multi?groups.map(group=>chapterGroup(p,group)).join(''):p.segments.map(s=>segmentCard(p,s)).join('');
  return head+(hint?`<p class="segment-hint">${e(hint)}</p>`:'')+content;
 }
 
@@ -290,6 +349,8 @@ function wireSegmentCards(p){
   const target=Array.from(view.querySelectorAll('.segment-open')).find(el=>el.dataset.openSegment===jump.value);
   jump.selectedIndex=0;
   if(!target)return;
+  const chapter=target.closest('.chapter-group');
+  if(chapter)chapter.open=true;
   target.focus({preventScroll:true});
   target.scrollIntoView({block:'start',inline:'center'});
  };

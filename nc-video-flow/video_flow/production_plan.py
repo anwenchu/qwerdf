@@ -35,7 +35,7 @@ def apply(store,project_id,script_id,plan,expected_board_sha256,request_key):
                 if previous['state']=='completed':return {'id':eid,'state':'completed'}
                 if previous['state']!='not_started':raise Conflict('制作计划结果需先核对，不能重复写入')
                 if old.get('launch_attempts',1)>=2:raise Conflict('引擎启动已重试一次，请先检查环境')
-            actual,_,_,_=source(db,path,script_id)
+            actual,_,_,config=source(db,path,script_id)
             if actual!=root or store.pending_storyboard_write(db):raise Conflict('引擎输入变化或写入待核对')
             board=root/'shots.json'
             if board.is_symlink() or hashlib.sha256(board.read_bytes()).hexdigest()!=expected_board_sha256:
@@ -46,6 +46,10 @@ def apply(store,project_id,script_id,plan,expected_board_sha256,request_key):
                 _,mapping=verify(db,root,script_id)
                 coverage={'source_sha256':mapping['source_sha256'],'script_sha256':mapping['sha256'],
                           'manifest':manifest(db,project,mapping)}
+                if mapping.get('chapters'):
+                    from .chapters import shared_cast
+                    coverage['shared_cast'] = shared_cast(db,coverage['manifest'],config,
+                                                          json.loads(board.read_bytes()),plan)
             workflow=root/'workflow.json'
             if workflow.is_symlink():raise Conflict('制作计划文件不能是符号链接')
             try:workflow_before=hashlib.sha256(workflow.read_bytes()).hexdigest()

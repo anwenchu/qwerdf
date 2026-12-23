@@ -131,7 +131,7 @@ def read(store, project_id, segment_id=None):
         if segment_id and index is None:
             raise FileNotFoundError('当前项目未找到该段落')
         focus = segments[max(index-1,0):index+2] if index is not None else []
-        p.update(target=segment_id, segments=focus, scripts={}, segment_scripts=store.current_segment_scripts(db,focus),
+        p.update(target=segment_id, segments=focus, scripts={}, segment_scripts=store.current_segment_scripts(db,focus,with_chapters=True),
                  shots=[], jobs=[], assets=[], reviews=[], events=[], visual_requests=[],visual_observations=[])
         if p['script_impact_pending'] or not focus:
             p['segment_versions']={s['id']:s['version'] for s in segments}

@@ -11,6 +11,7 @@ import math
 import re
 
 from .store import Conflict
+from .chapters import outlines, paragraph_starts, require_span
 
 BEAT = re.compile(r'\bB\d{3,}\b')
 
@@ -32,10 +33,12 @@ def beat_ids(text):
     return list(dict.fromkeys(BEAT.findall(text)))
 
 
-def compile_script(source, script_id, starts=None, *, preserve=False):
+def compile_script(source, script_id, starts=None, *, preserve=False, chaptered=True):
     """Compile by insertion only. Existing engine numbers and imported bytes survive."""
     if not isinstance(source, str) or not source.strip():
         raise ValueError('制作稿原文不能为空')
+    chapters = outlines(source) if chaptered and not preserve else []
+    cuts = [c['start'] for c in chapters[1:]]
     labels = {}
     for match in BEAT.finditer(source):
         labels.setdefault(match.group(), match.start())
@@ -44,14 +47,24 @@ def compile_script(source, script_id, starts=None, *, preserve=False):
         if starts is None:
             # One paragraph is a usable default even for a single 10 s scene.
             starts = [0] + [m.end() for m in re.finditer(r'(?:\r?\n[ \t]*){2,}(?=\S)', source)]
+            if cuts:
+                starts = paragraph_starts(source, set(starts), cuts)
         if (not isinstance(starts, list) or not starts or any(type(i) is not int for i in starts)
                 or starts[0] != 0 or starts != sorted(set(starts)) or starts[-1] >= len(source)):
             raise ValueError('节拍起点须为从 0 开始、严格递增且在原文内的字符下标')
+        if not set(cuts).issubset(starts):
+            raise ValueError('每章首个节拍须从本章标题开始，首章从 0 开始')
         labels = {f'B{i:03d}': pos for i, pos in enumerate(starts, 1)}
     elif starts is not None:
         raise Conflict('保留已编号剧本及迁移项目的原有节拍，不能重新自动编号')
     # Bind any title/preamble to the first explicit beat.
     bounds = list(labels.values())
+    if chapters and not generated:
+        for c in chapters:
+            first = next((i for i,pos in enumerate(bounds) if c['start'] <= pos < c['end']), None)
+            if first is None:
+                raise ValueError('多章剧本请使用全片连续节拍编号，或省略全部编号由服务分拍')
+            bounds[first] = c['start']
     if bounds:
         bounds[0] = 0
     bounds.append(len(source))
@@ -75,6 +88,8 @@ def compile_script(source, script_id, starts=None, *, preserve=False):
     marker = {'format_version': 2, 'script_id': script_id, 'source_sha256': digest(source),
               'sha256': digest(text), 'beats': beats, 'required_beats': list(labels),
               'generated': generated, 'suffix': suffix, 'preserve': preserve}
+    if chapters:
+        marker['chapters'] = chapters
     return text, marker
 
 
@@ -121,7 +136,8 @@ def verify(db, root, script_id, *, allow_legacy_without_marker=False):
         raise Conflict('引擎剧本与正式版本不一致')
     starts = selected_starts(db, script_id)
     if marker.get('format_version') == 2:
-        expected_text, expected = compile_script(source, script_id, starts, preserve=row['state'] == 'imported')
+        expected_text, expected = compile_script(source, script_id, starts, preserve=row['state'] == 'imported',
+                                                 chaptered='chapters' in marker)
         if text != expected_text or any(marker.get(k) != v for k,v in expected.items()):
             raise Conflict('制作稿或原文位置映射与正式版本不一致')
     elif ('format_version' in marker or starts is not None or text not in (source, source.rstrip() + '\n')):
@@ -226,6 +242,10 @@ def manifest(db, project, marker):
                 (segment['script_id'] == project['script_id'] and item.get('start', cursor) != cursor)):
             raise Conflict(f"第 {segment['position']} 段原文漏拍、重复、乱序或与当前剧本不符")
         stop = cursor + len(excerpt)
+        try:
+            chapter = require_span(marker.get('chapters'),cursor,stop)
+        except ValueError as exc:
+            raise Conflict(str(exc)) from exc
         slices=_beat_slices(source,marker['beats'],cursor,stop)
         required=list(slices)
         if not required:
@@ -235,6 +255,8 @@ def manifest(db, project, marker):
         aliases=_beat_projection(db,cache,item,slices) if old else {}
         declared=item.get('shared_beat')
         extras={'beat_aliases':aliases} if aliases else {}
+        if chapter:
+            extras.update(chapter=chapter['chapter'], chapter_title=chapter['chapter_title'])
         if aliases is None or overlap != ([aliases.get(declared,declared)] if declared else []):
             if not old:
                 raise Conflict(f"第 {segment['position']} 段跨段拆拍未正确标记 --shared-beat，或重复引用节拍")

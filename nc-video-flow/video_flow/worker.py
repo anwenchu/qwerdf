@@ -187,6 +187,7 @@ def _launch(store, project, job, engine, codex, child_env, task):
             json.dump({'job_id':job_id,'command':command,'cwd':str(staging),'prompt':prompt,'contract':contract,
                        'visual_attachment_dir':task.directories[0] if task.directories else None,
                        'visual_attachment_dirs':task.directories,
+                       'chapters':task.chapters,'chapter_shared':task.chapter_shared,
                        'requires_review_images':task.requires_review_images,
                        'visual_attachment_manifest':task.manifest},out,ensure_ascii=False)
             out.flush();os.fsync(out.fileno())

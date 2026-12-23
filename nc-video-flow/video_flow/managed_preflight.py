@@ -44,6 +44,23 @@ def validate(root,project,data,job_id,engine_shot):
         _,mapping=verify(db,root,flow['script_id'])
         scopes=manifest(db,flow,mapping)
         check_frozen_plan(db,mapping,scopes)
+        if mapping.get('chapters'):
+            from art import approved_asset, item_for
+            from .av_media import read_json
+            from .chapters import shared_cast, require_cast_refs
+            plan = read_json(root/'workflow.json').get('plan') or {}
+            required = shared_cast(db,scopes,project,data,plan)[engine_shot]
+            if required:
+                source = next(s for s in data['shots'] if s['id']==engine_shot)
+                items = [item_for(root,aid) for aid in source.get('art_refs',[])]
+                frames = [item for item in items if item.get('kind')=='frame']
+                if len(frames)!=1:
+                    raise ValueError('跨章角色需要唯一已接纳的本镜首帧')
+                require_cast_refs(required,frames[0].get('references',[]),engine_shot)
+                actors = {c['id']:c for c in project['characters']}
+                for cid in required:
+                    if actors[cid].get('reference')!=approved_asset(root,project,cid)['file']:
+                        raise ValueError(f'{cid} 跨章主参考与已选人物图不一致')
         scope=next(s for s in scopes if s['id']==segment['id'])
         ordered=[r['engine_id'] for r in db.execute('SELECT shots.engine_id FROM shots JOIN segments ON '
             'shots.segment_id=segments.id ORDER BY segments.position,shots.position,shots.id')]

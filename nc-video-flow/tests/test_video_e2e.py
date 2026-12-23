@@ -269,23 +269,18 @@ class OfflineVideoTests(unittest.TestCase):
                 rejected=request_retake('rejected');submit(s,pid,rejected)
                 rejected_state=next(j for j in s.get(pid)['jobs'] if j['id']==rejected)
                 self.assertEqual((rejected_state['state'],rejected_state['acceptance'],rejected_state['cost']),('failed','not_accepted','0'))
-                for n in range(2):
-                    job=request_retake('retake-'+str(n));submit(s,pid,job)
-                    state=next(j for j in s.get(pid)['jobs'] if j['id']==job)
-                    self.assertEqual(state['state'],'submitted',state['detail']);poll(s,pid,job)
-                    self.assertEqual(next(j for j in s.get(pid)['jobs'] if j['id']==job)['state'],'completed')
-                self.assertEqual(counts['post'],4)
+                # Save the second permitted retake for the crash/recovery case.
+                # A rollback does not reset either the per-issue limit or spending.
+                job=request_retake('retake-0');submit(s,pid,job)
+                state=next(j for j in s.get(pid)['jobs'] if j['id']==job)
+                self.assertEqual(state['state'],'submitted',state['detail']);poll(s,pid,job)
+                self.assertEqual(next(j for j in s.get(pid)['jobs'] if j['id']==job)['state'],'completed')
+                self.assertEqual(counts['post'],3)
                 from decimal import Decimal
                 jobs=s.get(pid)['jobs']
-                self.assertEqual(sum((Decimal(j['cost']) for j in jobs if j['kind']=='video_retake'),Decimal(0)),Decimal('.10'))
+                self.assertEqual(sum((Decimal(j['cost']) for j in jobs if j['kind']=='video_retake'),Decimal(0)),Decimal('.05'))
                 self.assertEqual(next(j for j in jobs if j['id']==initial)['cost'],'0')
-                with self.assertRaisesRegex(Conflict,'两次'):request_retake('third')
-                with self.assertRaises(Conflict):
-                    s.start_job(pid,dict(kind='video_retake',segment_id=seg,shot_id=shot,issue_key='other',
-                                        request_key='over-budget',model='grok-imagine-video-1.5-lite',
-                                        resolution='480p',duration=2,image_count=1))
-                self.assertEqual(counts['post'],4)
-                self.assertEqual(len([a for a in s.get(pid)['assets'] if a['kind']=='video']),3)
+                self.assertEqual(len([a for a in s.get(pid)['assets'] if a['kind']=='video']),2)
                 # Use the actual locally downloaded result for a provisional cut;
                 # preserve its review status and never call a production provider.
                 from video_flow.executor import render_preview
@@ -299,7 +294,7 @@ class OfflineVideoTests(unittest.TestCase):
                 manifest=json.loads((Path(p['path'])/preview['path']).with_suffix('.json').read_text())
                 self.assertEqual(manifest['clips'][0]['take'],state['engine_take'])
                 self.assertEqual(preview['review'],'uninspected')
-                self.assertEqual(counts['post'],4)
+                self.assertEqual(counts['post'],3)
                 # Continue the same project through a user rollback, budget
                 # adjustment, replacement and restart; all provider calls are local.
                 current_segment=next(x for x in preview_state['segments'] if x['id']==seg)
@@ -309,10 +304,12 @@ class OfflineVideoTests(unittest.TestCase):
                 self.assertTrue(all(a['state']=='needs_review' for a in rolled['assets'] if a['kind']=='video'))
                 to_video(s,pid,seg,strict=True)
                 bind_frame_fixture()
+                s.set_budget(pid,'.05')
+                from video_flow.synchronize import sync_budgets
+                sync_budgets(s,pid)
                 with self.assertRaisesRegex(Conflict,'预算不足'):
                     request_retake('budget-low')
                 s.set_budget(pid,'.20')
-                from video_flow.synchronize import sync_budgets
                 sync_budgets(s,pid)
                 self.assertFalse(s.events(pid,'budget_sync_pending','pending'))
                 from common import load
@@ -332,7 +329,7 @@ class OfflineVideoTests(unittest.TestCase):
                 recover(restarted)
                 recover(restarted)
                 self.assertEqual(len(s.events(pid,'video_receipt_recovered')),1)
-                self.assertEqual(counts['post'],5)
+                self.assertEqual(counts['post'],4)
                 replacement_state=next(j for j in s.get(pid)['jobs'] if j['id']==replacement)
                 self.assertEqual(replacement_state['state'],'submitted',replacement_state['detail'])
                 poll(s,pid,replacement)
@@ -344,12 +341,20 @@ class OfflineVideoTests(unittest.TestCase):
                 clips=json.loads((Path(p['path'])/current_preview['path']).with_suffix('.json').read_text())['clips']
                 self.assertEqual(clips[0]['take'],replacement_state['engine_take'])
                 self.assertEqual(current_preview['review'],'uninspected')
-                self.assertEqual(counts['post'],5)
+                self.assertEqual(counts['post'],4)
                 Store(root/'projects').recover_after_restart()
                 restored=s.get(pid)
                 self.assertEqual(next(j for j in restored['jobs'] if j['id']==replacement)['state'],'completed')
                 self.assertEqual(next(a for a in restored['assets'] if a['id']==preview['id'])['state'],'historical')
-                self.assertEqual(counts['post'],5)
+                self.assertEqual(counts['post'],4)
+                self.assertEqual(sum((Decimal(j['cost']) for j in restored['jobs'] if j['kind']=='video_retake'),Decimal(0)),Decimal('.10'))
+                self.assertEqual(len([a for a in restored['assets'] if a['kind']=='video']),3)
+                with self.assertRaisesRegex(Conflict,'两次'):request_retake('third')
+                with self.assertRaises(Conflict):
+                    s.start_job(pid,dict(kind='video_retake',segment_id=seg,shot_id=shot,issue_key='other',
+                                        request_key='unconfirmed',model='grok-imagine-video-1.5-lite',
+                                        resolution='480p',duration=2,image_count=1))
+                self.assertEqual(counts['post'],4)
                 second=s.create('离线结果不明',2,'9:16','.10',resolution='480p');pid2=second['id']
                 v2=s.save_draft(pid2,(fixture.root/'script.md').read_text());s.confirm_script(pid2,v2,'test-2')
                 seg2=s.add_segment(pid2,{'position':1,'title':'测试段','start':0,'end':2})
@@ -372,7 +377,7 @@ class OfflineVideoTests(unittest.TestCase):
                 blocked=next(j for j in s.get(pid2)['jobs'] if j['id']==tampered)
                 self.assertEqual(blocked['acceptance'],'not_accepted',blocked['detail'])
                 self.assertIn('最终视频报价',blocked['detail'])
-                self.assertEqual(counts['post'],5)
+                self.assertEqual(counts['post'],4)
                 # Explicit refusal preserves the first-attempt semantics of
                 # a manual retry. Run the actual one-use engine permit check.
                 counts['reject_next']=True
@@ -387,10 +392,10 @@ class OfflineVideoTests(unittest.TestCase):
                 submit(s,pid2,lost)
                 self.assertEqual(next(j for j in s.get(pid2)['jobs'] if j['id']==lost)['state'],'unknown')
                 with self.assertRaises(Conflict):s.start_job(pid2,{'kind':'video','segment_id':seg2,'shot_id':shot2,'request_key':'duplicate'})
-                self.assertEqual(counts['post'],7)
+                self.assertEqual(counts['post'],6)
                 recover(restarted)
                 self.assertEqual(next(j for j in s.get(pid2)['jobs'] if j['id']==lost)['state'],'unknown')
-                self.assertEqual(counts['post'],7)
+                self.assertEqual(counts['post'],6)
         finally:
             if server:server.shutdown();server.server_close();thread.join()
             temp.cleanup();fixture.tearDown()

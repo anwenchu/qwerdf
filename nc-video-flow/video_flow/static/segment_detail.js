@@ -48,7 +48,7 @@ function renderVisualObservations(p,s){
  entries.map(x=>`<details class="history-group"><summary>${e(shotName(x.shot_id))} · ${x.candidate?'候选 '+e(x.candidate.candidate_id):'已绑定首帧'} · 段落版本 ${e(x.version)}${x.version!==s.version||x.script_id!==s.script_id?' · 历史版本':''} · ${e(observationContext(x))} · ${e(date(x.created))}</summary>${observationImage(p,x)}${observationCheck(x)}${observationChecks(x)}<p><b>观察</b><br>${e(x.observations.join('\n'))}</p><p><b>无法确定</b><br>${e(x.uncertainties.join('\n')||'未记录')}</p></details>`).join('');
  wireObservationChecks(panel,p);
 }
-function detailSignature(p,s){return JSON.stringify([s.version,s.script_id,s.storyboard_review_stale,s.storyboard_review_reason,p.storyboard_content_signature,assetPresenceSignature(p,s.id),p.shots.filter(x=>x.segment_id===s.id),p.events.filter(x=>x.kind==='storyboard_write').map(x=>[x.id,x.state,x.updated])])}
+function detailSignature(p,s){return JSON.stringify([s.version,s.script_id,s.chapter,s.chapter_title,s.storyboard_review_stale,s.storyboard_review_reason,p.storyboard_content_signature,assetPresenceSignature(p,s.id),p.shots.filter(x=>x.segment_id===s.id),p.events.filter(x=>x.kind==='storyboard_write').map(x=>[x.id,x.state,x.updated])])}
 function scriptExcerpt(text,title){if(!text)return '';const beat=(title||'').match(/B[0-9]+/);if(!beat)return '';const lines=text.split('\n');const start=lines.findIndex(x=>new RegExp('^#{1,3}\\s*'+beat[0]+'(?:\\s|$)').test(x));if(start<0)return '';let end=lines.findIndex((x,i)=>i>start&&/^#{1,3}\s*B[0-9]+(?:\s|$)/.test(x));return lines.slice(start,end<0?undefined:end).join('\n')}
 function readableDialogue(dialogue,names={}){
  if(!Array.isArray(dialogue))return typeof dialogue==='string'?dialogue:'';
@@ -125,6 +125,7 @@ function segmentHeaderHTML(p,s){
    <button type="button" class="button secondary" id="ask" aria-label="复制给 Codex 的指令" title="复制给 Codex 的指令">${icon('copy',15)} <span>复制指令</span></button>
   </div>
   <div class="sd-title">
+   ${hasChapters(p)?`<div class="sd-chapter">${e(chapterLabel(s))}</div>`:''}
    <div class="sd-meta">段落 ${e(String(s.position).padStart(2,'0'))}<span>${e(s.start)}–${e(s.end)} 秒</span><span id="segment-version">版本 ${e(s.version)}</span></div>
    <h1>${e(s.title)}</h1>
   </div>

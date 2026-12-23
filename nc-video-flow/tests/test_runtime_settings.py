@@ -84,6 +84,8 @@ class RuntimeSettingsTests(unittest.TestCase):
         from video_flow.handoff import run
         first=self.store.create('第一部',5,'9:16',1);p1=first['id']
         v1=self.store.save_draft(p1,'第一版');e1=confirm_legacy(self.store,p1,v1,'one')
+        self.store.handoff_state(p1,e1,'delivery_rejected')
+        self.store.retry_handoff(p1,e1)
         second=self.store.create('第二部',5,'9:16',1);p2=second['id']
         class Stop:
             calls=0
@@ -97,6 +99,8 @@ class RuntimeSettingsTests(unittest.TestCase):
                     self.assertEqual(self.store.event_by_id(p1,e1)['state'],'accepted')
                     set_enabled(self.store,False)
                     v2=self.store.save_draft(p2,'第二版');confirm_legacy(self.store,p2,v2,'two')
+                    self.store.handoff_state(p2,'two','delivery_rejected')
+                    self.store.retry_handoff(p2,'two')
                     return False
                 return True
         response=MagicMock();response.__enter__.return_value.status=200
@@ -115,6 +119,8 @@ class RuntimeSettingsTests(unittest.TestCase):
         from video_flow.handoff import run
         p=self.store.create('关闭竞态',5,'9:16',1);pid=p['id']
         version=self.store.save_draft(pid,'测试');event=confirm_legacy(self.store,pid,version,'confirm')
+        self.store.handoff_state(pid,event,'delivery_rejected')
+        self.store.retry_handoff(pid,event)
         original=self.store.begin_handoff_delivery
         def claim_then_disable(project_id,event_id):
             result=original(project_id,event_id);set_enabled(self.store,False);return result

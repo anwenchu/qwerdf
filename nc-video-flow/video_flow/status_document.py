@@ -15,7 +15,7 @@ def collect(store, db, path):
     reviews = [dict(x) for x in db.execute('SELECT * FROM reviews ORDER BY rowid DESC')]
     store.annotate_storyboard_reviews(db,path,p,segments,reviews)
     store.annotate_frame_readiness(db,path,p,segments)
-    excerpts = store.current_segment_scripts(db,segments)
+    excerpts = store.current_segment_scripts(db,segments,with_chapters=True)
     jobs = [dict(x) for x in db.execute('SELECT * FROM jobs ORDER BY rowid DESC LIMIT 12')]
     outstanding=[dict(x) for x in db.execute("""SELECT j.id,j.kind,j.state,j.segment_id,j.shot_id,j.segment_version,j.script_id,j.updated,j.request_key,j.detail,
         sh.engine_id FROM jobs j LEFT JOIN shots sh ON sh.id=j.shot_id
@@ -111,7 +111,11 @@ def write(path, *, project, single, preview, segments, excerpts, pending, outsta
     text.insert(9, f'- 引擎停止标记（摘要生成时）：{hold_text}')
     if not segments:
         text.append('尚无段落。')
+    chapter = None
     for s in segments:
+        if s.get('chapter') and s['chapter'] != chapter:
+            chapter = s['chapter']
+            text.extend(['',f"### 第{chapter}章 {s['chapter_title']}".rstrip(),''])
         text.append(f"- {s['position']}. {s['title']} ({s['start']:g}–{s['end']:g}秒)｜{s['stage']}｜{s['status']}｜{s['issue'] or '无已记录问题'}")
         text.append(f"  > 段落 ID：{s['id']}｜版本：{s['version']}｜绑定剧本：{s['script_id'] or '尚未绑定'}")
         if s['storyboard_review_stale']:

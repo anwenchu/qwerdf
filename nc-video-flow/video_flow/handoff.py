@@ -1,4 +1,4 @@
-"""Local outbox: webhook delivery is event-driven, never a model poll."""
+"""Optional outbound notifications. The local scheduler owns production."""
 from __future__ import annotations
 import json
 import os
@@ -11,23 +11,34 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+ENABLE = 'VIDEO_FLOW_ENABLE_BOT_WEBHOOK'
+URL = 'VIDEO_FLOW_BOT_WEBHOOK_URL'
+KEY = 'VIDEO_FLOW_BOT_WEBHOOK_KEY'
 
 
 def settings():
+    """Existing credentials alone must not enable outbound traffic on upgrade."""
     values = {}
     f = ROOT / '.env'
-    if f.is_file():
-        for line in f.read_text(encoding='utf-8').splitlines():
-            if '=' in line and not line.lstrip().startswith('#'):
-                key, value = line.split('=', 1)
-                if key.strip() in ('VIDEO_FLOW_BOT_WEBHOOK_URL', 'VIDEO_FLOW_BOT_WEBHOOK_KEY'):
-                    values[key.strip()] = value.strip().strip('"\'')
-    for key in ('VIDEO_FLOW_BOT_WEBHOOK_URL', 'VIDEO_FLOW_BOT_WEBHOOK_KEY'):
-        if os.environ.get(key): values[key] = os.environ[key]
-    return values.get('VIDEO_FLOW_BOT_WEBHOOK_URL'), values.get('VIDEO_FLOW_BOT_WEBHOOK_KEY')
+    names = (ENABLE, URL, KEY)
+    try:
+        if f.is_file() and not f.is_symlink():
+            for line in f.read_text(encoding='utf-8').splitlines():
+                name, sep, value = line.partition('=')
+                if sep and name.strip() in names:
+                    values[name.strip()] = value.strip().strip('"\'')
+    except (OSError, UnicodeError):
+        return None, None
+    for name in names:
+        if name in os.environ:
+            values[name] = os.environ[name]
+    if values.get(ENABLE) != '1':
+        return None, None
+    return values.get(URL, ''), values.get(KEY, '')
 
 
 def configuration_status(url, key):
+    if url is None and key is None:return 'disabled'
     if not url or not key:return 'missing'
     try:
         parsed=urllib.parse.urlparse(url)
@@ -38,20 +49,28 @@ def configuration_status(url, key):
     return 'configured'
 
 
-def deliver_once(store, url, key, should_send=None):
+def webhook_enabled():
+    return configuration_status(*settings()) == 'configured'
+
+
+def deliver_once(store, url, key, should_send=None, *, automatic=False):
+    """Manual delivery supports legacy events. Background delivery needs opt-in."""
     if configuration_status(url,key) != 'configured':
         return
     def save_state(project_id,event_id,state,error='',retry_after=0):
         try:store.handoff_state(project_id,event_id,state,error,retry_after)
         except (OSError,sqlite3.Error,ValueError):pass
     for project_id, event in store.pending_handoffs():
-        if should_send is not None and not should_send():return
         try:
             payload = json.loads(event['payload'])
             if not isinstance(payload,dict):raise ValueError('invalid event')
         except (ValueError,TypeError):
+            if automatic:continue
             save_state(project_id,event['id'],'delivery_rejected','交接事件数据无效，未发送；请检查项目记录')
             continue
+        if automatic and payload.get('notify_bot') is not True:
+            continue
+        if should_send is not None and not should_send():return
         body = json.dumps({'event_id':event['id'], 'project_id':project_id, 'script_id':payload.get('script_id'),
                            'asset_id':payload.get('asset_id'), 'job_id':payload.get('job_id'),
                            'type':event['kind']}, ensure_ascii=False).encode('utf-8')
@@ -92,12 +111,18 @@ def deliver_once(store, url, key, should_send=None):
 
 def run(store, stop):
     from .compatibility import status
+    if not webhook_enabled():
+        return
     while not stop.wait(5):
         try:
             if os.environ.get('VIDEO_FLOW_ENABLE_AUTOMATION') != '1' or os.environ.get('VIDEO_FLOW_SIMULATION') == '1' or not status()['compatible']:
                 continue  # Do not consume Bot usage or claim work before the execution chain is ready.
             url, key = settings()
-            deliver_once(store, url, key,lambda:os.environ.get('VIDEO_FLOW_ENABLE_AUTOMATION')=='1')
+            def active():
+                return (os.environ.get('VIDEO_FLOW_ENABLE_AUTOMATION') == '1'
+                        and os.environ.get('VIDEO_FLOW_SIMULATION') != '1'
+                        and settings() == (url, key))
+            deliver_once(store, url, key, active, automatic=True)
         except Exception:
             # No credential or URL is logged; the next local cycle rechecks.
             time.sleep(5)

@@ -119,11 +119,13 @@ class VideoFramesTests(unittest.TestCase):
         file=production/'synthetic.mp4';shutil.copyfile(self.source,file)
         (production/'tasks.json').write_text(json.dumps({'takes':[{'id':'t1','status':'downloaded','shot_id':'S001',
                                                                  'file':file.name,'sha256':self.sha}]}))
-        store.add_asset(pid,{'kind':'video','path':'production/synthetic.mp4','segment_id':segment,'shot_id':shot,
-                             'segment_version':version,'script_id':script})
+        # A downloaded video belongs to a submitted request. Importing one before
+        # submission correctly cancels the queued first take and emits a failure.
         with store.connect(Path(p['path']),True) as db:
             db.execute("UPDATE jobs SET state='submitted',engine_take='t1' WHERE id=?",(video,))
             db.execute("UPDATE events SET state='superseded' WHERE kind='local_continuation' AND state='pending'")
+        store.add_asset(pid,{'kind':'video','path':'production/synthetic.mp4','segment_id':segment,'shot_id':shot,
+                             'segment_version':version,'script_id':script})
         store.update_job(pid,video,'completed');claim=store.claim_rollback(pid);codex=claim['job_id']
         store.begin_codex_launch(pid,codex)
         manifest=[{'path':'/tmp/sample.png','sha256':'a'*64,'video_job_id':video,'video_take_id':'t1','video_sha256':self.sha}]

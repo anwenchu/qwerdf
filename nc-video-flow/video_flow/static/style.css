@@ -384,6 +384,27 @@ dialog::backdrop{background:#07080bd1;backdrop-filter:blur(6px)}
 .segment-open{scroll-margin-top:86px}
 .segment-open:focus-visible{outline:2px solid var(--accent);outline-offset:4px}
 .segment-hint{color:var(--muted);font-size:13px;margin:0 0 14px}
+.chapter-group{container-type:inline-size;min-width:0}
+.chapter-group+.chapter-group{margin-top:12px}
+.chapter-pending{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 18px;overflow-wrap:anywhere}
+.chapter-pending span{flex:none;color:var(--muted);font-size:12px}
+.chapter-group>summary{list-style:none;display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:7px 16px;padding:15px 18px;border-radius:13px;border:1px solid var(--line);background:var(--surface)}
+.chapter-group>summary::-webkit-details-marker{display:none}
+.chapter-group>summary:hover{background:var(--raised)}
+.chapter-group>summary>.ui-icon{grid-area:1/3/3;color:var(--muted)}
+.chapter-group[open]>summary{background:var(--raised);margin-bottom:12px}
+.chapter-group[open]>summary>.ui-icon{transform:rotate(180deg)}
+.chapter-title{font-size:16px;font-weight:600;overflow-wrap:anywhere}
+.chapter-progress,.chapter-status{display:flex;flex-wrap:wrap;align-items:center;gap:5px 16px;font-size:12px;font-variant-numeric:tabular-nums;color:var(--muted)}
+.chapter-progress>span{white-space:nowrap}
+.chapter-status{grid-area:1/2/3;gap:6px;justify-content:flex-end;max-width:40cqi}
+.chapter-status .badge{white-space:normal}
+@container (max-width:550px){
+ .chapter-group>summary{grid-template-columns:minmax(0,1fr) auto;gap:8px;padding:12px 14px}
+ .chapter-group>summary>.ui-icon{grid-area:1/2}
+ .chapter-progress,.chapter-status{grid-column:1/-1;gap:6px 10px}
+ .chapter-status{grid-row:auto;justify-content:flex-start;max-width:none}
+}
 .segment{border:1px solid var(--line);background:var(--surface);border-radius:16px;padding:18px 21px 10px;min-width:0;overflow-wrap:anywhere}
 .segment+.segment{margin-top:16px}
 .segment-open,.shot-tile{border:0;cursor:pointer;padding:0;background:transparent;text-align:left;color:var(--text);width:100%;min-width:0}
@@ -524,6 +545,7 @@ dialog::backdrop{background:#07080bd1;backdrop-filter:blur(6px)}
 .sd-page .back{margin:0;border:0;background:none;padding:6px 0;cursor:pointer;gap:6px}
 .sd-page .back:hover{color:var(--text)}
 .sd-title{margin:11px 0 6px}
+.sd-chapter{font-size:13px;color:var(--accent);margin-bottom:6px;overflow-wrap:anywhere}
 .sd-title h1{font-size:clamp(21px,2vw,28px);line-height:1.36;margin:4px 0 0;letter-spacing:0}
 .sd-meta{gap:12px;font-size:12px}
 .sd-status{flex-wrap:wrap;row-gap:4px;line-height:1.65}
