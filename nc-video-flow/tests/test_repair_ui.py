@@ -63,5 +63,17 @@ delete s.repair_status;
 ctx.refreshSegment(p,s.id);
 assert.equal(warning.open,true);
 assert.match(summary.textContent,/本段受阻/);
+// The first-frame review is intentionally bound to the previous stage's version.
+Object.assign(s,{version:2,stage:'视频',status:'pending',issue:'',media:{passed_images:1}});
+p.assets=[{kind:'image',shot_id:'a',segment_id:'s',segment_version:1,effective_version:2,script_id:'v',
+ current:true,usable:true,bound:true,state:'candidate',plan_id:'plan',candidate_id:'replacement',file_present:true}];
+p.frame_candidates=[{shot_id:'a',plan_id:'plan',candidate_id:'replacement',current_binding:true,file_present:true,sha256:'verified'}];
+p.reviews.unshift({...review,verdict:'pass',visual_evidence:{image_sha256:'verified'}});
+assert.equal(ctx.shotStatus(p,shot),'首帧复审通过');
+p.frame_candidates[0].sha256='different';
+assert.equal(ctx.shotStatus(p,shot),'首帧已登记 · 待检查');
+p.frame_candidates[0].sha256='verified';
+p.frame_candidates[0].current_binding=false;
+assert.equal(ctx.shotStatus(p,shot),'首帧已登记 · 待检查');
 """
         subprocess.run(['node', '-e', script], input=dashboard_source(), text=True, check=True)

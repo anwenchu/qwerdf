@@ -47,6 +47,16 @@ function shotStatus(p,shot){
  if(currentAssets.some(a=>['image','video'].includes(a.kind)&&['candidate','selected','原有绑定'].includes(a.state)&&a.file_present===false))return '素材文件缺失 · 需核对';
  if(currentAssets.some(a=>['image','video'].includes(a.kind)&&['candidate','selected','原有绑定'].includes(a.state)&&a.file_present===null))return '素材文件状态无法核实';
  if(currentAssets.some(a=>a.kind==='image'&&a.bound===false&&assetAvailable(a))&&!currentAssets.some(a=>a.kind==='image'&&a.bound))return '图片已登记 · 尚未绑定首帧';
+ // The video stage carries the approved image forward, but its review stays on the source version.
+ const image=currentAssets.find(a=>a.kind==='image'&&a.bound&&a.usable);
+ if(image&&!p.legacy&&seg?.media?.passed_images>0){
+  const frame=(p.frame_candidates||[]).find(c=>c.current_binding&&c.shot_id===shot.id&&
+   c.plan_id===image.plan_id&&c.candidate_id===image.candidate_id&&c.file_present);
+  const approval=p.reviews.find(r=>r.stage==='首帧'&&r.shot_id===shot.id&&r.segment_id===seg.id&&
+   r.script_id===seg.script_id&&r.segment_version===image.segment_version);
+  if(frame?.sha256&&approval?.verdict==='pass'&&approval.visual_evidence?.image_sha256===frame.sha256)
+   return '首帧复审通过';
+ }
  if(currentAssets.some(a=>a.kind==='image'&&['candidate','selected','原有绑定'].includes(a.state)&&assetAvailable(a)))return p.legacy?'已有历史首帧 · 待核对':'首帧已登记 · 待检查';
  if(oldActive)return videoStatus(oldActive,true);
  if(assets.some(a=>!currentSegmentAsset(p,seg,a)||['needs_review','historical'].includes(a.state)))return '历史素材待核对';
