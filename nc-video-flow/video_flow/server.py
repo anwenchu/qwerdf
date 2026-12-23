@@ -18,7 +18,7 @@ from .service_identity import HEALTH_VERSION, own_root, public_scope
 
 STATIC = Path(__file__).parent / 'static'
 STATIC_ROUTES = frozenset(('/', '/index.html', '/style.css', '/app.js', '/projects.js', '/video_costs.js',
-                           '/preview.js', '/segments.js', '/segment_detail.js', '/board.js'))
+                           '/preview.js', '/segments.js', '/segment_detail.js', '/discussion.js', '/board.js'))
 
 
 class Server(ThreadingHTTPServer):
@@ -26,6 +26,13 @@ class Server(ThreadingHTTPServer):
     def __init__(self, addr, store):
         super().__init__(addr, Handler)
         self.store = store
+        from .discussion import Discussion
+        self.discussion = Discussion()
+
+    def server_close(self):
+        if hasattr(self, 'discussion'):
+            self.discussion.close()
+        super().server_close()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -131,6 +138,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {'projects': s.catalog()})
         if len(parts) == 3 and parts[:2] == ['api', 'projects']:
             return self.reply(200, s.get(parts[2], include_progress=True))
+        if len(parts) == 4 and parts[:2] == ['api', 'projects'] and parts[3] == 'discussion':
+            self.check_origin()
+            if self.headers.get('X-Video-Flow-Instance'):
+                raise PermissionError('讨论记录仅供工作台查看')
+            return self.reply(200, self.server.discussion.read(s, parts[2]))
         if len(parts) == 4 and parts[:2] == ['api', 'projects'] and parts[3] == 'progress':
             return self.reply(200, s.progress(parts[2]))
         if len(parts) == 4 and parts[:2] == ['api','projects'] and parts[3]=='model-availability':
@@ -283,6 +295,19 @@ class Handler(BaseHTTPRequestHandler):
                               base_script=d.get('base_script',...),client=True))
         if action == 'confirm' and len(parts) == 4:
             return self.reply(200, {'id': s.confirm_script(pid, d.get('script_id'), d.get('request_key'))})
+        if action in ('discussion','stop-discussion','save-script','adopt-script') and len(parts) == 4:
+            if self.headers.get('Origin') != 'http://' + self.headers.get('Host','') or self.headers.get('X-Video-Flow-Instance'):
+                raise PermissionError('请在本机工作台操作剧本')
+            room = self.server.discussion
+            if action == 'discussion':
+                return self.reply(202, room.start(s, pid, d))
+            if action == 'stop-discussion':
+                return self.reply(202, room.stop(pid, d.get('request_id')))
+            if action == 'save-script':
+                return self.reply(200, room.save(s, pid, d))
+            with room.idle(pid):
+                event = s.adopt_script(pid, d.get('script_id'), d.get('version'), d.get('automation_enabled'))
+            return self.reply(200, {'id': event})
         if action == 'revise' and len(parts) == 4:
             context=d.get('context')
             if not isinstance(context,dict) or context.get('base_script')!=d.get('base_script') or not isinstance(context.get('expected_segments'),dict):

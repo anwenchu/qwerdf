@@ -60,6 +60,11 @@ function segmentStatus(p,seg,jobs=segmentJobs(p,seg)){
  if(seg.storyboard_review_stale)parts.push(seg.storyboard_review_reason||'分镜待复审');
  else if(p.legacy||seg.status==='blocked'||seg.status==='待检查')parts.push(statusLabel(seg.status));
  if(seg.frame_readiness_issue)parts.push(seg.frame_readiness_issue);
+ const rollbackPending=(p.events||[]).some(event=>{
+  if(event.kind!=='rollback_requested'||event.state!=='pending')return false;
+  try{const x=JSON.parse(event.payload);return x.segment_id===seg.id&&x.version===seg.version}catch{return false}
+ });
+ if(rollbackPending)parts.push('已回退到'+seg.stage+'，等待'+(rollbackWait(p)||'重新审查'));
  const repairQueued=(p.events||[]).some(event=>{
   if(event.kind!=='local_continuation'||event.state!=='pending')return false;
   try{const x=JSON.parse(event.payload||'{}');return x.reason==='阶段审查未通过'&&(x.segment_ids||[]).includes(seg.id)}catch{return false}
@@ -234,6 +239,23 @@ function segmentCounts(p,s){
   currentSegmentAsset(p,s,a)&&(p.legacy||['candidate','selected'].includes(a.state)))).length;
  return {shots,frames:s.media?.images??count('image'),videos:s.media?.videos??count('video'),jobs:segmentJobs(p,s)};
 }
+function rollbackControl(p,s,detail=false){
+ const previous=stages.slice(0,Math.max(0,stages.indexOf(s.stage))).reverse();
+ if(rollbackReason(p)||!previous.length)return '';
+ return `<label class="segment-rollback${detail?' button secondary':''}">${icon('back',14)} 回退修改 ${icon('chevron-down',12)}
+  <select data-rollback="${e(s.id)}" aria-label="第 ${e(String(s.position).padStart(2,'0'))} 段回退修改，选择更早的阶段">
+   <option disabled selected value="">回退到</option>
+   ${previous.map(stage=>`<option value="${stage}">${stage}</option>`).join('')}
+  </select></label>`;
+}
+function rollbackWait(p){
+ return [p.state==='讨论'?'采纳剧本':'',p.paused?'继续项目':'',p.automation_enabled===false?'开启自动制作':''].filter(Boolean).join('、');
+}
+function chooseRollback(event){
+ const select=event.target,target=select.value;
+ select.selectedIndex=0;
+ rollback(select.dataset.rollback,target);
+}
 function segmentCard(p,s,compact=false,counts=segmentCounts(p,s)){
  const {shots,frames,videos,jobs}=counts;
  const chapter=compact&&hasChapters(p)&&s.chapter?'第 '+s.chapter+' 章':'';
@@ -245,12 +267,8 @@ function segmentCard(p,s,compact=false,counts=segmentCounts(p,s)){
  const affected=shots.filter(x=>shotReview(p,x)?.tone==='bad').map(detailShotName);
  const warningTitle=warn[0]&&(/[a-f0-9]{20}|[\n{]/i.test(warn[0])||warn[0].length>86)
   ?(s.status==='blocked'?'本段受阻，查看原因':affected.length?'本版剪辑中 '+affected.join('、')+' 未通过审查':'查看本段制作问题'):warn[0];
- const previous=stages.slice(0,Math.max(0,stages.indexOf(s.stage))).reverse();
- const canRollback=!rollbackReason(p)&&previous.length>0;
- const rollbackControl=canRollback?`<label class="segment-rollback">${icon('back',14)} 回退 ${icon('chevron-down',12)}
-  <select data-rollback="${e(s.id)}" aria-label="第 ${number} 段回退阶段"><option disabled selected value="">回退到</option>
-  ${previous.map(stage=>`<option value="${stage}">${stage}</option>`).join('')}</select></label>`:'';
- return `<article class="segment" draggable="${compact&&canRollback}" data-id="${e(s.id)}">
+ const control=rollbackControl(p,s);
+ return `<article class="segment" draggable="${compact&&!!control}" data-id="${e(s.id)}">
   <button type="button" class="segment-open" data-open-segment="${e(s.id)}">
    <span class="segment-index">${number}</span>
    <span class="segment-name"><b>${e(s.title||'第 '+number+' 段')}</b>
@@ -264,7 +282,7 @@ function segmentCard(p,s,compact=false,counts=segmentCounts(p,s)){
   <div class="segment-foot">
    <span>${icon('image',15)} ${p.legacy?'历史首帧':'首帧'} ${e(frames)}/${shots.length}</span>
    <span>${icon('video',16)} ${p.legacy?'历史视频':'视频'} ${e(videos)}/${shots.length}</span>
-   ${rollbackControl}
+   ${control}
    <details><summary>制作明细 ${icon('chevron-down',13)}</summary>
     <p>${e(status)} · 已登记首帧候选 ${currentFrameCandidateCount(p,s)}/${shots.length} · ${s.media?.registered_images!=null?`已登记镜头图 ${e(s.media.registered_images)}/${shots.length} · `:''}已绑定首帧 ${e(frames)}/${shots.length}${s.media?.reviewed_images!=null?` · 已审首帧 ${e(s.media.reviewed_images)}/${shots.length} · ${e(s.media.generation_check)}`:''} · ${p.legacy?'历史视频':'视频'} ${e(videos)}/${shots.length}${historic}</p>
    </details>
@@ -330,7 +348,7 @@ function segmentBoardHTML(p){
  if(!p.segments.length){
   if(chapterCount>1)return head+`<p class="segment-hint">共 ${chapterCount} 章，按全剧段落顺序统一剪辑。</p>`+
    p.chapters.map(c=>`<div class="chapter-group"><div class="chapter-pending"><b>${e(chapterLabel(c))}</b><span>待拆段</span></div></div>`).join('');
-  return head+`<div class="empty">${icon('layers',36)}<b>还没有段落</b><p>剧本确认后，Codex 将根据故事拆分段落和镜头。</p></div>`;
+  return head+`<div class="empty">${icon('layers',36)}<b>${p.script_id?'等待拆分段落':'还没有段落'}</b><p>Codex 拆分段落和镜头后，这里会显示每段的制作进度。</p></div>`;
  }
  const hint=(chapterCount>1?`共 ${chapterCount} 章，按全剧段落顺序统一剪辑。`:'')+(reason||(board?'拖动段落到较早的阶段即可回退。后续阶段由系统推进。':''));
  const content=board?`<div class="board">${stages.map(stage=>{
@@ -343,17 +361,17 @@ function segmentBoardHTML(p){
  return head+(hint?`<p class="segment-hint">${e(hint)}</p>`:'')+content;
 }
 
+function locateSegment(id){
+ const target=Array.from(view.querySelectorAll('.segment-open')).find(el=>el.dataset.openSegment===id);
+ if(!target)return;
+ const chapter=target.closest('.chapter-group');
+ if(chapter)chapter.open=true;
+ target.focus({preventScroll:true});
+ target.scrollIntoView({block:'start',inline:'center'});
+}
 function wireSegmentCards(p){
  const jump=view.querySelector('.segment-jump select');
- if(jump)jump.onchange=()=>{
-  const target=Array.from(view.querySelectorAll('.segment-open')).find(el=>el.dataset.openSegment===jump.value);
-  jump.selectedIndex=0;
-  if(!target)return;
-  const chapter=target.closest('.chapter-group');
-  if(chapter)chapter.open=true;
-  target.focus({preventScroll:true});
-  target.scrollIntoView({block:'start',inline:'center'});
- };
+ if(jump)jump.onchange=()=>{locateSegment(jump.value);jump.selectedIndex=0};
  document.querySelectorAll('[data-play-clip]').forEach(b=>b.onclick=()=>shotClip(p,b.dataset.playClip));
  document.querySelectorAll('button[data-mode]').forEach(button=>button.onclick=()=>{
   if(segmentMode===button.dataset.mode)return;
@@ -362,10 +380,7 @@ function wireSegmentCards(p){
  });
  document.querySelectorAll('[data-open-shot]').forEach(button=>button.onclick=()=>openSegment(button.dataset.segment,button.dataset.openShot));
  document.querySelectorAll('[data-open-segment]').forEach(button=>button.onclick=()=>openSegment(button.dataset.openSegment));
- document.querySelectorAll('[data-rollback]').forEach(select=>select.onchange=()=>{
-  const target=select.value;select.selectedIndex=0;
-  rollback(select.dataset.rollback,target);
- });
+ document.querySelectorAll('[data-rollback]').forEach(select=>select.onchange=chooseRollback);
  const columns=document.querySelectorAll('.column[data-stage]');
  let dragged=null;
  function endDrag(){
@@ -394,24 +409,42 @@ function wireSegmentCards(p){
   };
  });
 }
-function rollback(id,target,savedNote=''){
- const s=project.segments.find(x=>x.id===id);
+function rollback(id,target,savedNote='',inFlight=false){
+ const p=project,epoch=navigationEpoch,s=p.segments.find(x=>x.id===id);
  if(!s)return;
- const reason=rollbackReason(project);
- if(reason){toast(reason);return}if(!stages.includes(target)||stages.indexOf(target)>=stages.indexOf(s.stage)){toast('只能回退到之前的阶段');return}
- const active=project.jobs.some(j=>j.segment_id===id&&['video','video_retake'].includes(j.kind)&&['submitting','submitted','running','unknown'].includes(j.state));showModal(`<h2>回退到${e(target)}</h2>
-  <p>段落 ${s.position} · ${e(s.title)}。现有素材会保留，Codex 将重新检查受影响的内容。</p>${active?'<div class="issue">视频已提交、正在提交或状态不明，无法保证撤回；可能继续生成并产生费用。确认后才回退。</div>':''}<label for="note">给 Codex 的修改意见（选填）</label>
+ const reason=rollbackReason(p);
+ if(reason){toast(reason);return}
+ if(!stages.includes(target)||stages.indexOf(target)>=stages.indexOf(s.stage)){toast('只能回退到之前的阶段');return}
+ const active=inFlight||p.jobs.some(j=>j.segment_id===id&&['video','video_retake'].includes(j.kind)&&['submitting','submitted','running','unknown'].includes(j.state));
+ const wait=rollbackWait(p);
+ showModal(`<h2>回退到${e(target)}</h2>
+  <p>第 ${e(s.position)} 段 · ${e(s.title)} · 当前阶段为${e(s.stage)}。</p>
+  <p>保留已有素材并重新审查，取消本段尚未提交的视频任务。付费重拍仍需另行确认。</p>
+  ${wait?`<p class="muted">回退后需${wait}，才能自动推进。</p>`:''}
+  ${active?'<p class="issue" role="alert">视频已提交、正在提交或状态不明，无法保证撤回，可能继续生成并产生费用。确认后才回退。</p>':''}
+  <label for="note">修改意见（选填）</label>
   <textarea id="note" placeholder="留空时，Codex 将自行检查并修复">${e(savedNote)}</textarea>
   <div class="modal-actions">
   <button class="button secondary" type="button" data-cancel>取消</button>
-  <button class="button" data-submit>${active?'确认回退':'回退'}</button></div>`,async()=>{
-  const note=document.querySelector('#note').value;
+  <button class="button" type="button" data-submit>${active?'确认回退':'回退到'+e(target)}</button></div>`,async()=>{
+  if(epoch!==navigationEpoch)return;
+  const input=document.querySelector('#note'),note=input.value;
   try{
-   await api(`/api/projects/${project.id}/segments/${id}/rollback`,{stage:target,version:s.version,note,confirm:active});
-   await openProject(project.id)
+   await api(`/api/projects/${p.id}/segments/${id}/rollback`,{stage:target,version:s.version,note,confirm:active});
   }catch(err){
-   if(!active&&err.message.includes('视频正在生成')){project=await api(`/api/projects/${project.id}`);renderProject();modal.close();rollback(id,target,note);return false}
-   throw err
+   // A video may have started since the dialog opened. Keep the displayed
+   // segment version and note, and require a new, explicit confirmation.
+   if(!active&&err.status===409&&err.message.includes('视频正在生成')&&
+      epoch===navigationEpoch&&modal.open&&document.querySelector('#note')===input){
+    modal.close();rollback(id,target,note,true);return false;
+   }
+   throw err;
   }
+  if(epoch!==navigationEpoch||!modal.open||document.querySelector('#note')!==input)return;
+  const detail=segment?.id===id&&document.querySelector('.sd-page');
+  if(detail)await openProject(p.id,projectTab,id,detail.dataset.selected,detail.dataset.tab);
+  else await openProject(p.id,'overview');
+  if(project?.id===p.id&&!segment&&projectTab==='overview')locateSegment(id);
+  if(project?.id===p.id)toast(`第 ${s.position} 段已回退到${target}${wait?'，请'+wait:''}`);
  });
 }

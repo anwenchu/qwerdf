@@ -903,6 +903,19 @@ class Store:
         self.event(db, 'video_result', {'segment_id':job['segment_id'], 'version':job['segment_version'],
                                         'script_id':job['script_id'], 'job_id':job['id'], 'result':state}, 'pending')
 
+    def _record_draft(self, db, sid, content, note, base_script, base, restore_from=None):
+        conflict = base_script != base
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError('剧本不能为空')
+        db.execute('INSERT INTO scripts(id,content,state,note,created,base_script) VALUES(?,?,?,?,?,?)',
+                   (sid, content.strip(), 'conflict' if conflict else 'draft', note, now(), base_script))
+        if not conflict:
+            db.execute("UPDATE project SET state='讨论'")
+            run_control.retire_handoffs(db)
+        self.event(db, 'script_draft_conflict' if conflict else 'script_draft',
+                   {'script_id':sid,'base_script':base_script,'current_script':base,'restored_from':restore_from})
+        self.touch(db)
+
     def save_draft(self, project_id, content, note='', *, restore_from=None,base_script=...,client=False):
         path = self.path_for(project_id)
         sid = uid('v')
@@ -921,23 +934,24 @@ class Store:
                 if not source or restore_from == base:
                     raise Conflict('请选择要另存的历史剧本版本')
                 content = source['content']
-            if not isinstance(content, str) or not content.strip():
-                raise ValueError('剧本不能为空')
-            db.execute('INSERT INTO scripts(id,content,state,note,created,base_script) VALUES(?,?,?,?,?,?)',
-                       (sid, content.strip(), 'conflict' if conflict else 'draft', note, now(), base_script))
-            if not conflict:
-                db.execute("UPDATE project SET state='讨论'")
-                run_control.retire_handoffs(db)
-            self.event(db, 'script_draft_conflict' if conflict else 'script_draft',
-                       {'script_id':sid,'base_script':base_script,'current_script':base,'restored_from':restore_from})
-            self.touch(db)
+            self._record_draft(db, sid, content, note, base_script, base, restore_from)
         if client:
             result={'id':sid,'conflict':conflict,'base_script':base_script,'current_script':base}
             if conflict:result['message']='定稿已变化，已另存冲突稿，当前制作继续。请对照最新定稿合并后另存并重新确认。'
             return result
         return sid
 
-    def confirm_script(self, project_id, script_id, request_key):
+    def adopt_script(self, project_id, script_id, version, automation_enabled):
+        """Confirm the draft and production state the user reviewed on the board."""
+        from .runtime_settings import expected_automation
+        if not isinstance(script_id,str) or not script_id.strip() or type(version) is not int or version<1:
+            raise ValueError('需要草稿 ID 和当前项目版本')
+        # Concurrent clicks and retries of the same dialog have one local handoff.
+        key = 'e' + hashlib.sha256(f'adopt:{project_id}:{script_id}:{version}'.encode()).hexdigest()[:32]
+        with expected_automation(automation_enabled):
+            return self.confirm_script(project_id, script_id, key, adopt_version=version)
+
+    def confirm_script(self, project_id, script_id, request_key, *, adopt_version=None):
         if not request_key:
             raise ValueError('需要操作 ID')
         path = self.path_for(project_id)
@@ -945,11 +959,24 @@ class Store:
             project = db.execute('SELECT * FROM project').fetchone()
             if project['legacy']:
                 raise Conflict('旧项目仍在安全核对阶段，不能启动自动制作')
+            if adopt_version is not None:
+                from .single_run import policy
+                if getattr(self,'only_project',None) or policy(db):
+                    raise Conflict('单次执行项目不支持在工作台采纳剧本')
             existing = db.execute('SELECT id,kind,payload FROM events WHERE id=?', (request_key,)).fetchone()
             if existing:
                 if existing['kind'] != 'script_confirmed' or json.loads(existing['payload']).get('script_id') != script_id:
                     raise Conflict('操作 ID 已用于其他版本')
+                if adopt_version is not None and (project['script_id'] != script_id or project['state']=='讨论'):
+                    raise Conflict('已有新版剧本，请刷新后核对')
                 return existing['id']
+            if adopt_version is not None:
+                if project['version'] != adopt_version or project['state'] != '讨论':
+                    raise Conflict('项目状态已变化，请刷新后重新确认')
+                latest = db.execute("""SELECT id FROM scripts WHERE state='draft' AND base_script IS ?
+                    ORDER BY created DESC,rowid DESC LIMIT 1""", (project['script_id'],)).fetchone()
+                if not latest or latest['id'] != script_id:
+                    raise Conflict('只能采纳当前讨论稿，请刷新后核对最新版本')
             script = db.execute('SELECT * FROM scripts WHERE id=?', (script_id,)).fetchone()
             if script and script['state']=='conflict':
                 raise Conflict('定稿已变化，冲突稿不能直接确认。请对照当前定稿合并后另存草稿。')

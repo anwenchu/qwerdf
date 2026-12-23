@@ -36,6 +36,18 @@ def require_enabled():
 
 
 @contextmanager
+def expected_automation(enabled):
+    """Keep the displayed choice stable until the adoption commits."""
+    from .store import Conflict
+    if type(enabled) is not bool:
+        raise ValueError('需要提供页面显示的自动制作状态')
+    with _lock:
+        if enabled != (os.environ.get('VIDEO_FLOW_ENABLE_AUTOMATION')=='1'):
+            raise Conflict('自动制作开关已变化，请刷新后重新确认')
+        yield
+
+
+@contextmanager
 def issuing():
     # The commit of the authorization event is the irreversible handoff boundary.
     # Never hold this lock while planning, checking prices or contacting a provider.

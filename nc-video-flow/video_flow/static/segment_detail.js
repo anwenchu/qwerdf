@@ -122,7 +122,7 @@ function segmentHeaderHTML(p,s){
  return `<div class="sd-nav">
    <button class="back" id="backproj">${icon('arrow-left',16)} 返回项目</button>
    ${siblings.length>1?`<div>${jump(siblings[i-1],'上一段','chevron-left')}<span>${i+1} / ${siblings.length} 段</span>${jump(siblings[i+1],'下一段','chevron-right')}</div>`:''}
-   <button type="button" class="button secondary" id="ask" aria-label="复制给 Codex 的指令" title="复制给 Codex 的指令">${icon('copy',15)} <span>复制指令</span></button>
+   <span id="detail-rollback">${rollbackControl(p,s,true)}</span>
   </div>
   <div class="sd-title">
    ${hasChapters(p)?`<div class="sd-chapter">${e(chapterLabel(s))}</div>`:''}
@@ -131,6 +131,7 @@ function segmentHeaderHTML(p,s){
   </div>
   <div class="sd-status" role="status"><span id="segment-stage">${e(s.stage)} · ${e(segmentStatus(p,s))}</span>
    <span id="segment-work" ${segmentWork(p,s)?'':'hidden'}>${e(segmentWork(p,s,Infinity))}</span></div>
+  <p class="muted" id="rollback-limit" ${rollbackReason(p)?'':'hidden'}>${e(rollbackReason(p))}</p>
   <p class="issue" id="segment-old-work" ${oldVersionWork(p,s)?'':'hidden'}>${e(oldVersionWork(p,s))}</p>
   <details class="sd-issue" id="segment-warning" ${s.issue?'':'hidden'} ${s.status==='blocked'?'open':''}>
    <summary>${s.status==='blocked'?'本段受阻，查看原因':'查看本段待核对事项'}</summary><div id="segment-issue">${e(s.issue)}</div>
@@ -277,6 +278,14 @@ function refreshSegment(p,id){
   notice.onclick=()=>openSegment(id,selected?.id,root.dataset.tab);
   if(!notice.hidden)document.querySelectorAll('[data-retry],[data-retake]').forEach(button=>{button.disabled=true;button.title='任务状态已变化，请先刷新详情'});
  }
+ const control=document.querySelector('#detail-rollback'),limit=document.querySelector('#rollback-limit');
+ if(limit){limit.textContent=rollbackReason(p);limit.hidden=!limit.textContent}
+ if(control){
+  // Never submit against refreshed data while older shot details are visible.
+  control.hidden=!!notice&&!notice.hidden;
+  const key=JSON.stringify([s.stage,rollbackReason(p)]);
+  if(control.dataset.key!==key){control.innerHTML=rollbackControl(p,s,true);control.dataset.key=key}
+ }
  if(!root)return;
  const active=document.querySelector('#sd-active-status');
  if(active&&selected)active.innerHTML=activeShotStatus(p,selected);
@@ -352,7 +361,7 @@ function wireSegmentDetails(p,s){
   const button=event.target.closest('[data-retake]');
   if(button&&!button.disabled&&document.querySelector('#detail-update')?.hidden)retryJob(button.dataset.retake,true);
  });
- document.querySelector('#ask').onclick=()=>copy(`请处理项目 ${project.path} 的段落 ${segment.position}（ID ${segment.id}，版本 ${segment.version}）。请先检查当前状态并保留已有素材。我的问题：`);
+ document.querySelector('#detail-rollback').onchange=chooseRollback;
 }
 
 function locationIsSegment(){

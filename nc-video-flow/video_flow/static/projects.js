@@ -1,5 +1,8 @@
 // Shared line icons. No external font or asset requests.
 const symbols={
+ chat:'M4 4h16a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H9l-6 4V5a1 1 0 0 1 1-1ZM8 9h8m-8 4h5',
+ pencil:'M14 5l5 5M4 20l4.5-1L21 6.5 17.5 3 5 15.5 4 20Z',
+ send:'M12 20V4m-7 7 7-7 7 7',
  'arrow-left':'M20 12H4m7-7-7 7 7 7','arrow-right':'M4 12h16m-7-7 7 7-7 7','chevron-left':'m15 6-6 6 6 6','chevron-right':'m9 6 6 6-6 6','chevron-down':'m6 9 6 6 6-6',
  plus:'M5 12h14M12 5v14',close:'M6 6l12 12M18 6 6 18',search:'M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Zm-2 6 5 5',
  copy:'M10 8h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2ZM15 5V3H3v12h2',
@@ -54,11 +57,10 @@ async function refreshHomeConfig(){
  }catch(_){if(epoch===navigationEpoch&&sequence>=appliedRefreshSequence)connectionStatus(false)}
 }
 
-function promptFor(p){return `请为本地看板项目与我讨论并创作剧本。项目目录：${p.path}；项目 ID：${p.id}；时长 ${p.duration} 秒；画幅 ${p.aspect}。先用 nc-drama-script 创作。多章原文放在同一项目，保留章节标题并各占一行（如 ## 第1章 失约），共用人物设定，全稿统一确认。先明确给谁看、什么类型、希望结尾留下什么感受。比较两个具体开场，选一个让人立刻在意人物得失的写进正文。先拿掉角色名、布景和运镜，按片长只用动作和台词试演。人物现在想得到什么，哪一步可能让他付出代价？让人物的选择或新发现改变局面，留出看见、消化、回应的时间。对手的台词和反应换给另一个人也成立就重写。喜剧让人认真解决麻烦，结果偏偏违背预期。定稿前只读观众能看见和听见的内容。拿掉关键一拍，结尾还一样吗？指出最容易误读处，分开说为什么想看下去、看完有没有值得回看的细节。让首看就讲得通，回看能读出前面一个动作的另一层意思。没有就直说，不硬加反转。时间不够先删解释，保住人物做决定的一拍。先保持讨论状态，未经我明确确认不要启动制作。请将剧本草稿保存到项目 drafts 目录，并在看板服务目录 ~/Downloads/github/qwerdf/nc-video-flow 使用 python3 -m video_flow.cli --project-dir <项目目录> draft ${p.id} <草稿文件绝对路径> --base-script ${p.script_id||'none'} 登记。保留此处的写作基线，不能换成保存时的新版本。若返回 conflict，请保留冲突稿、对照最新定稿合并，勿直接确认。只有我明确确认后，才执行 python3 -m video_flow.cli --project-dir <项目目录> confirm ${p.id} <草稿版本ID>；然后核对看板状态并告知我结果。不要打印密钥。`}
 function draftConflictNotice(p){
  const draft=(p.scripts||[]).filter(s=>s.state==='conflict').at(-1);
  if(!draft)return '';
- return `<details class="issue"><summary>有另存的冲突草稿 · 当前定稿未被覆盖</summary><p>草稿 ${e(draft.id)}，基于 ${e(draft.base_script||'尚未定稿')}。请在 Codex 对照当前定稿合并后另存。</p><div class="script">${e(draft.content)}</div></details>`;
+ return `<details class="issue"><summary>有另存的冲突草稿 · 当前定稿未被覆盖</summary><p>草稿 ${e(draft.id)}，基于 ${e(draft.base_script||'尚未定稿')}。在「剧本」页打开历史版本，核对当前定稿后再编辑另存。</p><div class="script">${e(draft.content)}</div></details>`;
 }
 
 let library=[],libraryMode=preference('library','list'),libraryOrder=preference('library-order','recent'),libraryFilter='';
@@ -84,10 +86,10 @@ function renderHomeProjects(projects){
    <div class="spot-copy"><span class="spot-label">${icon('history',16)} 最近更新</span>
     <h2 title="${e(first.name)}">${e(first.name)}</h2>
     <div class="spot-meta">${icon('clock',15)} ${e(first.duration)} 秒<i></i>${icon('frame',16)} ${e(first.aspect)}<i></i>${e(first.video_resolution)}<i></i>${e(projectLabel(first))}</div>
-    <div class="spot-actions"><button class="button" data-continue>进入工作台 ${icon('arrow-right',17)}</button>
+    <div class="spot-actions"><button class="button" data-continue>${first.state==='讨论'?'继续写剧本':'进入工作台'} ${icon('arrow-right',17)}</button>
      ${first.release_review?.asset_id?`<button class="button glass" data-watch>${icon('play',15)} 播放预览</button>`:''}</div>
    </div>`:'';
-  hero.querySelector?.('[data-continue]')?.addEventListener('click',()=>openProject(first.id));
+  hero.querySelector?.('[data-continue]')?.addEventListener('click',()=>openProject(first.id,first.state==='讨论'?'script':'overview'));
   hero.querySelector?.('[data-watch]')?.addEventListener('click',()=>watchProject(first));
  }
  renderLibrary(true);
@@ -137,7 +139,7 @@ function renderLibrary(updated=false){
  container.innerHTML=shown.length?`<div class="library-${list?'list':'grid'}">
   ${list?'<div class="library-labels"><span>项目名称</span><span>当前状态</span><span>视频规格</span><span>更新时间</span></div>':''}
   ${cards}</div>`:`<div class="empty">${icon(term?'search':'film',40)}<b>${term?'没有匹配的项目':appConfig?.scope==='single_run'?'暂无可查看的项目':'创建你的第一部短剧'}</b>
-  <p>${term?'试试其他项目名。':appConfig?.scope==='single_run'?'当前服务仅显示本次授权的项目。':'点击「新建项目」，先与 Codex 讨论剧本，定稿后再进入制作。'}</p>
+  <p>${term?'试试其他项目名。':appConfig?.scope==='single_run'?'当前服务仅显示本次授权的项目。':'点击「新建项目」，在剧本页讨论故事或粘贴已有剧本。'}</p>
   ${term?'<button class="button secondary" data-clear>清空搜索</button>':''}</div>`;
  const covers=container.querySelectorAll('video[data-src]');
  if(typeof IntersectionObserver!=='undefined'&&covers.length){
@@ -150,7 +152,11 @@ function renderLibrary(updated=false){
   covers.forEach(video=>coverObserver.observe(video));
  }
  container.querySelectorAll('[data-id]').forEach(x=>{
-  x.onclick=()=>{lastLibraryCard=x.dataset.id;openProject(x.dataset.id)};
+  x.onclick=()=>{
+   lastLibraryCard=x.dataset.id;
+   const p=shown.find(p=>p.id===lastLibraryCard);
+   openProject(lastLibraryCard,p?.state==='讨论'?'script':'overview');
+  };
   if(x.dataset.id===focused)x.focus({preventScroll:true});
  });
  if(term)container.querySelectorAll('[data-clear]').forEach(x=>x.onclick=()=>{
@@ -231,7 +237,7 @@ function newProject(){
   const input=id=>document.querySelector('#'+id).value.trim();
   const p=await api('/api/projects',{name:input('name'),duration:input('duration'),aspect:input('aspect'),budget:input('budget'),video_model:input('video-model'),video_resolution:input('video-resolution')});
   libraryFilter='';
-  await openProject(p.id);
+  await openProject(p.id,'script');
  });
  const name=modalBody.querySelector('#name');
  name.oninput=()=>{

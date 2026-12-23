@@ -137,8 +137,8 @@ const p={id:'p',name:'<项目>',path:'folder',budget:1,script_id:'v',
    media:{registered_images:1,images:0,videos:0,reviewed_images:0,generation_check:'生成前需绑定首帧'}}],
  assets:[{id:'image',kind:'image',shot_id:'h',segment_id:'s',state:'candidate',file_present:true,current:true,bound:false}],
  shots:[{id:'h',title:'镜头',segment_id:'s'}],jobs:[],reviews:[],events:[],duration:10};
-assert(ctx.promptFor(p).includes('--base-script v'));
-assert(ctx.promptFor({...p,script_id:null}).includes('--base-script none'));
+assert.equal(ctx.scriptBase(p).base_script,'v');
+assert.equal(ctx.scriptBase({...p,script_id:null}).base_script,null);
 assert(ctx.shotStatus(p,p.shots[0]).includes('尚未绑定首帧'));
 ctx.snapshot=p;
 vm.runInContext('project=snapshot;renderProject()',ctx);

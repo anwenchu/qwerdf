@@ -121,15 +121,57 @@ function scriptText(text){
  return `<div class="script screenplay">${lines.join('')}</div>`;
 }
 
-function scriptPane(p){
- const scripts=p.scripts||[],active=scripts.find(s=>s.id===p.script_id)||scripts.filter(s=>s.state!=='conflict').at(-1);
- const confirmed=active&&active.id===p.script_id;
- return `<section data-pane="script" class="wide panel script-pane">
-  <div class="panel-title"><h2>${confirmed?'当前定稿':active?'讨论稿':'剧本讨论'}</h2>
-   <button id="script" class="button ${active?'secondary':''}" ${p.legacy?'disabled title="旧项目尚未完成接入核对"':''}>${icon('copy',16)} 复制剧本讨论指令</button></div>
-  ${active?scriptText(active.content):`<div class="empty">${icon('file-text',36)}<b>先和 Codex 写剧本</b><p>复制讨论指令发给 Codex。多章剧本用「第1章 章名」分行标记，整片定稿后按章推进，统一剪辑。</p></div>`}
-  ${scripts.filter(s=>s!==active&&s.state!=='conflict').reverse().map(s=>`<details class="script-version"><summary>${e(s.state==='draft'?'草稿':'其他版本')} · ${e(date(s.created))}</summary>${scriptText(s.content)}</details>`).join('')}
+function pendingScript(p){
+ if(p.state!=='讨论')return null;
+ return (p.scripts||[]).filter(s=>s.state==='draft'&&(s.base_script??null)===(p.script_id??null)).at(-1);
+}
+
+function adoptionHint(p){
+ if(p.paused)return '采纳后项目仍暂停。准备好后点「继续项目」'+(p.automation_enabled?'。':'，并开启自动制作。');
+ return p.automation_enabled?'采纳后自动进入制作，视频首拍单独计费。':'自动制作已关闭。采纳后，可在工作台顶部开启。';
+}
+
+function scriptNextStep(p){
+ if(p.state!=='讨论'||p.legacy||p.single_run)return '';
+ const draft=pendingScript(p);
+ if(!draft&&p.script_id)return '';
+ return `<section class="panel script-next">
+  <h2>${draft?(p.script_id?'修订稿待采纳':'剧本待采纳'):'开始写剧本'}</h2>
+  <p>${draft?'已保存于 '+e(date(draft.created))+' · '+adoptionHint(p):'直接和 AI 编剧讨论，或者粘贴已有剧本。保存讨论稿不会启动制作。'}</p>
+  <button type="button" class="button ${draft?'':'secondary'}" data-tab="script">${draft?'查看并采纳剧本':'进入剧本讨论'} ${icon('arrow-right',16)}</button>
  </section>`;
+}
+
+function adoptScript(p){
+ const draft=pendingScript(p);
+ if(!draft||p.legacy||p.single_run)return;
+ if(appConfig&&appConfig.automation_enabled!==p.automation_enabled){
+  toast('自动制作开关刚刚变更，请核对更新后的状态');
+  return openProject(p.id,'script');
+ }
+ const epoch=navigationEpoch,starts=p.automation_enabled&&!p.paused;
+ const payload={script_id:draft.id,version:p.version,automation_enabled:p.automation_enabled};
+ showModal(`<h2>采纳这版剧本？</h2>
+  <p>《${e(p.name)}》 · ${e(date(draft.created))} 保存 · ${e(draft.content.length)} 字符</p>
+  <p>${p.script_id?'这版将替换当前定稿。系统会核对改动，保留已有素材，付费重拍仍需逐镜确认。':'这版将成为全片定稿，Codex 会在制作时拆分段落和镜头。'}</p>
+  <p class="${starts?'issue':'muted'}">${adoptionHint(p)}${starts?`<br>${e(p.video_model)} · ${e(p.video_resolution)}。重做预算不限制首拍费用。`:''}</p>
+  <div class="modal-actions"><button type="button" class="button secondary" data-cancel>取消</button>
+  <button type="button" class="button" data-submit>${starts?'采纳并开始制作':'确认采纳'}</button></div>`,async()=>{
+   if(epoch!==navigationEpoch)return;
+   try{
+    await api('/api/projects/'+encodeURIComponent(p.id)+'/adopt-script',payload);
+   }catch(err){
+    if(err.status!==409)throw err;
+    if(epoch===navigationEpoch){
+     await openProject(p.id,'script');
+     toast(err.message||'剧本或项目设置有变化，请核对最新状态再采纳');
+    }
+    return;
+   }
+   if(epoch!==navigationEpoch)return;
+   await openProject(p.id,'overview');
+   toast(p.paused?'已采纳，项目保持暂停':starts?'已采纳，已交给本机调度':'已采纳，等待开启自动制作');
+  });
 }
 
 function mediaPane(p){
@@ -140,7 +182,9 @@ function mediaPane(p){
  }).join('');
  const references=referenceCandidatesHTML(p);
  return `<div class="wide stack" data-pane="media">${sections}${references}<div class="section-heading" hidden></div>
-  ${!sections&&!references?'<div class="empty">还没有镜头素材</div>':''}</div>`;
+  ${!sections&&!references?`<div class="empty">${icon('image',32)}<b>还没有镜头素材</b>
+  <p>${p.state==='讨论'?'采纳剧本并开始制作后，首帧和视频会按段落出现在这里。':'首帧和视频会按段落出现在这里。'}</p>
+  <button class="button secondary" type="button" data-tab="${p.state==='讨论'?'script':'overview'}">${p.state==='讨论'?'查看剧本':'查看制作进度'} ${icon('arrow-right',15)}</button></div>`:''}</div>`;
 }
 function selectProjectTab(tab,navigate=true){
  projectTab=tab;
@@ -148,10 +192,12 @@ function selectProjectTab(tab,navigate=true){
  const withPreview=tab==='overview'||tab==='review';
  if(navigate){
   setProjectAddress(project.id,false,tab);
+  globalThis.scrollTo?.(0,0);
   if(!withPreview)pauseOtherMedia();
   view.querySelector('.project-tabs [data-tab="'+tab+'"]')?.scrollIntoView({block:'nearest',inline:'nearest'});
  }
  view.querySelectorAll('[data-pane]').forEach(x=>x.hidden=x.dataset.pane!==tab);
+ if(tab==='script')wireDiscussion(project);
  const preview=view.querySelector('#project-preview');
  if(preview)preview.hidden=!withPreview;
  view.querySelectorAll('.project-tabs [data-tab]').forEach(b=>{
@@ -261,7 +307,6 @@ function wireProjectActions(p,current){
  wireProjectCosts(p);
  document.querySelector('#showlog')?.addEventListener('click',()=>showCodexLog(p.id,current.id));
  document.querySelectorAll('[data-codex-log]').forEach(b=>b.onclick=()=>showCodexLog(p.id,b.dataset.codexLog));
- document.querySelector('#script').onclick=()=>copy(promptFor(p)).catch(()=>toast('无法访问剪贴板，请允许本地网页复制'));
  document.querySelector('#pause').onclick=async event=>{
   const button=event.currentTarget;
   if(button.disabled)return;
@@ -287,7 +332,10 @@ function readBoardState(){
   opened.add(fold.closest('.segment').dataset.id+(fold.matches('.segment-warnings')?':issues':':counts'));
  }
  const film=view.querySelector('#project-preview video');
+ const reader=view.querySelector('.script-paper'),chat=view.querySelector('.chat-input textarea');
  return {
+  script:reader?.scrollTop,side:view.querySelector('.script-studio')?.dataset.side,
+  cursor:chat&&document.activeElement===chat?[chat.selectionStart,chat.selectionEnd]:null,
   id:view.dataset.project,mode:view.dataset.mode,opened,
   options:view.querySelector('.project-options')?.open,olderJobs:view.querySelector('.older-jobs')?.open,
   boardLeft:view.querySelector('.board')?.scrollLeft,
@@ -304,6 +352,13 @@ function restoreBoardState(p,state){
   else if(first)board.scrollLeft=first.closest('.column').offsetLeft-board.offsetLeft-10;
  }
  if(!same)return;
+ const studio=view.querySelector('.script-studio');
+ if(studio&&projectTab==='script'){
+  if(state.side) setStudioSide(studio,state.side);
+  const reader=studio.querySelector('.script-paper'),input=studio.querySelector('.chat-input textarea');
+  if(reader&&state.script!=null)reader.scrollTop=state.script;
+  if(input&&state.cursor){input.focus({preventScroll:true});input.setSelectionRange(...state.cursor)}
+ }
  if(state.options)view.querySelector('.project-options').open=true;
  const older=view.querySelector('.older-jobs');
  if(older&&state.olderJobs)older.open=true;
@@ -328,7 +383,10 @@ function renderProject(saved=readBoardState()){
  const working=current?`<button type="button" class="live-status" data-codex-log="${e(current?.id)}">
   ${icon('log')} <b>Codex ${current?.state==='running'?'进行中':current?.state==='queued'?'已排队':'状态待核实'}</b>
   <span>${e(logJobDetail(current)||'查看运行记录')}</span> ${icon('chevron-right',16)}</button>`:'';
- const overviewHint=current?working:!p.script_id&&!p.legacy?`<button class="live-status" data-tab="script">${icon('file-text')} <b>前往剧本讨论</b><span>定稿后开始制作</span>${icon('chevron-right',16)}</button>`:
+ const nextScript=scriptNextStep(p);
+ const awaitingScript=p.events.some(x=>x.kind==='script_confirmed'&&x.state==='pending');
+ const overviewHint=current?working:nextScript||awaitingScript?'':
+  p.progress?.waiting==='自动制作未开启'?`<p class="segment-hint">自动制作已关闭，可在工作台顶部开启。</p>`:
   p.progress?.waiting&&(!p.release_review||!p.progress.waiting.includes(p.release_review.label))&&!p.single_run?.terminal?`<button class="live-status" data-tab="activity">${icon('clock')}<span>${e(p.progress.waiting)}</span>${icon('chevron-right',16)}</button>`:'';
  view.className='workbench';
  view.dataset.mode=segmentMode;
@@ -338,7 +396,7 @@ function renderProject(saved=readBoardState()){
  setProjectHTML([
   projectHeaderHTML(p,current),
   messages?`<div class="wide alerts">${messages}</div>`:'',
-  `<div data-pane="overview">${overviewHint}${segmentBoardHTML(p)}</div>`,projectPreviewHTML(p),
+  `<div data-pane="overview">${nextScript}${overviewHint}${nextScript&&!p.segments.length?'':segmentBoardHTML(p)}</div>`,projectPreviewHTML(p),
   scriptPane(p),mediaPane(p),
   `<div data-pane="activity" class="wide stack activity">${progress}${codexJobsHTML(p,current)}${recentActivityHTML(p)}</div>`
  ].join(''));

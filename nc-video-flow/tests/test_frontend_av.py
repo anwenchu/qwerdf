@@ -75,16 +75,90 @@ assert(context.projectPreviewHTML(p).includes('id="preview-cuts"'));
         self.execute(r'''
 const preview={id:'edit',script_id:'v',state:'candidate'};
 const question={label:'首看疑点待复核 · 动作',at:1.25,evidence:'门后露出 <影子>'};
-const check={retained:false,form:{revision:'rev',observations:{rough:question}}};
+const check={retained:false,form:{revision:'rev',action:'retain_cut',asset_id:'edit',script_id:'v',observations:{rough:question}}};
 const r={asset_id:'edit',cut_check:check,screening:{state:'observed',
  dimensions:[{label:'动作',at:1.25,score:3,blocker:true,evidence:'没见人走近'}]}};
 const p={id:'proj',script_id:'v',release_review:r};
-assert(context.releaseNotice(p,preview).includes('retain-cut proj edit'));
+const pending=context.releaseNotice(p,preview);
+assert(pending.includes('data-cut-check="rev"')&&!pending.includes('video_flow.cli'));
+for(const blocked of [{legacy:true},{single_run:{}},{release_review:{...r,failed:['S1']}}]){
+ assert(!context.releaseNotice({...p,...blocked},preview).includes('data-cut-check'));
+}
+assert(!context.releaseNotice(p,{...preview,file_present:false}).includes('data-cut-check'));
 check.retained=true;
 const note=context.releaseNotice(p,preview),look=context.firstLook(p,preview);
 assert(note.includes('1.25 秒')&&note.includes('&lt;影子&gt;')&&!note.includes('待复核'));
+assert(!note.includes('data-cut-check'));
 assert(look.includes('首看疑点已复核')&&look.includes('没见人走近')&&look.includes('3/10'));
 assert.strictEqual(context.releaseNotice(p,{...preview,state:'historical'}),'');
+''')
+
+    def test_keep_cut_modal_requires_timed_evidence_and_never_changes_fixed_times(self):
+        self.execute(r'''
+(async()=>{
+ const form={revision:'r1',action:'retain_cut',asset_id:'edit',script_id:'v',duration:10,
+  manifest_sha256:'bound',observations:{rough:{at:null,label:'剪点',evidence:''},
+  'screening:acting':{at:0,label:'表演',evidence:''}}};
+ const p={id:'p',script_id:'v',assets:[{id:'edit',kind:'preview',script_id:'v',file_revision:'file1'}],
+  release_review:{asset_id:'edit',cut_check:{form,retained:false},
+   screening:{dimensions:[{key:'acting',evidence:'<镜头跳变>'}]}}};
+ context.p=p;vm.runInContext('project=p',context);
+ const video=player(),feedback={},time={valueAsNumber:10,setCustomValidity(s){this.error=s},
+  reportValidity(){return !this.error&&Number.isFinite(this.valueAsNumber)}};
+ const inputs=['门响后人物转身，视线移向门框。',''].map(value=>({value,reportValidity(){return !!this.value}}));
+ const buttons=[button(),button()];
+ const rows=inputs.map((input,i)=>({querySelector:name=>({'input':i?null:time,textarea:input,'[data-replay]':buttons[i]})[name]}));
+ Object.assign(vm.runInContext('modalBody',context),{querySelectorAll:()=>rows,querySelector:s=>s==='video'?video:feedback});
+ let close,dialog,submit;
+ vm.runInContext('modal',context).addEventListener=(_,fn)=>close=fn;
+ const calls=[],opens=[],notes=[];
+ context.showModal=(html,fn)=>{dialog=html;submit=fn};
+ context.api=async (...args)=>{calls.push(args);return {note:'已记录'}};
+ context.openProject=async (...args)=>opens.push(args);
+ context.toast=msg=>notes.push(msg);
+ context.openCutCheck(p,'old');
+ assert(!dialog);
+ context.openCutCheck(p,'r1');
+ assert(dialog.includes('首看时码 · 0 秒')&&dialog.includes('&lt;镜头跳变&gt;')&&!dialog.includes('<镜头跳变>'));
+ assert.equal(dialog.match(/type="number"/g).length,1);
+ assert.equal(dialog.match(/<textarea[^>]*><\/textarea>/g).length,2);
+ assert.equal(calls.length,0);
+ buttons[1].onclick();assert(!video.paused&&video.currentTime===0);
+ video.currentTime=1.1;tick();assert(video.paused);
+ assert.equal(await submit(),false);assert(time.error);
+ time.valueAsNumber=4.5;
+ assert.equal(await submit(),false);assert.equal(calls.length,0);
+ inputs[1].value='人物眨眼后才迟疑着伸出手。';
+ form.revision='r2';await assert.rejects(submit(),/变化/);assert.equal(calls.length,0);
+ form.revision='r1';
+ await submit();
+ assert.equal(calls.length,1);
+ assert.equal(calls[0][0],'/api/projects/p/assets/edit/av-review');
+ const record=calls[0][1];
+ assert.equal(record.revision,'r1');assert.equal(record.manifest_sha256,'bound');
+ assert.equal(record.observations.rough.at,4.5);
+ assert.equal(record.observations['screening:acting'].at,0);
+ assert.equal(record.observations['screening:acting'].evidence,inputs[1].value);
+ assert.equal(form.observations.rough.at,null);
+ assert.equal(form.observations.rough.evidence,'');
+ assert.deepStrictEqual(opens,[['p','review']]);
+ close();assert(video.paused);
+})().catch(e=>{console.error(e);process.exitCode=1});
+''')
+
+    def test_review_points_to_next_step_or_a_specific_failed_segment(self):
+        self.execute(r'''
+const p={id:'p',assets:[],events:[],jobs:[],script_id:'v',segments:[{position:2,id:'s2'}]};
+assert(context.projectPreviewHTML({...p,state:'讨论'}).includes('data-tab="script"'));
+assert(context.projectPreviewHTML({...p,state:'制作中'}).includes('data-tab="overview"'));
+p.assets=[{kind:'preview',id:'e',script_id:'v'}];
+p.shots=[{engine_id:'S002',segment_id:'s2'}];
+p.release_review={asset_id:'e',failed:['第 2 段剪辑','第 3 段剪辑','S002 含占位或补帧','视听审查']};
+const html=context.releaseNotice(p,p.assets[0]);
+assert(html.includes('data-review-segment="s2"'));
+assert.equal(html.match(/data-review-segment=/g).length,1);
+assert(html.includes('data-review-shot="S002"')&&html.includes('S002 含占位或补帧'));
+assert(html.includes('data-review-section="av"'));
 ''')
 
     def test_first_look_has_version_scope_and_escapes_observations(self):

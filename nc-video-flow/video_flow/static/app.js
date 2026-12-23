@@ -42,8 +42,8 @@ function handoffStatus(p,event){
  let local=false;
  try{local=JSON.parse(event.payload||'{}').dispatch==='local'}catch{}
  if(local&&event.state==='pending'){
-  if(p.paused)return '剧本已确认，项目暂停中。';
-  return p.automation_enabled?'剧本已确认，等待本机调度 Codex。':'剧本已确认，开启自动制作后由本机领取。';
+  if(p.paused)return '剧本已采纳，项目已暂停。准备好后点「继续项目」'+(p.automation_enabled?'。':'，并开启自动制作。');
+  return p.automation_enabled?'剧本已采纳，等待本机调度 Codex。':'剧本已采纳。请在工作台顶部开启自动制作，本机将接手制作。';
  }
  if(event.state==='queued_local'){
   const wait=p.paused?'项目已暂停':p.automation_enabled===false?'自动制作未启用':null;
