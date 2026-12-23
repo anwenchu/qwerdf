@@ -49,29 +49,6 @@ function renderVisualObservations(p,s){
  wireObservationChecks(panel,p);
 }
 function detailSignature(p,s){return JSON.stringify([s.version,s.script_id,s.storyboard_review_stale,s.storyboard_review_reason,p.storyboard_content_signature,assetPresenceSignature(p,s.id),p.shots.filter(x=>x.segment_id===s.id),p.events.filter(x=>x.kind==='storyboard_write').map(x=>[x.id,x.state,x.updated])])}
-function refreshSegment(p,id){
- const s=p.segments.find(x=>x.id===id);if(!s)return;
- segment=s;const shots=p.shots.filter(x=>x.segment_id===id),assets=p.assets.filter(x=>x.segment_id===id||(!x.segment_id&&x.kind==='reference'));
- const stage=document.querySelector('#segment-stage'),version=document.querySelector('#segment-version'),issue=document.querySelector('#segment-issue');
- if(stage)stage.textContent=s.stage+' · '+segmentStatus(p,s);if(version)version.textContent='版本 '+s.version;
- if(issue){issue.textContent=s.issue||'';issue.hidden=!s.issue}
- renderUncertainArt(p,s);renderSegmentCodexProgress(p,s);renderFrameCandidates(p,s);renderVisualObservations(p,s);
- const work=document.querySelector('#segment-work');if(work){work.textContent=segmentWork(p,s,Infinity);work.hidden=!work.textContent}
- const oldWork=document.querySelector('#segment-old-work');if(oldWork){oldWork.textContent=oldVersionWork(p,s);oldWork.hidden=!oldWork.textContent}
- document.querySelectorAll('[data-shot]').forEach(el=>{const shot=shots.find(x=>x.id===el.dataset.shot),label=el.querySelector('.shot-state');if(shot&&label)label.textContent=shotStatus(p,shot)});
- const notice=document.querySelector('#detail-update'),shown=[...document.querySelectorAll('[data-shot]')].map(el=>el.dataset.shot);
- if(notice){
-  notice.hidden=shots.length===shown.length&&shots.every((x,i)=>x.id===shown[i])&&notice.dataset.failures===videoJobSignature(p,id)&&notice.dataset.script===JSON.stringify([s.script_id,p.segment_scripts?.[id]??null])&&notice.dataset.detail===detailSignature(p,s);notice.onclick=()=>openSegment(id);
-  if(!notice.hidden)document.querySelectorAll('[data-retry],[data-retake]').forEach(button=>{button.disabled=true;button.title='任务状态已变化，请先刷新详情'});
- }
- const media=document.querySelector('#segment-media');
- if(media){const signature=JSON.stringify([s.version,s.script_id,assets.map(a=>[a.id,a.state,a.review,a.issues,a.segment_version,a.script_id,a.current_reason,a.file_present])]);
-  if(media.dataset.signature!==signature&&!Array.from(media.querySelectorAll('video')).some(v=>!v.paused&&!v.ended)){
-   media.innerHTML=assets.length?mediaGroups(assets,shots,p,s):'<div class="film-empty">尚无已绑定素材；首帧候选可在上方查看</div>';media.dataset.signature=signature;
-  }
- }
-}
-
 function scriptExcerpt(text,title){if(!text)return '';const beat=(title||'').match(/B[0-9]+/);if(!beat)return '';const lines=text.split('\n');const start=lines.findIndex(x=>new RegExp('^#{1,3}\\s*'+beat[0]+'(?:\\s|$)').test(x));if(start<0)return '';let end=lines.findIndex((x,i)=>i>start&&/^#{1,3}\s*B[0-9]+(?:\s|$)/.test(x));return lines.slice(start,end<0?undefined:end).join('\n')}
 function readableDialogue(dialogue,names={}){
  if(!Array.isArray(dialogue))return typeof dialogue==='string'?dialogue:'';
@@ -92,70 +69,114 @@ function cinemaFields(value){
  return [['场景',c.scene],['人物调度',c.staging],['剧情变化',c.dramatic_change],['切镜动机（设计说明）',c.cut_motivation],['反应时间',c.reaction_time]];
 }
 
-function assetCard(a,shots,allowRetake=false){
+function detailMedia(p,s,shot){
+ return p.assets.filter(a=>(a.segment_id===s.id||(!a.segment_id&&a.kind==='reference'))&&(!a.shot_id||a.shot_id===shot?.id));
+}
+function detailMediaKey(s,assets){
+ return JSON.stringify([s.version,s.script_id,s.stage,assets.map(a=>[a.id,a.state,a.review,a.issues,a.segment_version,a.script_id,a.current,a.current_reason,a.bound,a.usable,a.file_present,a.file_revision])]);
+}
+function detailShots(p,s){return p.shots.filter(x=>x.segment_id===s.id)}
+function detailCurrent(p,s,a){
+ return a.bound!==false&&currentSegmentAsset(p,s,a)&&(a.state==='原有绑定'||a.state==='selected'||(['image','video'].includes(a.kind)&&a.state==='candidate'));
+}
+function detailShotName(shot){return shot.engine_id||'镜头 '+String(shot.position||1).padStart(2,'0')}
+function assetCard(a,shots,allowRetake=false,visible=false){
  const shot=shots.find(x=>x.id===a.shot_id);
- const label=shot?(shot.engine_id||'镜头 '+shot.position):(a.segment_id?'段落共用素材':'全剧参考图');
- const check={uninspected:'待检查',pass:'已通过',fail:'未通过'}[a.review]||a.review;
- const media=(a.kind==='image'||a.kind==='reference')?`<a href="${assetURL(a)}" target="_blank"><img src="${assetURL(a)}" alt="${e(label)}"></a>`:`<video controls preload="metadata" src="${assetURL(a)}"></video>`;
- return `<div class="asset">${media}${allowRetake&&a.kind==='video'&&shot&&a.file_present!==false?'<button type="button" class="button secondary" data-retake="'+e(a.id)+'">查看本镜重做费用</button>':''}<p>${e(label)} · ${e(statusLabel(a.state))} · ${e(check)}${a.current_reason?'<br>'+e(a.current_reason)+' · 来源版本 '+e(a.segment_version??'待核实'):''}</p></div>`}
+ const label=shot?detailShotName(shot):(a.segment_id?'段落共用素材':'全剧参考图');
+ const check={uninspected:'待检查',pass:'已通过',fail:'未通过'}[a.review]||a.review||'待检查';
+ const picture=a.kind==='image'||a.kind==='reference';
+ const type=a.kind==='reference'?'参考图':picture?(a.bound===false?'未绑定图片':'首帧'):'视频原片';
+ const url=e(assetURL(a));
+ const open=picture?'打开原图':'单独播放';
+ const media=!assetAvailable(a)?`<span class="sd-placeholder">${icon(picture?'image':'video',26)}${a.file_present===false?'文件缺失':'文件状态待核实'}</span>`:
+  picture?`<a href="${url}" target="_blank" rel="noopener" title="打开原图"><img loading="lazy" src="${url}" alt="${e(label+' '+type)}"></a>`:
+  `<video controls playsinline preload="${visible?'metadata':'none'}" src="${url}" aria-label="${e(label+' '+type)}"></video>`;
+ return `<article class="sd-asset" data-kind="${e(a.kind)}">
+  <div class="sd-asset-top">${icon(picture?'image':'video',16)} <b>${type}</b>${assetAvailable(a)?`<a class="text-btn" href="${url}" target="_blank" rel="noopener" aria-label="${e(label+' '+open)}">${open} ${icon('arrow-right',13)}</a>`:''}</div>
+  <div class="sd-screen">${media}</div>
+  <div class="sd-asset-foot"><span>${e(statusLabel(a.state))} · 文件登记</span><span class="sd-verdict" data-verdict="${e(a.review)}">${e(check)}</span></div>
+  ${a.current_reason?'<p class="muted">'+e(a.current_reason)+' · 来源版本 '+e(a.segment_version??'待核实')+'</p>':''}
+  ${a.issues?'<details><summary>素材问题</summary><p>'+e(a.issues)+'</p></details>':''}
+  ${allowRetake&&a.kind==='video'&&shot&&a.file_present!==false?'<button type="button" class="button secondary" data-retake="'+e(a.id)+'">查看本镜重做费用</button>':''}
+ </article>`;
+}
 
-function mediaGroups(assets,shots,project,seg){
- const canRetake=!project.single_run&&!project.legacy&&seg.stage==='视频';
+function mediaGroups(assets,shots,p,s,visible=true){
+ const canRetake=!p.single_run&&!p.legacy&&s.stage==='视频';
  const shared=assets.filter(a=>!a.shot_id);
- const sharedHTML=shared.length?`<div class="asset-group"><h3>共用素材与参考图</h3><div class="media-grid">${shared.map(a=>assetCard(a,shots)).join('')}</div></div>`:'';
- return sharedHTML+shots.map(shot=>{
- const items=assets.filter(a=>a.shot_id===shot.id);
- if(!items.length)return '';
- const primary=items.filter(a=>currentSegmentAsset(project,seg,a)&&(a.state==='原有绑定'||a.state==='selected'||(['image','video'].includes(a.kind)&&a.state==='candidate')));
- const history=items.filter(a=>!primary.includes(a));
- return `<div class="asset-group"><h3>${e(shot.engine_id||'镜头 '+shot.position)}</h3>${primary.length?`<div class="media-grid">${primary.map(a=>assetCard(a,shots,canRetake)).join('')}</div>`:'<p class="muted">尚无当前素材</p>'}${history.length?`<details class="history-group"><summary>历史候选与参考图（${history.length}）</summary><div class="media-grid">${history.map(a=>assetCard(a,shots,canRetake)).join('')}</div></details>`:''}</div>`}).join('')}
+ const gallery=(items,can=false,current=false)=>`<div class="sd-assets">${items.map(a=>assetCard(a,shots,can,visible&&current)).join('')}</div>`;
+ const body=shots.map(shot=>{
+  const items=assets.filter(a=>a.shot_id===shot.id);
+  const primary=items.filter(a=>detailCurrent(p,s,a));
+  const history=items.filter(a=>!primary.includes(a));
+  const order=a=>a.kind==='image'?0:1;
+  return `${primary.length?gallery(primary.sort((a,b)=>order(a)-order(b)),canRetake,true):'<div class="sd-empty">'+icon('image',26)+'<b>尚无当前素材</b><span>本镜绑定的首帧和原片会显示在这里</span></div>'}
+   ${history.length?`<details class="sd-fold"><summary>历史候选与参考图（${history.length}）</summary>${gallery(history,canRetake)}</details>`:''}`;
+ }).join('');
+ return body+(shared.length?`<details class="sd-fold"><summary>共用素材与参考图（${shared.length}）</summary>${gallery(shared)}</details>`:(!shots.length?'<div class="sd-empty">分镜登记后可按镜头查看素材</div>':''));
+}
 
 function segmentHeaderHTML(p,s){
- const id=s.id;
- return `<button class="back" id="backproj">← 返回项目</button>
-  <div class="page-head">
-  <div>
-  <p class="eyebrow">SEGMENT ${String(s.position).padStart(2,'0')}</p>
-  <h1>${e(s.title)}</h1>
-  <div class="summary">
-  <span class="pill">${s.start}–${s.end} 秒</span>
-  <span class="pill" id="segment-stage">${e(s.stage)} · ${e(segmentStatus(p,s))}</span>
-  <span class="pill" id="segment-version">版本 ${s.version}</span>
+ const siblings=[...p.segments].sort((a,b)=>a.position-b.position),i=siblings.findIndex(x=>x.id===s.id);
+ const jump=(item,title,arrow)=>`<button class="button secondary" type="button" title="${title}" aria-label="${title}" ${item?'data-segment-go="'+e(item.id)+'"':'disabled'}>${icon(arrow,16)}</button>`;
+ return `<div class="sd-nav">
+   <button class="back" id="backproj">${icon('arrow-left',16)} 返回项目</button>
+   ${siblings.length>1?`<div>${jump(siblings[i-1],'上一段','chevron-left')}<span>${i+1} / ${siblings.length} 段</span>${jump(siblings[i+1],'下一段','chevron-right')}</div>`:''}
+   <button type="button" class="button secondary" id="ask" aria-label="复制给 Codex 的指令" title="复制给 Codex 的指令">${icon('copy',15)} <span>复制指令</span></button>
   </div>
+  <div class="sd-title">
+   <div class="sd-meta">段落 ${e(String(s.position).padStart(2,'0'))}<span>${e(s.start)}–${e(s.end)} 秒</span><span id="segment-version">版本 ${e(s.version)}</span></div>
+   <h1>${e(s.title)}</h1>
   </div>
-  <button class="button secondary" id="ask">交给 Codex 处理 ↗</button>
-  </div>
-  <div class="issue" id="segment-issue" ${s.issue?'':'hidden'}>${e(s.issue)}</div>
-  <p class="muted" id="segment-work" ${segmentWork(p,s)?'':'hidden'}>${e(segmentWork(p,s,Infinity))}</p>
+  <div class="sd-status" role="status"><span id="segment-stage">${e(s.stage)} · ${e(segmentStatus(p,s))}</span>
+   <span id="segment-work" ${segmentWork(p,s)?'':'hidden'}>${e(segmentWork(p,s,Infinity))}</span></div>
   <p class="issue" id="segment-old-work" ${oldVersionWork(p,s)?'':'hidden'}>${e(oldVersionWork(p,s))}</p>
-  <section class="panel" id="segment-codex-progress" style="margin-top:20px" hidden>
-  </section>
-  <section class="panel" id="uncertain-art" style="margin-top:20px" hidden>
-  </section>
-  <button id="detail-update" class="button secondary" data-failures="${e(videoJobSignature(p,id))}" data-script="${e(JSON.stringify([s.script_id,p.segment_scripts?.[id]??null]))}" data-detail="${e(detailSignature(p,s))}" hidden>段落内容已更新，点击刷新详情</button>`;
+  <details class="sd-issue" id="segment-warning" ${s.issue?'':'hidden'} ${s.status==='blocked'?'open':''}>
+   <summary>${s.status==='blocked'?'本段受阻，查看原因':'查看本段待核对事项'}</summary><div id="segment-issue">${e(s.issue)}</div>
+  </details>
+  <button id="detail-update" class="button secondary" data-failures="${e(videoJobSignature(p,s.id))}" data-script="${e(JSON.stringify([s.script_id,p.segment_scripts?.[s.id]??null]))}" data-detail="${e(detailSignature(p,s))}" hidden>段落内容已更新，点击刷新详情</button>`;
 }
 
 function failedVideoJobsHTML(p,s,shots){
  const failed=p.single_run?[]:p.jobs.filter(j=>j.segment_id===s.id&&j.state==='failed'&&['video','video_retake'].includes(j.kind));
- return `${failed.length?`<section class="panel" style="margin-top:20px">
-  <div class="panel-title">
-  <h2>失败的任务</h2>
-  </div>${failed.map(j=>`<div class="shot">
+ if(!failed.length)return '';
+ const current=failed.filter(j=>!supersededFailure(p,j));
+ return `<details class="sd-issue" ${current.length?'open':''}><summary>${current.length?'失败的任务 · '+current.length:'历史失败记录 · '+failed.length}</summary>${failed.map(j=>`<div class="shot">
   <span>${e(shots.find(x=>x.id===j.shot_id)?.engine_id||'镜头')} · ${e(j.detail)}
   ${supersededFailure(p,j)?' · 历史失败，不可直接重试':''}</span>
-  ${p.legacy||supersededFailure(p,j)?'':`<button class="button secondary" data-retry="${e(j.id)}">重试</button>`}</div>`).join('')}</section>`:''}`;
+  ${p.legacy||supersededFailure(p,j)?'':`<button class="button secondary" data-retry="${e(j.id)}">重试</button>`}</div>`).join('')}</details>`;
 }
 
-function shotsHTML(p,shots){
- return `<section class="panel">
-  <div class="panel-title">
-  <h2>镜头与状态</h2>
-  <span class="muted">${shots.length} 个镜头</span>
-  </div>${shots.length?shots.map(x=>`<details class="shot-info" data-shot="${e(x.id)}">
-  <summary>
-  <span>${e(x.engine_id||x.position)} · ${e(x.title)}</span>
-  <span class="muted shot-state">${e(shotStatus(p,x))}</span></summary>
-  <div class="shot-body muted">正在读取分镜…</div></details>`).join(''):'<p class="muted">尚无镜头</p>'}</section>`;
+function shotReviewHTML(p,shot){
+ const review=shotReview(p,shot);
+ return review?badge('本版剪辑 · '+review.label,review.tone):'';
+}
+function activeShotStatus(p,shot){
+ const verdict=shotReviewHTML(p,shot),status=shotStatus(p,shot);
+ return verdict+e(verdict&&status.startsWith('视频已生成')?'':status);
+}
+function shotChoice(shot,summary){
+ return [detailShotName(shot),shot.title,summary.label].filter(Boolean).join(' · ');
+}
+function shotsHTML(p,s,shots,active){
+ const index=shots.indexOf(active);
+ const summaries=shots.map(shot=>shotSummary(p,shot));
+ const move=(direction,title,shot)=>`<button type="button" data-step="${direction}" title="${title}" aria-label="${title}" ${shot?'':'disabled'}>${icon('chevron-'+direction,17)}</button>`;
+ return `<div class="panel sd-shots">
+  <div class="panel-title"><h2>镜头与状态</h2>
+   ${shots.length?`<div class="sd-stepper">
+    ${move('left','上一镜',shots[index-1])}
+    <span class="muted">${index+1} / ${shots.length}</span>
+    <select aria-label="选择镜头" id="shot-choice">${shots.map((shot,i)=>`<option value="${e(shot.id)}" ${i===index?'selected':''}>${e(shotChoice(shot,summaries[i]))}</option>`).join('')}</select>
+    ${move('right','下一镜',shots[index+1])}
+   </div>`:''}
+  </div>
+  <div class="sd-shot-list">${shots.length?shots.map((x,i)=>{
+   const image=p.assets.find(a=>a.shot_id===x.id&&a.kind==='image'&&a.usable!==false&&detailCurrent(p,s,a)&&assetAvailable(a));
+   return `<button type="button" data-shot="${e(x.id)}" aria-pressed="${x.id===active?.id}">
+    <span class="sd-thumb">${image?`<img loading="lazy" src="${e(assetURL(image,p.id))}" alt="">`:icon('image',18)}</span>
+    <span class="sd-shot-label"><b>${e(detailShotName(x))}</b><span>${e(x.title)}</span><small class="shot-state" data-tone="${e(summaries[i].tone)}">${e(summaries[i].label)}</small></span>
+   </button>`}).join(''):'<p class="muted">尚无镜头</p>'}</div></div>`;
 }
 
 function segmentScriptHTML(p,s){
@@ -163,65 +184,235 @@ function segmentScriptHTML(p,s){
  const registered=p.segment_scripts?.[s.id]||'';
  const invalidated=Object.prototype.hasOwnProperty.call(p.segment_scripts||{},s.id)&&!registered;
  const matched=registered||invalidated?'':scriptExcerpt(scripts?.content,s.title);
- return `<section class="panel">
-  <div class="panel-title">
-  <h2>本段剧本原文</h2>
-  </div>
-  <p class="muted">
-  ${registered?'已绑定该段剧本版本':invalidated?'段落时间或顺序已变，原文范围待重新核对':matched?'按章节编号匹配，待核对':'尚未登记本段原文'}</p>
-  <div class="script">${e(registered||matched||'可在镜头详情查看已登记的对白和分镜。')}</div>${scripts?.content?`<details class="preview-issues">
-  <summary>查看该版本完整剧本</summary>
-  <div class="script">${e(scripts.content)}</div></details>`:''}</section>`;
+ return `<section class="panel"><div class="panel-title"><h2>本段剧本原文</h2></div>
+  <p class="muted">${registered?'已绑定该段剧本版本':invalidated?'段落时间或顺序已变，原文范围待重新核对':matched?'按章节编号匹配，待核对':'尚未登记本段原文'}</p>
+  ${scriptText(registered||matched||'可在镜头详情查看已登记的对白和分镜。')}${scripts?.content?`<details class="sd-fold"><summary>查看该版本完整剧本</summary>
+  ${scriptText(scripts.content)}</details>`:''}</section>`;
 }
 
-function segmentMediaHTML(p,s,shots,assets){
- return `<section class="panel">
-  <div class="panel-title">
-  <h2>图片与视频</h2>
-  <span class="muted">含历史素材 · 生成不代表审核通过</span>
-  </div>
-  <div id="segment-media" data-signature="${e(JSON.stringify([s.version,s.script_id,assets.map(a=>[a.id,a.state,a.review,a.issues,a.segment_version,a.script_id,a.current_reason,a.file_present])]))}">${assets.length?mediaGroups(assets,shots,p,s):'<div class="film-empty">尚无已绑定素材；首帧候选可在上方查看</div>'}</div>
-  </section>`;
+// Reused footage can come from a previous segment version. Surface that
+// version's observations separately, without inferring approval for this edit.
+function footageVersions(p,s,shot){
+ if(!shot)return [];
+ return [...new Set((p.assets||[]).filter(a=>a.kind==='video'&&a.segment_id===s.id&&a.shot_id===shot.id&&
+  a.script_id===s.script_id&&a.segment_version!=null&&a.segment_version!==s.version&&
+  a.usable!==false&&assetAvailable(a)&&detailCurrent(p,s,a)).map(a=>a.segment_version))];
+}
+function detailReviewKey(p,s,shot){
+ return JSON.stringify([s.version,s.script_id,footageVersions(p,s,shot),(p.reviews||[]).filter(r=>r.segment_id===s.id&&(!r.shot_id||r.shot_id===shot?.id)).map(r=>r.id)]);
+}
+function reviewEvidence(text){
+ const prefix=/^[^。\n]{0,300}SHA256\s+[a-f0-9]{64}。[ \t]*/i.exec(text||'');
+ if(!prefix)return `<p>${e(text||'无说明')}</p>`;
+ return `<p>${e(text.slice(prefix[0].length))}</p><details class="review-source"><summary>查看素材编号和校验值</summary>${e(prefix[0])}</details>`;
+}
+function detailReviews(p,s,shot){
+ const versions=footageVersions(p,s,shot);
+ const rows=(p.reviews||[]).filter(r=>r.segment_id===s.id&&(!r.shot_id||r.shot_id===shot?.id));
+ const current=[],source=[],history=[];
+ for(const row of rows){
+  if(row.script_id===s.script_id&&row.segment_version===s.version)current.push(row);
+  else if(row.stage==='视频'&&row.script_id===s.script_id&&versions.includes(row.segment_version))source.push(row);
+  else history.push(row);
+ }
+ const item=(r,open=false)=>`<details class="sd-review" ${open?'open':''}>
+  <summary><span>${e(r.stage)} · ${r.shot_id?e(detailShotName(shot)):'整段'}<small>版本 ${e(r.segment_version)} · ${e(date(r.created))}</small></span>
+  <span data-verdict="${e(r.verdict)}">${e(({pass:'通过',fail:'未通过',uninspected:'待检查'})[r.verdict]||r.verdict)}</span></summary>
+  ${reviewEvidence(r.evidence)}${r.video_sample_evidence?'<small>记录时已核对抽样来源</small>':r.visual_evidence?'<small>已记录附图凭据</small>':''}</details>`;
+ const group=list=>list.sort((a,b)=>Number(!a.shot_id)-Number(!b.shot_id)).map((r,i)=>item(r,i===0&&r.stage==='视频'&&r.verdict!=='pass')).join('');
+ return (current.length?group(current):'')+
+  (source.length?`<p class="source-heading">本段版本 ${e(s.version)} 沿用了旧版原片，以下为原片来源版本的审查记录。</p>${group(source)}`:'')+
+  (!current.length&&!source.length?'<p class="sd-empty">本段当前版本暂无独立审查记录</p>':'')+
+  (history.length?`<details class="sd-fold"><summary>历史审查（${history.length}）</summary>${history.map(r=>item(r)).join('')}</details>`:'');
+}
+
+async function loadDetailShot(p,shot){
+ const body=document.querySelector('#sd-plan');
+ if(!body||body.dataset.loaded||!shot)return;
+ body.dataset.loaded='loading';
+ body.innerHTML='<p class="muted">正在读取分镜…</p>';
+ try{
+  const d=await api(`/api/projects/${encodeURIComponent(p.id)}/shots/${encodeURIComponent(shot.id)}`);
+  const fields=[['对白',readableDialogue(d.dialogue,d.speaker_names)],['画面',d.visual],['动作',d.action],['镜头',d.camera],['起始状态',d.start_state],['结束状态',d.end_state],...cinemaFields(d.cinema)];
+  const text=v=>e(typeof v==='string'?v:JSON.stringify(v,null,2));
+  const summary=fields.filter(x=>x[1]&&(!Array.isArray(x[1])||x[1].length)).map(([k,v])=>`<div><dt>${e(k)}</dt><dd>${text(v)}</dd></div>`).join('');
+  const prompt=d.prompt?`<details class="sd-fold"><summary>查看完整生成提示词</summary><p>${text(d.prompt)}</p></details>`:'';
+  body.innerHTML=(summary?'<dl class="sd-fields">'+summary+'</dl>':'')+prompt||'暂无详细分镜';
+  body.dataset.loaded='1';
+ }catch(err){body.textContent=err.message;delete body.dataset.loaded}
+}
+
+function refreshSegment(p,id){
+ const s=p.segments.find(x=>x.id===id);
+ if(!s){pauseOtherMedia();segment=null;setProjectAddress(p.id,true,projectTab);renderProject();return}
+ segment=s;
+ const shots=detailShots(p,s);
+ const stage=document.querySelector('#segment-stage'),version=document.querySelector('#segment-version'),issue=document.querySelector('#segment-issue');
+ if(stage)stage.textContent=s.stage+' · '+segmentStatus(p,s);
+ if(version)version.textContent='版本 '+s.version;
+ const warning=document.querySelector('#segment-warning');
+ if(warning){
+  warning.hidden=!s.issue;
+  if(s.status==='blocked'&&issue.textContent!==s.issue)warning.open=true;
+  warning.querySelector('summary').textContent=s.status==='blocked'?'本段受阻，查看原因':'查看本段待核对事项';
+ }
+ if(issue)issue.textContent=s.issue||'';
+ renderUncertainArt(p,s);renderSegmentCodexProgress(p,s);renderFrameCandidates(p,s);renderVisualObservations(p,s);
+ const work=document.querySelector('#segment-work');if(work){work.textContent=segmentWork(p,s,Infinity);work.hidden=!work.textContent}
+ const oldWork=document.querySelector('#segment-old-work');if(oldWork){oldWork.textContent=oldVersionWork(p,s);oldWork.hidden=!oldWork.textContent}
+ const choice=document.querySelector('#shot-choice');
+ document.querySelectorAll('[data-shot]').forEach((el,i)=>{
+  const shot=shots.find(x=>x.id===el.dataset.shot),label=el.querySelector('.shot-state');
+  if(!shot||!label)return;
+  const state=shotSummary(p,shot);
+  label.textContent=state.label;label.dataset.tone=state.tone||'';
+  const option=choice?.options?.[i];
+  if(option&&option.textContent!==shotChoice(shot,state))option.textContent=shotChoice(shot,state);
+ });
+ const notice=document.querySelector('#detail-update'),shown=[...document.querySelectorAll('[data-shot]')].map(el=>el.dataset.shot);
+ const root=document.querySelector('.sd-page'),selected=shots.find(x=>x.id===root?.dataset.selected);
+ if(notice){
+  notice.hidden=shots.length===shown.length&&shots.every((x,i)=>x.id===shown[i])&&notice.dataset.failures===videoJobSignature(p,id)&&notice.dataset.script===JSON.stringify([s.script_id,p.segment_scripts?.[id]??null])&&notice.dataset.detail===detailSignature(p,s);
+  notice.onclick=()=>openSegment(id,selected?.id,root.dataset.tab);
+  if(!notice.hidden)document.querySelectorAll('[data-retry],[data-retake]').forEach(button=>{button.disabled=true;button.title='任务状态已变化，请先刷新详情'});
+ }
+ if(!root)return;
+ const active=document.querySelector('#sd-active-status');
+ if(active&&selected)active.innerHTML=activeShotStatus(p,selected);
+ const assets=detailMedia(p,s,selected);
+ const media=document.querySelector('#segment-media'),key=detailMediaKey(s,assets);
+ if(media&&media.dataset.signature!==key&&!Array.from(media.querySelectorAll('video')).some(v=>!v.paused&&!v.ended)){
+  media.innerHTML=mediaGroups(assets,selected?[selected]:[],p,s,!media.hidden);
+  media.dataset.signature=key;
+  if(notice&&!notice.hidden)media.querySelectorAll('[data-retake]').forEach(b=>b.disabled=true);
+ }
+ const records=document.querySelector('#sd-reviews');
+ if(records){
+  const reviewKey=detailReviewKey(p,s,selected);
+  if(records.dataset.signature!==reviewKey){records.innerHTML=detailReviews(p,s,selected);records.dataset.signature=reviewKey}
+ }
 }
 
 function wireSegmentDetails(p,s){
- document.querySelector('#backproj').onclick=()=>openProject(p.id);
- document.querySelectorAll('[data-shot]').forEach(el=>el.addEventListener('toggle',async()=>{
-  if(!el.open||el.dataset.loaded)return;
-  try{
-   const d=await api(`/api/projects/${p.id}/shots/${el.dataset.shot}`);
-   const fields=[['画面',d.visual],['动作',d.action],['镜头',d.camera],['起始状态',d.start_state],['结束状态',d.end_state],...cinemaFields(d.cinema),['对白',readableDialogue(d.dialogue,d.speaker_names)]];
-   const summary=fields.filter(x=>x[1]&&(!Array.isArray(x[1])||x[1].length)).map(([k,v])=>`<p><b>${e(k)}</b><br>${e(typeof v==='string'?v:JSON.stringify(v,null,2))}</p>`).join('');
-   const prompt=d.prompt?`<details class="history-group"><summary>查看完整生成提示词</summary><p>${e(typeof d.prompt==='string'?d.prompt:JSON.stringify(d.prompt,null,2))}</p></details>`:'';
-   el.querySelector('.shot-body').innerHTML=(summary+prompt||'暂无详细分镜')+videoReviewHistory(p,{id:el.dataset.shot});
-   el.dataset.loaded='1'
-  }catch(err){el.querySelector('.shot-body').textContent=err.message}
- }));
+ document.querySelector('#backproj').onclick=()=>returnToProject(p.id);
+ const root=document.querySelector('.sd-page');
+ document.querySelectorAll('[data-segment-go]').forEach(b=>b.onclick=()=>openSegment(b.dataset.segmentGo));
+ const choice=document.querySelector('#shot-choice');
+ function switchShot(id,focus){
+  if(!id||root.dataset.selected===id)return;
+  openSegment(s.id,id,root.dataset.tab);
+  const target=view.querySelector(focus);
+  if(target&&!target.disabled)target.focus({preventScroll:true});
+  else{
+   const fallback=view.querySelector('#shot-choice');
+   const visible=fallback?.getClientRects().length?fallback:view.querySelector('[data-shot][aria-pressed=true]');
+   visible?.focus({preventScroll:true});
+  }
+  const viewer=view.querySelector('#sd-viewer');
+  if(viewer?.getBoundingClientRect().top<0)viewer.scrollIntoView({block:'start'});
+ }
+ function step(direction,focus){
+  const option=choice.options[choice.selectedIndex+(direction==='left'?-1:1)];
+  if(option)switchShot(option.value,focus);
+ }
+ if(choice)choice.onchange=()=>switchShot(choice.value,'#shot-choice');
+ document.querySelectorAll('[data-step]').forEach(button=>{
+  button.onclick=()=>step(button.dataset.step,`[data-step="${button.dataset.step}"]`);
+ });
+ document.querySelectorAll('[data-shot]').forEach(button=>{
+  const selected='[data-shot][aria-pressed="true"]';
+  button.onclick=()=>switchShot(button.dataset.shot,selected);
+  button.onkeydown=event=>{
+   if(event.altKey||event.metaKey||event.ctrlKey||event.shiftKey)return;
+   const direction={ArrowUp:'left',ArrowDown:'right'}[event.key];
+   if(direction){event.preventDefault();step(direction,selected)}
+  };
+ });
+ document.querySelectorAll('[data-sd-tab]').forEach(b=>b.onclick=()=>{
+  const tab=b.dataset.sdTab;
+  if(tab===root.dataset.tab)return;
+  b.scrollIntoView({block:'nearest',inline:'nearest'});
+  pauseOtherMedia();
+  latestRetryQuote++;
+  root.dataset.tab=tab;
+  setSegmentAddress(p.id,s.id,root.dataset.selected,tab,true);
+  document.querySelectorAll('[data-sd-tab]').forEach(btn=>btn.setAttribute('aria-pressed',String(btn===b)));
+  document.querySelectorAll('[data-sd-view]').forEach(panel=>panel.hidden=panel.dataset.sdView!==tab);
+  document.querySelector('#sd-viewer').hidden=!['media','plan','reviews'].includes(tab);
+  if(tab==='plan')loadDetailShot(project,project.shots.find(x=>x.id===root.dataset.selected));
+  if(tab==='media')root.querySelectorAll('#segment-media > .sd-assets video').forEach(video=>video.preload='metadata');
+ });
  document.querySelectorAll('[data-retry]').forEach(b=>b.onclick=()=>retryJob(b.dataset.retry));
- document.querySelector('#segment-media')?.addEventListener('click',event=>{
+ const media=document.querySelector('#segment-media');
+ media?.addEventListener('toggle',event=>{
+  if(!event.target.open)event.target.querySelectorAll('video').forEach(video=>video.pause());
+ },true);
+ media?.addEventListener('click',event=>{
   const button=event.target.closest('[data-retake]');
   if(button&&!button.disabled&&document.querySelector('#detail-update')?.hidden)retryJob(button.dataset.retake,true);
  });
- document.querySelector('#ask').onclick=()=>copy(`请处理项目 ${p.path} 的段落 ${s.position}（ID ${s.id}，版本 ${s.version}）。请先检查当前状态并保留已有素材。我的问题：`);
+ document.querySelector('#ask').onclick=()=>copy(`请处理项目 ${project.path} 的段落 ${segment.position}（ID ${segment.id}，版本 ${segment.version}）。请先检查当前状态并保留已有素材。我的问题：`);
 }
 
-function openSegment(id){
+function locationIsSegment(){
+ return typeof location!=='undefined'&&location.hash.includes('/segment/');
+}
+function openSegment(id,preferredShot=null,tab='media'){
+ // An outstanding quote belongs to the previous shot, even within the same segment.
+ latestRetryQuote++;
  pauseOtherMedia();
  segment=project.segments.find(x=>x.id===id);
  if(!segment)return;
  const p=project,s=segment;
- const shots=p.shots.filter(x=>x.segment_id===id);
- const assets=p.assets.filter(x=>x.segment_id===id||(!x.segment_id&&x.kind==='reference'));
- crumb.innerHTML=`工作空间 <span>/</span> ${e(p.name)} <span>/</span> 段落 ${s.position}`;
- view.innerHTML=[
-  segmentHeaderHTML(p,s),failedVideoJobsHTML(p,s,shots),
-  '<div class="detail-grid" style="margin-top:20px">',
-  shotsHTML(p,shots),segmentScriptHTML(p,s),'</div>',
-  segmentMediaHTML(p,s,shots,assets)
- ].join('');
+ const shots=detailShots(p,s);
+ const selected=shots.find(x=>x.id===preferredShot)||shots[0];
+ const assets=detailMedia(p,s,selected);
+ const order=[['media','图片与视频'],['plan','分镜与对白'],['reviews','审查记录'],['script','本段剧本'],['observations','首帧观察'],['activity','工作记录']];
+ if(!selected&&['media','plan'].includes(tab)&&!assets.length)tab='script';
+ const group=['media','plan','reviews'].includes(tab);
+ const reviews=detailReviews(p,s,selected);
+ const prev=view.querySelector?.('.sd-page'),same=prev?.dataset?.segment===s.id;
+ const top=prev?.querySelector('.sd-shot-list')?.scrollTop;
+ setSegmentAddress(p.id,s.id,selected?.id,tab,same||locationIsSegment());
+ crumb.innerHTML=`<button id="crumb-project">${e(p.name)}</button> ${icon('chevron-right',14)} 段落 ${e(s.position)}`;
+ document.querySelector('#crumb-project').onclick=()=>returnToProject(p.id);
+ view.innerHTML=`<div class="sd-page" data-tab="${e(tab)}" data-segment="${e(s.id)}" data-selected="${e(selected?.id)}">
+  ${segmentHeaderHTML(p,s)}${failedVideoJobsHTML(p,s,shots)}
+  <div class="sd-tabs" role="group" aria-label="段落详情">${order.map(([key,text])=>`<button type="button" data-sd-tab="${key}" aria-pressed="${tab===key}">${text}</button>`).join('')}</div>
+  <div id="sd-viewer" ${group?'':'hidden'}>
+   ${shotsHTML(p,s,shots,selected)}
+   <section class="panel sd-viewer-main">
+    ${selected?`<div class="sd-current" aria-live="polite"><b>${e(detailShotName(selected))}</b><strong>${e(selected.title)}</strong></div>
+       <p class="muted" id="sd-active-status">${activeShotStatus(p,selected)}</p>`:''}
+    <div id="segment-media" data-sd-view="media" data-signature="${e(detailMediaKey(s,assets))}" ${tab==='media'?'':'hidden'}>${mediaGroups(assets,selected?[selected]:[],p,s,tab==='media')}</div>
+    <div id="sd-plan" data-sd-view="plan" ${tab==='plan'?'':'hidden'}>${selected?'':'尚无镜头'}</div>
+    <div id="sd-reviews" data-sd-view="reviews" data-signature="${e(detailReviewKey(p,s,selected))}" ${tab==='reviews'?'':'hidden'}>${reviews}</div>
+   </section>
+  </div>
+  <div data-sd-view="script" ${tab==='script'?'':'hidden'}>${segmentScriptHTML(p,s)}</div>
+  <div data-sd-view="observations" ${tab==='observations'?'':'hidden'}>
+   <section class="panel" id="uncertain-art" hidden></section><p class="sd-none">尚无首帧候选或观察记录</p>
+  </div>
+  <div data-sd-view="activity" ${tab==='activity'?'':'hidden'}>
+   <section class="panel" id="segment-codex-progress" hidden></section><p class="sd-none">该版本暂未登记制作记录</p>
+  </div>
+ </div>`;
  renderUncertainArt(p,s);
  renderSegmentCodexProgress(p,s);
  renderFrameCandidates(p,s);
  renderVisualObservations(p,s);
  wireSegmentDetails(p,s);
+ if(tab==='plan')loadDetailShot(p,selected);
+ const list=view.querySelector?.('.sd-shot-list');
+ if(same&&list){
+  list.scrollTop=top||0;
+ }else if(!same)globalThis.scrollTo?.(0,0);
+ // Keep the active shot visible in long desktop lists.
+ for(const el of view.querySelectorAll('.sd-shot-list [aria-pressed=true]')){
+  const track=el.parentElement;
+  if(track.scrollHeight>track.clientHeight){
+   const box=el.getBoundingClientRect(),area=track.getBoundingClientRect();
+   track.scrollTop+=Math.min(box.top-area.top,0)+Math.max(box.bottom-area.bottom,0);
+  }
+ }
 }

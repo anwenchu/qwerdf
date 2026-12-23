@@ -83,28 +83,80 @@ function wireReconciliation(p){
  });
 }
 
-function projectHeaderHTML(p){
+const workspaceTabs=[
+ ['overview','board','制作总览'],['script','file-text','剧本'],['media','image','素材库'],
+ ['review','film','成片审查'],['activity','log','运行记录']
+];
+function projectHeaderHTML(p,current){
  const reserved=p.jobs.filter(j=>j.kind==='video_retake'&&j.state!=='cancelled').reduce((sum,j)=>sum+Number(j.cost||0),0);
- return `<div class="page-head">
-  <div>
-  <button class="back" id="back">← 全部项目</button>
-  <p class="eyebrow">PROJECT OVERVIEW</p>
-  <h1>${e(p.name)}</h1>
-  <p class="project-path">
-  <span>项目目录：${e(p.path)}</span> <button type="button" id="copy-path" class="button secondary">复制路径</button></p>
-  <div class="summary">
-  <span class="pill ${p.release_review?.state==='failed'?'review-failed':''}">${e(p.release_review?p.release_review.cut_label+' · '+p.release_review.label:p.state==='预览完成'?'预览已导出 · 待视听核验':p.state)}</span>
-  <span class="pill">
-  ${p.duration} 秒 · ${e(p.aspect)}</span>
-  ${runBudget(p,reserved)}<span class="pill">${e(p.video_model)} · ${e(p.video_resolution)}</span>
-  <span class="muted">更新于 ${e(date(p.updated))}</span>
+ const readOnly=p.legacy?'disabled title="旧项目尚未完成接入核对"':'';
+ return `<div class="wide page-head project-head">
+  <div class="project-identity">
+   <button class="square" id="back" title="全部项目" aria-label="返回全部项目">${icon('arrow-left',19)}</button>
+   <div><div class="project-name"><h1>${e(p.name)}</h1>${badge(projectLabel(p),stateTone(p))}</div>
+    <div class="project-spec">${e(p.duration)} 秒 <i></i> ${e(p.aspect)} <i></i> ${e(p.video_resolution)} <i></i> ${p.segments.length} 段 · ${p.shots.length} 镜</div></div>
   </div>
+  <div class="project-actions">
+   <button id="pause" class="button secondary" ${p.single_run?.terminal?'hidden disabled':readOnly}>${icon(p.paused?'play':'pause',15)}${p.legacy?'待核对':p.paused?'继续项目':'暂停项目'}</button>
+   <details class="popover project-options"><summary class="button secondary" aria-label="项目设置">${icon('sliders',16)}<span>项目设置</span>${icon('chevron-down',14)}</summary>
+    <div class="menu"><strong>${e(p.video_model)} · ${e(p.video_resolution)}</strong>
+    ${runBudget(p,reserved)}
+    <button id="video-settings" ${p.single_run?'hidden disabled':''}>${icon('video',16)} 视频设置</button>
+    <button id="budget-edit" ${p.single_run?'hidden disabled':''}>${icon('money',16)} 调整重做预算</button>
+    <p>${e(p.path)}</p><button id="copy-path">${icon('copy',16)} 复制项目路径</button>
+    <p>更新于 ${e(date(p.updated))}</p></div></details>
   </div>
-  <div>
-  <button id="video-settings" class="button secondary" ${p.single_run?'hidden disabled':''}>视频设置</button> <button id="budget-edit" class="button secondary" ${p.single_run?'hidden disabled':''}>调整重做预算</button> <button id="script" class="button secondary" ${p.legacy?'disabled title="旧项目尚未完成接入核对"':''}>复制剧本讨论指令</button> <button id="pause" class="button secondary" ${p.single_run?.terminal?'hidden disabled':p.legacy?'disabled title="旧项目尚未完成接入核对"':''}>
-  ${p.legacy?'待核对':p.paused?'继续项目':'暂停项目'}</button>
-  </div>
-  </div>`;
+ </div>
+ <nav class="wide project-tabs" aria-label="项目功能">${workspaceTabs.map(([key,symbol,title])=>`<button data-tab="${key}">${icon(symbol,17)}${title}${key==='activity'&&current?'<span class="status-dot"></span>':''}</button>`).join('')}</nav>`;
+}
+
+// Render headings and numbered dialogue only. Never interpret script text as HTML.
+function scriptText(text){
+ const lines=String(text||'').split(/\r?\n/).map(line=>{
+  const heading=/^(#{1,3})\s+(.+)/.exec(line);
+  if(heading)return `<h${heading[1].length+2}>${e(heading[2])}</h${heading[1].length+2}>`;
+  if(!line.trim())return '';
+  return `<p${/^D\d+\s/.test(line)?' class="dialogue"':''}>${e(line)}</p>`;
+ });
+ return `<div class="script screenplay">${lines.join('')}</div>`;
+}
+
+function scriptPane(p){
+ const scripts=p.scripts||[],active=scripts.find(s=>s.id===p.script_id)||scripts.filter(s=>s.state!=='conflict').at(-1);
+ const confirmed=active&&active.id===p.script_id;
+ return `<section data-pane="script" class="wide panel script-pane">
+  <div class="panel-title"><h2>${confirmed?'当前定稿':active?'讨论稿':'剧本讨论'}</h2>
+   <button id="script" class="button ${active?'secondary':''}" ${p.legacy?'disabled title="旧项目尚未完成接入核对"':''}>${icon('copy',16)} 复制剧本讨论指令</button></div>
+  ${active?scriptText(active.content):`<div class="empty">${icon('file-text',36)}<b>先和 Codex 写剧本</b><p>复制讨论指令发给 Codex。确认定稿后，自动制作才会接手。</p></div>`}
+  ${scripts.filter(s=>s!==active&&s.state!=='conflict').reverse().map(s=>`<details class="script-version"><summary>${e(s.state==='draft'?'草稿':'其他版本')} · ${e(date(s.created))}</summary>${scriptText(s.content)}</details>`).join('')}
+ </section>`;
+}
+
+function mediaPane(p){
+ const sections=p.segments.map(s=>{
+  const gallery=shotGallery(p,s);
+  return gallery?`<section class="panel"><div class="panel-title"><h2>${e(String(s.position).padStart(2,'0'))}　${e(s.title)}</h2></div>${gallery}</section>`:'';
+ }).join('');
+ const references=referenceCandidatesHTML(p);
+ return `<div class="wide stack" data-pane="media">${sections}${references}<div class="section-heading" hidden></div>
+  ${!sections&&!references?'<div class="empty">还没有镜头素材</div>':''}</div>`;
+}
+function selectProjectTab(tab,navigate=true){
+ projectTab=tab;
+ view.dataset.tab=tab;
+ const withPreview=tab==='overview'||tab==='review';
+ if(navigate){
+  setProjectAddress(project.id,false,tab);
+  if(!withPreview)pauseOtherMedia();
+  view.querySelector('.project-tabs [data-tab="'+tab+'"]')?.scrollIntoView({block:'nearest',inline:'nearest'});
+ }
+ view.querySelectorAll('[data-pane]').forEach(x=>x.hidden=x.dataset.pane!==tab);
+ const preview=view.querySelector('#project-preview');
+ if(preview)preview.hidden=!withPreview;
+ view.querySelectorAll('.project-tabs [data-tab]').forEach(b=>{
+  if(b.dataset.tab===tab)b.setAttribute('aria-current','page');
+  else b.removeAttribute('aria-current');
+ });
 }
 
 function handoffAlertsHTML(p){
@@ -146,7 +198,16 @@ function projectWarningsHTML(p){
 }
 
 function codexJobsHTML(p,current){
- const codexJobs=p.jobs.filter(j=>j.kind==='codex').slice(0,10);
+ const jobs=p.jobs.filter(j=>j.kind==='codex'&&j.id!==current?.id);
+ const row=j=>{
+  const {label,tone,result}=runStatus(p,j);
+  const segment=p.segments.find(s=>s.id===j.segment_id);
+  const scope=[segment?'第 '+String(segment.position).padStart(2,'0')+' 段':'',p.shots.find(x=>x.id===j.shot_id)?.engine_id].filter(Boolean).join(' · ');
+  return `<button type="button" class="job-row" data-codex-log="${e(j.id)}">
+   <span class="job-meta">${badge(label,tone)} <time>${e(date(j.updated))}</time> ${e(scope)}</span>
+   <span class="job-summary">${e(result?.reason||logJobDetail(j)||'查看本轮操作')}</span>${icon('chevron-right',16)}
+  </button>`;
+ };
  return `${current?`<section class="panel">
   <div class="panel-title">
   <h2>${current.state==='unknown'?'Codex 状态待核实':current.state==='queued'?'Codex 任务排队中':'Codex 正在处理'}</h2>
@@ -155,15 +216,11 @@ function codexJobsHTML(p,current){
   <p class="script">${e(logJobDetail(current)||(current.state==='queued'?'等待启动':'点击查看运行日志，了解本轮进度。'))}</p>
   <p class="muted">最后更新 ${e(date(current.updated))}</p>
   </section>`:''}
-  ${codexJobs.length?`<section class="panel">
-  <div class="panel-title">
-  <h2>Codex 任务记录</h2>
-  <span class="muted">最近 ${codexJobs.length} 条</span>
-  </div>${codexJobs.map(j=>`<div class="shot">
-  <span>${e(({queued:'排队中',running:'进行中',unknown:'状态待核实',completed:'已结束',failed:'失败',cancelled:'已取消'}[j.state]||j.state))} · ${e(date(j.updated))}<br>
-  <span class="muted">${e(codexResult(p,j)?.reason||logJobDetail(j)||'查看记录了解本轮进度')}</span></span>
-  <button class="button secondary" data-codex-log="${e(j.id)}">查看记录</button>
-  </div>`).join('')}</section>`:''}`;
+  ${jobs.length?`<section class="panel job-history">
+   <div class="panel-title"><h2>Codex 任务记录</h2><span class="muted">${jobs.length} 条 · 最新在前</span></div>
+   ${jobs.slice(0,8).map(row).join('')}
+   ${jobs.length>8?`<details class="older-jobs"><summary>更早的 ${jobs.length-8} 条记录</summary>${jobs.slice(8).map(row).join('')}</details>`:''}
+  </section>`:''}`;
 }
 
 function recentActivityHTML(p){
@@ -203,25 +260,85 @@ function wireProjectActions(p,current){
  wireProjectCosts(p);
  document.querySelector('#showlog')?.addEventListener('click',()=>showCodexLog(p.id,current.id));
  document.querySelectorAll('[data-codex-log]').forEach(b=>b.onclick=()=>showCodexLog(p.id,b.dataset.codexLog));
- document.querySelector('#script').onclick=()=>copy(promptFor(p));
- document.querySelector('#pause').onclick=async()=>{
+ document.querySelector('#script').onclick=()=>copy(promptFor(p)).catch(()=>toast('无法访问剪贴板，请允许本地网页复制'));
+ document.querySelector('#pause').onclick=async event=>{
+  const button=event.currentTarget;
+  if(button.disabled)return;
+  const epoch=navigationEpoch;
+  button.disabled=true;
   try{
    await api(`/api/projects/${p.id}/pause`,{paused:!p.paused});
-   await openProject(p.id)
-  }catch(err){toast(err.message)}
+   if(epoch!==navigationEpoch||segment)return;
+   toast(p.paused?'本项目已继续':'已暂停本项目，已提交的视频可能继续生成');
+   await openProject(p.id);
+  }catch(err){button.disabled=false;toast(err.message)}
  };
  wireSegmentCards(p);
 }
 
-function renderProject(){
- const p=project;
- const current=currentCodexJob(p.jobs);
- crumb.innerHTML=`工作空间 <span>/</span> ${e(p.name)}`;
+// Preserve what the user is inspecting across status refreshes. Never reuse a
+// review fold for a different cut, nor a warning from a different segment.
+function readBoardState(){
+ if(view.className!=='workbench')return null;
+ const opened=new Set();
+ for(const fold of view.querySelectorAll('.segment details[open]')){
+  opened.add(fold.closest('.segment').dataset.id+(fold.matches('.segment-warnings')?':issues':':counts'));
+ }
+ const film=view.querySelector('#project-preview video');
+ return {
+  id:view.dataset.project,mode:view.dataset.mode,opened,
+  options:view.querySelector('.project-options')?.open,olderJobs:view.querySelector('.older-jobs')?.open,
+  boardLeft:view.querySelector('.board')?.scrollLeft,
+  film:film?.getAttribute('src'),time:film?.currentTime,
+  reviewFolds:Array.from(view.querySelectorAll('.review-tools details[open]'),node=>node.querySelector('summary')?.textContent)
+ };
+}
+function restoreBoardState(p,state){
+ const same=state?.id===p.id;
+ const board=view.querySelector('.board');
+ if(board){
+  const first=board.querySelector('.segment');
+  if(same&&state.boardLeft!=null)board.scrollLeft=state.boardLeft;
+  else if(first)board.scrollLeft=first.closest('.column').offsetLeft-board.offsetLeft-10;
+ }
+ if(!same)return;
+ if(state.options)view.querySelector('.project-options').open=true;
+ const older=view.querySelector('.older-jobs');
+ if(older&&state.olderJobs)older.open=true;
+ for(const fold of view.querySelectorAll('.segment details')){
+  if(state.opened.has(fold.closest('.segment').dataset.id+(fold.matches('.segment-warnings')?':issues':':counts')))fold.open=true;
+ }
+ const film=view.querySelector('#project-preview video');
+ if(!film||film.getAttribute('src')!==state.film)return;
+ if(state.time&&film.paused&&!film.currentTime)film.currentTime=state.time;
+ for(const fold of view.querySelectorAll('.review-tools details')){
+  if(state.reviewFolds.includes(fold.querySelector('summary')?.textContent))fold.open=true;
+ }
+}
+
+function renderProject(saved=readBoardState()){
+ const p=project,current=currentCodexJob(p.jobs);
+ const messages=[runProgress(p),draftConflictNotice(p),handoffAlertsHTML(p),syncAlertsHTML(p),holdAlertsHTML(p),projectWarningsHTML(p)].join('').trim();
+ const progress=boardProgress(p);
+ const working=current?`<button type="button" class="live-status" data-codex-log="${e(current?.id)}">
+  ${icon('log')} <b>Codex ${current?.state==='running'?'进行中':current?.state==='queued'?'已排队':'状态待核实'}</b>
+  <span>${e(logJobDetail(current)||'查看运行记录')}</span> ${icon('chevron-right',16)}</button>`:'';
+ const overviewHint=current?working:!p.script_id&&!p.legacy?`<button class="live-status" data-tab="script">${icon('file-text')} <b>前往剧本讨论</b><span>定稿后开始制作</span>${icon('chevron-right',16)}</button>`:
+  p.progress?.waiting&&(!p.release_review||!p.progress.waiting.includes(p.release_review.label))&&!p.single_run?.terminal?`<button class="live-status" data-tab="activity">${icon('clock')}<span>${e(p.progress.waiting)}</span>${icon('chevron-right',16)}</button>`:'';
+ view.className='workbench';
+ view.dataset.mode=segmentMode;
+ view.dataset.project=p.id;
+ crumb.innerHTML=`<button id="crumb-home">项目库</button> ${icon('chevron-right',14)} <span>${e(p.name)}</span>`;
+ document.querySelector('#crumb-home').onclick=home;
  setProjectHTML([
-  projectHeaderHTML(p),runProgress(p),boardProgress(p),draftConflictNotice(p),
-  handoffAlertsHTML(p),syncAlertsHTML(p),holdAlertsHTML(p),projectWarningsHTML(p),
-  projectPreviewHTML(p),referenceCandidatesHTML(p),codexJobsHTML(p,current),
-  segmentBoardHTML(p),recentActivityHTML(p)
+  projectHeaderHTML(p,current),
+  messages?`<div class="wide alerts">${messages}</div>`:'',
+  `<div data-pane="overview">${overviewHint}${segmentBoardHTML(p)}</div>`,projectPreviewHTML(p),
+  scriptPane(p),mediaPane(p),
+  `<div data-pane="activity" class="wide stack activity">${progress}${codexJobsHTML(p,current)}${recentActivityHTML(p)}</div>`
  ].join(''));
+ view.querySelectorAll('button[data-tab]').forEach(b=>b.onclick=()=>selectProjectTab(b.dataset.tab));
+ selectProjectTab(projectTab,false);
  wireProjectActions(p,current);
+ restoreBoardState(p,saved);
 }

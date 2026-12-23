@@ -48,6 +48,29 @@ class FrontendAvTests(unittest.TestCase):
         done=subprocess.run(['node','-e',BOOTSTRAP+body],input=dashboard_source(),capture_output=True,text=True,timeout=10)
         self.assertEqual(done.returncode,0,done.stderr)
 
+    def test_unavailable_preview_is_readable_without_playback_and_shot_list_is_complete(self):
+        self.execute(r'''
+const preview={id:'edit',script_id:'v',state:'candidate',kind:'preview',file_present:false};
+const failed=Array.from({length:10},(_,i)=>'S'+i);
+const p={id:'p',script_id:'v',assets:[preview],events:[],jobs:[],segments:[{id:'s'}],
+ shots:failed.map(engine_id=>({engine_id,segment_id:'s'})),
+ release_review:{state:'failed',asset_id:'edit',failed,label:'未通过',
+  screening:{state:'observed',dimensions:[{label:'表演',evidence:'表情僵硬',at:2}]}}};
+context.p=p;
+vm.runInContext('project=p',context);
+const html=context.projectPreviewHTML(p);
+assert(html.includes('预览文件缺失')&&html.includes('表情僵硬'));
+assert(!html.includes('<video')&&!html.includes('单独播放')&&!html.includes('data-av-start'));
+assert(!html.includes('id="preview-cuts"')&&!html.includes('id="av-review"'));
+assert(html.includes('data-review-shot="S9"'));
+preview.file_present=null;
+assert(context.projectPreviewHTML(p).includes('预览文件状态待核实'));
+p.shots.push(p.shots[9]);
+assert(!context.releaseNotice(p,preview).includes('data-review-shot="S9"'));
+preview.file_present=true;
+assert(context.projectPreviewHTML(p).includes('id="preview-cuts"'));
+''')
+
     def test_keep_cut_displays_original_concern_and_separate_evidence(self):
         self.execute(r'''
 const preview={id:'edit',script_id:'v',state:'candidate'};
@@ -105,11 +128,16 @@ for(const [a,b] of [[null,1],[1,1],[2,1],[0,NaN],[-1,2],[0,Infinity]])assert(!co
     def test_range_seeks_and_pauses_once_with_no_obsolete_listener_or_other_audio(self):
         self.execute(r'''
 const a=player(),b=player(),f={},one=button(),two=button();
+let scrolls=0;
+context.innerHeight=800;
+a.getBoundingClientRect=()=>({top:-50,bottom:200});a.scrollIntoView=()=>scrolls++;
 b.play();context.replayRange(a,4.25,6.25,one,f,()=>true);
+assert.equal(scrolls,1);
+a.getBoundingClientRect=()=>({top:65,bottom:560});
 assert(b.paused&&!a.paused);assert.strictEqual(a.currentTime,4.25);assert.strictEqual(frames.size,1);
 const listenerCount=a.count();
 context.replayRange(a,6.125,7.75,two,f,()=>true);
-assert.strictEqual(a.currentTime,6.125);assert.strictEqual(frames.size,1);assert.strictEqual(a.count(),listenerCount);
+assert.equal(scrolls,1);assert.strictEqual(a.currentTime,6.125);assert.strictEqual(frames.size,1);assert.strictEqual(a.count(),listenerCount);
 assert.strictEqual(one['aria-pressed'],'false');assert.strictEqual(two['aria-pressed'],'true');
 a.currentTime=6.5;tick();assert(!a.paused);
 a.currentTime=7.763;tick();assert(a.paused);assert.strictEqual(a.currentTime,7.75);

@@ -128,21 +128,36 @@ function activityText(event,p){
  const state=event.kind==='video_dispatch'?({pending:'等待后台提交',claimed:'准备提交',completed:'提交处理结束',failed:'提交前未发送',unknown:'启动结果待核实',conflict:'队列记录损坏待核对'}[event.state]||states[event.state]||event.state):states[event.state]||event.state||'已记录';
  return label+(context?' · '+context:'')+' · '+state+(detail?' · '+detail:'');
 }
-function toast(s){let t=document.querySelector('#toast');t.textContent=s;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),3500)}
+let toastTimer;
+function toast(s){
+ const t=document.querySelector('#toast');
+ t.textContent=s;t.classList.add('show');
+ globalThis.clearTimeout?.(toastTimer);
+ toastTimer=setTimeout(()=>t.classList.remove('show'),3500);
+}
 async function api(path,data){let r=await fetch(path,data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});let v=await r.json();if(!r.ok)throw Object.assign(Error(v.error||'请求失败'),{status:r.status});return v}
-function connectionStatus(connected){
+function connectionStatus(connected,retrying=true){
  const local=document.querySelector('.local');
- if(!connected){local.innerHTML='<span class="status-dot disconnected"></span> 本地服务连接中断 · 状态可能过期，正在重试';return}
  const config=appConfig,scoped=config?.scope==='single_run';
- const scope=scoped?'单项目运行 · Bot 不发送通知':'全部项目';
  const newButton=document.querySelector('#new');
  if(newButton)newButton.hidden=scoped;
- local.innerHTML=`<span class="status-dot"></span> 本地运行 · ${config?.simulation?'模拟环境 · ':''}${scope}${config?` · 视频 Key ${config.video_key_configured?'已配置':'未配置'}${scoped?'':' · Bot '+(config.bot_status==='invalid_url'?'Webhook 地址格式无效':config.bot_configured?'已配置':'未配置')} · 自动制作${config.automation_enabled?'已开启':'未启用'}${config.background_visual_review_verified===false?' · 首帧 AI 质量待实作验证':''}${config.background_av_review_verified===false?' · 自动视听审查待核实':''} <button class="automation-toggle" type="button" id="automation-toggle">${config.automation_enabled?'关闭自动制作':'开启自动制作'}</button>`:''}`;
- if(config?.engine_compatibility?.compatible===false){
-  local.innerHTML+='<div class="compatibility-warning" role="status">引擎暂不可用，仍可查看已有项目。'+e(config.engine_compatibility.reason||'请核对工作台和引擎版本。')+'</div>';
-  const toggle=local.querySelector('#automation-toggle');
-  if(toggle&&!config.automation_enabled)toggle.disabled=true;
- }
+ const signature=JSON.stringify([connected,retrying,config]);
+ if(local.dataset.signature===signature)return;
+ local.dataset.signature=signature;
+ if(!connected){local.innerHTML=retrying?'<span class="offline" role="status">连接中断，正在重试</span>':'<span class="offline">服务不可用</span>';return}
+ const on=config?.automation_enabled,compat=config?.engine_compatibility;
+ const bot=config?.bot_status==='invalid_url'?'地址格式无效':config?.bot_configured?'已配置':'未配置';
+ const label=compat?.compatible===false?'引擎不可用':config?.simulation?'模拟环境':scoped?'单项目运行':'本地在线';
+ local.innerHTML=`<details class="popover service"><summary><span class="status-dot ${compat?.compatible===false?'disconnected':''}"></span>${label} ${icon('chevron-down',14)}</summary>
+  <div class="menu"><strong>本地服务</strong><dl>
+  <dt>项目范围</dt><dd>${scoped?'仅当前项目':'全部项目'}</dd>
+  <dt>视频 Key</dt><dd>${config?.video_key_configured?'已配置':'未配置'}</dd>
+  <dt>Bot 通知</dt><dd>${scoped?'不发送':bot}</dd>
+  <dt>自动制作</dt><dd>${on?'已开启':'未启用'}</dd></dl>
+  ${config?.background_visual_review_verified===false?'<p class="warn">首帧 AI 质量待实作验证</p>':''}
+  ${config?.background_av_review_verified===false?'<p class="warn">自动视听审查待核实</p>':''}
+  ${compat?.compatible===false?`<p class="warn">${e(compat.reason||'请核对工作台和引擎版本。')}</p>`:''}</div></details>
+  <button type="button" id="automation-toggle" aria-pressed="${!!on}" aria-label="${on?'关闭':'开启'}自动制作" ${!on&&compat?.compatible===false?'disabled':''}>${icon('bolt',16)} 自动制作 <span class="toggle-track"></span></button>`;
  local.querySelector('#automation-toggle')?.addEventListener('click',()=>{
   const enable=!config.automation_enabled;
   showModal(`<h2>${enable?'开启':'关闭'}自动制作</h2>${scoped?'<p>只影响当前单项目进程，不修改工作区开关，也不重置次数和费用上限。</p>':''}<p>${enable?'开启后，本机将领取新定稿并继续未暂停的项目。首拍可能自动提交并计费，重做只执行已单独确认的请求。暂停的项目和引擎停止标记仍会保留。':'关闭生效后停止安排新任务，不再签发新的付款许可。已获许可或已发送的请求可能继续执行并计费。'}</p><div class="modal-actions"><button class="button secondary" type="button" data-cancel>取消</button><button class="button" type="button" data-submit>${enable?'开启':'关闭'}自动制作</button></div>`,async()=>{
@@ -151,7 +166,39 @@ function connectionStatus(connected){
  });
 }
 
-function showModal(html,handler){modalBody.innerHTML=html;modal.showModal();modalBody.querySelector('[data-cancel]')?.addEventListener('click',()=>modal.close());modalBody.querySelector('[data-submit]')?.addEventListener('click',async ev=>{ev.preventDefault();try{const result=await handler();if(result!==false)modal.close()}catch(err){toast(err.message)}})}
+function showModal(html,handler){
+ modalBody.innerHTML=html;
+ const heading=modalBody.querySelector('h2');
+ if(heading&&modal.setAttribute){
+  heading.id='dialog-title';
+  modal.setAttribute('aria-labelledby',heading.id);
+ }
+ modal.showModal();
+ const cancel=modalBody.querySelector('[data-cancel]');
+ cancel?.addEventListener('click',()=>modal.close());
+ modalBody.querySelector('[data-dismiss]')?.addEventListener('click',()=>modal.close());
+ const submit=modalBody.querySelector('[data-submit]');
+ if(!submit)return;
+ submit.addEventListener('click',async ev=>{
+  ev.preventDefault();
+  if(submit.type==='submit'&&submit.form&&!submit.form.reportValidity())return;
+  if(submit.disabled)return;
+  submit.disabled=true;
+  try{
+   const result=await handler();
+   if(result!==false&&modalBody.querySelector('[data-submit]')===submit)modal.close();
+  }catch(err){
+   if(!modal.open||modalBody.querySelector('[data-submit]')!==submit){toast(err.message);return}
+   let message=modalBody.querySelector('.form-error');
+   if(!message){
+    message=document.createElement('p');message.className='form-error';message.setAttribute('role','alert');
+    (submit.closest('.modal-actions')||submit).before(message);
+   }
+   message.textContent=err.message;
+   submit.disabled=false;
+  }
+ });
+}
 
 // Translate only explicit workbench actions. Never echo a shell command or its output here.
 const logActions={
@@ -227,12 +274,18 @@ function logJobDetail(job){
  if(/^本地操作已结束|^Codex 运行中，进程/.test(text))return '';
  return text.replace(/；详情见 Codex 运行日志$/,'');
 }
-function runOverview(p,job,progress,log){
- const live=job.state==='running',result=codexResult(p,job);
+function runStatus(p,job){
+ const result=codexResult(p,job);
  const states={running:'进行中',queued:'排队中',failed:'本轮失败',cancelled:'已取消',unknown:'状态待核实',completed:'本轮结束'};
  const outcomes={waiting_visual_review:'等待图片检查',waiting_provider:'等待视频结果',blocked:'遇到阻断',unknown:'结果待核实',failed:'本轮失败',done:'本轮结束'};
  const label=(['completed','failed'].includes(job.state)&&outcomes[result?.state])||states[job.state]||'状态待核实';
  const attention=['unknown','failed'].includes(job.state)||['unknown','failed','blocked'].includes(result?.state);
+ const tone=attention?(['failed','blocked'].includes(result?.state)||job.state==='failed'?'bad':'warn'):
+  ['queued','running'].includes(job.state)?'active':'neutral';
+ return {result,label,attention,tone};
+}
+function runOverview(p,job,progress,log){
+ const live=job.state==='running',{result,label,attention}=runStatus(p,job);
  const rows=live&&progress&&job.script_id===progress.script_id?progress.segments||[]:[];
  const segment=job.segment_id?rows.find(s=>s.id===job.segment_id):(rows.length===1?rows[0]:null);
  const row=segment&&p.segments.find(s=>s.id===segment.id&&s.script_id===segment.script_id&&s.version===segment.version);
@@ -337,15 +390,30 @@ function assetURL(a,projectId=project.id){return `/api/projects/${encodeURICompo
 async function copy(text){await navigator.clipboard.writeText(text);toast('已复制到剪贴板')}
 
 // Keep the project in the URL so independent tabs and bookmarks reopen the correct board.
-function setProjectAddress(id,replace=false){
- const hash=id?'#/project/'+encodeURIComponent(id):'';
+let projectTab='overview',projectOrigin=null;
+function setProjectAddress(id,replace=false,section=''){
+ if(typeof location==='undefined')return;
+ const hash=id?'#/project/'+encodeURIComponent(id)+(section&&section!=='overview'?'/'+section:''):'';
  if(hash===location.hash)return;
- history[replace?'replaceState':'pushState'](null,'',location.pathname+location.search+hash);
+ const fromBoard=section.startsWith('segment/')&&projectOrigin?.id===id?projectOrigin.hash:null;
+ history[replace?'replaceState':'pushState'](fromBoard?{fromBoard}:null,'',location.pathname+location.search+hash);
+}
+function setSegmentAddress(id,sid,shot,tab,replace){
+ if(!replace&&view.className==='workbench'){
+  projectOrigin={id,tab:projectTab,state:readBoardState(),scroll:globalThis.scrollY||0,hash:globalThis.location?.hash};
+ }
+ view.className='detail';
+ const suffix='segment/'+encodeURIComponent(sid)+(shot?'/'+encodeURIComponent(shot):'')+(tab&&tab!=='media'?'?tab='+tab:'');
+ setProjectAddress(id,replace,suffix);
+}
+function returnToProject(id){
+ if(projectOrigin?.id===id&&history.state?.fromBoard===projectOrigin.hash)return history.back();
+ return openProject(id);
 }
 function restoreAddress(){
  if(modal.open)modal.close();
- const match=/^#\/project\/(p[0-9a-f]{32})$/.exec(location.hash);
- if(match)return openProject(match[1]);
+ const match=/^#\/project\/(p[0-9a-f]{32})(?:\/(?:(script|media|review|activity)|segment\/([\w-]+)(?:\/([\w-]+))?(?:\?tab=(plan|reviews|script|observations|activity))?))?$/.exec(location.hash);
+ if(match)return openProject(match[1],match[2]||'overview',match[3],match[4],match[5]);
  setProjectAddress(null,true);
  return home();
 }
@@ -354,12 +422,26 @@ function missingProject(){
  toast('项目不存在或当前服务无法访问，已返回项目列表。');
  return home();
 }
-async function openProject(id){
+function showLoadFailure(scope,err){
+ clearInterval(timer);
+ project=null;segment=null;appConfig=null;
+ connectionStatus(false,false);
+ view.className='';
+ view.innerHTML=`<section class="empty" role="alert">${icon('alert',32)}<b>无法读取${e(scope)}</b>
+ <p>${e(err.message||'请检查本地服务是否已启动。')}</p>
+ <button type="button" class="button" id="retry-read">重新读取</button></section>`;
+ document.querySelector('#retry-read').onclick=restoreAddress;
+}
+async function openProject(id,tab,sid,shot,subtab){
+ coverObserver?.disconnect();
  pauseOtherMedia();
  const epoch=++navigationEpoch;
  clearInterval(timer);
+ const origin=segment&&projectOrigin?.id===id&&!sid?projectOrigin:null;
+ if(!sid)projectOrigin=null;
  segment=null;
- setProjectAddress(id);
+ projectTab=tab||(project?.id===id?projectTab:'overview');
+ if(!sid)setProjectAddress(id,false,projectTab);
  if(project?.id!==id){
   project=null;
   crumb.textContent='工作空间 / 项目';
@@ -368,15 +450,19 @@ async function openProject(id){
  try{
   const [p,config]=await Promise.all([api('/api/projects/'+encodeURIComponent(id)),appConfig||api('/api/config')]);
   if(epoch!==navigationEpoch)return;
-  project=p;appConfig=config;connectionStatus(true);renderProject();
+  project=p;appConfig=config;connectionStatus(true);
+  if(sid&&p.segments.some(s=>s.id===sid))openSegment(sid,shot,subtab);
+  else{
+   if(sid)setProjectAddress(id,true,projectTab);
+   const returning=origin?.tab===projectTab;
+   renderProject(returning?origin.state:null);
+   globalThis.scrollTo?.(0,returning?origin.scroll:0);
+  }
   timer=setInterval(refresh,3000);
  }catch(err){
   if(epoch!==navigationEpoch)return;
   if(err.status===404||err.status===403)return missingProject();
-  connectionStatus(false);
-  if(!project)view.textContent='项目读取失败，请刷新页面重试。';
-  else timer=setInterval(refresh,3000);
-  toast(err.message);
+  showLoadFailure('项目',err);
  }
 }
 async function refresh(){
@@ -416,6 +502,14 @@ async function refresh(){
 function startDashboard(){
  document.querySelector('#home').onclick=home;
  window.addEventListener('hashchange',restoreAddress);
+ window.addEventListener('click',ev=>{
+  document.querySelectorAll('.popover[open]').forEach(x=>{
+   if(!x.contains(ev.target)||ev.target.closest('button'))x.open=false;
+  });
+ });
+ window.addEventListener('keydown',ev=>{
+  if(ev.key==='Escape')document.querySelectorAll('.popover[open]').forEach(x=>x.open=false);
+ });
  return restoreAddress();
 }
 startDashboard();

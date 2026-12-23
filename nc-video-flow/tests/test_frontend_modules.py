@@ -62,6 +62,27 @@ async function start(hash){
  assert.equal(fresh.node('#modal').open,false);
  assert.equal(fresh.project(),undefined);
  assert.deepEqual(fresh.changes,[['pushState','/?local=1']]);
+ for(const tab of ['script','media','review','activity']){
+  const deep=await start(link+'/'+tab);
+  assert.equal(deep.node('#view').dataset.tab,tab);
+  assert.equal(deep.changes.length,0);
+  await deep.traverse(link);
+  assert.equal(deep.node('#view').dataset.tab,'overview');
+ }
+ const interrupted=await start(link+'/review');
+ const fetchOnline=interrupted.ctx.fetch;
+ interrupted.ctx.fetch=async()=>{throw Error('offline')};
+ await interrupted.traverse(link+'/media');
+ assert.equal(interrupted.project(),undefined);
+ assert(interrupted.node('#view').innerHTML.includes('重新读取'));
+ interrupted.ctx.fetch=fetchOnline;
+ await interrupted.node('#retry-read').onclick();
+ assert.equal(interrupted.project(),id);
+ assert.equal(interrupted.node('#view').dataset.tab,'media');
+ const missingSegment=await start(link+'/segment/s1/h1?tab=plan');
+ assert.equal(missingSegment.project(),id);
+ assert.equal(missingSegment.location.hash,link);
+ assert.deepEqual(missingSegment.changes,[['replaceState','/?local=1'+link]]);
  const gone=await start('#/project/p'+'2'.repeat(32));
  assert.equal(gone.project(),undefined);
  assert.deepEqual(gone.changes,[['replaceState','/?local=1']]);
@@ -129,6 +150,42 @@ ctx.openSegment('s');
 const detail=node('#view').innerHTML;
 for (const text of ['本段剧本原文','定稿','镜头与状态','图片与视频','尚未绑定首帧'])assert(detail.includes(text),text);
 assert(!detail.includes('旧草稿'));
+const segment=p.segments[0],shot=p.shots[0],image=p.assets[0];
+assert(!ctx.shotGallery(p,segment).includes('<img'),'unbound image');
+image.bound=true;
+assert(ctx.shotGallery(p,segment).includes('/assets/image'));
+for(const field of ['usable','current','file_present']){
+ image[field]=false;
+ assert(!ctx.shotGallery(p,segment).includes('<img'),field);
+ image[field]=true;
+}
+shot.engine_id='S001';
+p.release_review={asset_id:'preview',failed:['S001'],pending:[]};
+assert(ctx.shotGallery(p,segment).includes('首帧已登记'),'a previous cut cannot mask the current shot status');
+p.assets.push({...image,id:'video',kind:'video',review:'uninspected'});
+assert(ctx.shotGallery(p,segment).includes('原片未通过'));
+assert(ctx.shotReviewHTML(p,shot).includes('本版剪辑 · 原片未通过'));
+assert(ctx.shotGallery(p,segment).includes('data-play-clip="video"'));
+const video=p.assets[1];
+video.script_id='v';video.segment_version=1;
+p.reviews=[{stage:'视频',segment_id:'s',shot_id:'h',script_id:'v',segment_version:1,verdict:'fail',
+ evidence:'任务 j1，源 SHA256 '+'a'.repeat(64)+'。<镜头>跳轴'}];
+const seen=ctx.detailReviews(p,segment,shot);
+assert(seen.includes('原片来源版本')&&seen.includes('&lt;镜头&gt;跳轴')&&seen.includes('校验值'));
+assert(!seen.includes('暂无独立审查'));
+video.current=false;
+assert(!ctx.shotGallery(p,segment).includes('data-play-clip'));
+assert(!ctx.detailReviews(p,segment,shot).includes('原片来源版本'));
+video.current=true;video.script_id='old-script';
+assert(!ctx.detailReviews(p,segment,shot).includes('原片来源版本'));
+const list=ctx.segmentCard(p,segment);
+assert(list.includes('value="分镜"'));
+assert(!list.includes('value="视频"'));
+assert(!list.includes('value="首帧"'));
+assert(!ctx.segmentCard({...p,legacy:true},segment).includes('data-rollback'));
+const script=ctx.scriptText('# 标题\n## B001\nD01 人物：<img src=x>');
+assert(script.includes('<h3>标题</h3>')&&script.includes('class="dialogue"'));
+assert(script.includes('&lt;img src=x&gt;')&&!script.includes('<img'));
 """
         run=subprocess.run(['node','-e',script],input=json.dumps(dashboard_scripts()),text=True,
                            capture_output=True,timeout=10)

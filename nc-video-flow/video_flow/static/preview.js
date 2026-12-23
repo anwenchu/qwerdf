@@ -123,9 +123,15 @@ document.addEventListener?.('play',event=>{
  if(event.target?.matches?.('video,audio'))pauseOtherMedia(event.target);
 },true);
 
+function showPlayback(video){
+ const bounds=video.getBoundingClientRect?.();
+ if(bounds&&(bounds.top<50||bounds.bottom>globalThis.innerHeight)){
+  video.scrollIntoView({block:'nearest',inline:'nearest'});
+ }
+}
 function replayRange(video,start,end,button,feedback,current){
- if(!current()||!Number.isFinite(start)||!Number.isFinite(end)||start<0||end<=start)return;
- stopAvPlayback();pauseOtherMedia(video);
+ if(!video||!current()||!Number.isFinite(start)||!Number.isFinite(end)||start<0||end<=start)return;
+ stopAvPlayback();pauseOtherMedia(video);showPlayback(video);
  const run={video};avPlayback=run;
  let frame=null;
  const valid=()=>avPlayback===run&&current()&&video.isConnected;
@@ -238,6 +244,12 @@ function installAvReview(p){
 }
 
 function installCutNavigator(p){
+ view.querySelectorAll('[data-review-shot]').forEach(button=>button.onclick=()=>{
+  const name=button.dataset.reviewShot;
+  const target=project&&cutSegment(project,name,button.dataset.preview);
+  if(previewDeferred||!target||project?.id!==p.id)return toast('预览已变化，请重新核对');
+  openSegment(target.id,project.shots.find(x=>x.engine_id===name)?.id,'reviews');
+ });
  const panel=document.querySelector('#preview-cuts');if(!panel)return;
  panel.ontoggle=async()=>{
   if(!panel.open||panel.dataset.loaded||panel.dataset.loading)return;
@@ -247,13 +259,13 @@ function installCutNavigator(p){
    if(!panel.isConnected)return;
    target.innerHTML=data.cuts.length?'<p class="muted">播放按钮从切镜前约一秒开始；可进入相关段落修改，历史预览不关联当前段落。</p>'+data.cuts.map(c=>{
     const from=cutSegment(p,c.from_shot,panel.dataset.asset),to=cutSegment(p,c.to_shot,panel.dataset.asset);
-    const links=[{segment:from,shot:c.from_shot},{segment:to,shot:c.to_shot}].filter((x,i,all)=>x.segment&&all.findIndex(y=>y.segment?.id===x.segment.id)===i);
-    return `<div class="shot"><span><button type="button" class="button secondary" data-cut-seek="${e(c.seek)}">播放 ${e(c.from_shot)} → ${e(c.to_shot)} · ${e(c.time)} 秒${c.placeholder?' · 含占位':''}</button></span><span>${links.map(x=>`<button type="button" class="button secondary" data-cut-shot="${e(x.shot)}" data-cut-segment="${e(x.segment.id)}">查看段落 ${e(x.segment.position)}</button>`).join(' ')}</span></div>`;
+    const links=[{segment:from,shot:c.from_shot},{segment:to,shot:c.to_shot}].filter((x,i,all)=>x.segment&&all.findIndex(y=>y.shot===x.shot)===i);
+    return `<div class="shot"><span><button type="button" class="button secondary" data-cut-seek="${e(c.seek)}">播放 ${e(c.from_shot)} → ${e(c.to_shot)} · ${e(c.time)} 秒${c.placeholder?' · 含占位':''}</button></span><span>${links.map(x=>`<button type="button" class="button secondary" data-cut-shot="${e(x.shot)}" data-cut-segment="${e(x.segment.id)}">查看 ${e(x.shot)}</button>`).join(' ')}</span></div>`;
    }).join(''):'<p class="muted">该预览只有一个镜头，没有切镜。</p>';
-   target.querySelectorAll('[data-cut-seek]').forEach(button=>button.onclick=()=>{const video=document.querySelector('#project-preview video');if(!video||!panel.isConnected||previewDeferred||project?.id!==p.id||segment)return;stopAvPlayback();pauseOtherMedia(video);video.currentTime=Number(button.dataset.cutSeek);video.play().catch(()=>toast('请点击播放器开始播放'));});
+   target.querySelectorAll('[data-cut-seek]').forEach(button=>button.onclick=()=>{const video=document.querySelector('#project-preview video');if(!video||!panel.isConnected||previewDeferred||project?.id!==p.id||segment)return;stopAvPlayback();pauseOtherMedia(video);showPlayback(video);video.currentTime=Number(button.dataset.cutSeek);video.play().catch(()=>toast('请点击播放器开始播放'));});
    target.querySelectorAll('[data-cut-segment]').forEach(button=>button.onclick=()=>{
     if(!project||cutSegment(project,button.dataset.cutShot,panel.dataset.asset)?.id!==button.dataset.cutSegment){toast('预览或段落已变化，请刷新后核对');return}
-    openSegment(button.dataset.cutSegment);
+    openSegment(button.dataset.cutSegment,p.shots.find(x=>x.engine_id===button.dataset.cutShot)?.id);
    });
    panel.dataset.loaded='1';
   }catch(err){target.textContent='无法读取切镜清单：'+err.message+'；可直接播放预览。'}finally{delete panel.dataset.loading}
@@ -321,7 +333,7 @@ function setProjectHTML(html){
  const oldPanel=view.querySelector('#project-preview'),oldVideo=oldPanel?.querySelector('video');
  const oldReview=oldPanel?.querySelector('#av-review'),look=oldPanel?.querySelector('.first-look');
  const playing=oldVideo&&!oldVideo.paused&&!oldVideo.ended;
- if(!oldVideo||(!playing&&!oldReview?.open&&!look?.querySelector('details')?.open&&!avPlayback)){stopAvPlayback();view.innerHTML=html;previewDeferred=false;return}
+ if(!oldVideo||(!playing&&!oldVideo.currentTime&&!oldReview?.open&&!look?.querySelector('details')?.open&&!avPlayback)){stopAvPlayback();view.innerHTML=html;previewDeferred=false;return}
  const staging=document.createElement('div');staging.innerHTML=html;
  const newPanel=staging.querySelector('#project-preview'),newVideo=newPanel?.querySelector('video');
  if(!newPanel){stopAvPlayback();oldVideo.pause();view.innerHTML=html;previewDeferred=false;return}
@@ -369,14 +381,14 @@ function firstLook(p,preview){
   <strong>${e(item.label)}${item.blocker?(retained?' · 首看疑点已复核':' · 首看疑点待复核'):''}</strong>
   <span>${item.score==null?'待核':e(item.score)+'/10　'+e(item.at)+' 秒'}</span>
   <p>${e(item.evidence)}</p>
-  ${item.at==null?'':avRangeButton(Math.max(0,item.at-1),item.at+1,'回看')}</li>`).join('');
+  ${item.at==null||!assetAvailable(preview)?'':avRangeButton(Math.max(0,item.at-1),item.at+1,'回看')}</li>`).join('');
  return `<div class="release-notice first-look" data-asset="${e(preview.id)}" data-check="${retained?e(r.cut_check.form.revision):''}">${head}
   <p><b>${e(choice)}</b> · ${e(s.reason)}</p>
   <p>看懂了什么 · ${e(s.understanding)}</p>
   <p>结尾感受 · ${e(s.ending)}</p>
   <p>优先核对 · ${e(s.priority)}</p>
   <details class="preview-issues"><summary>查看八项主观判断和画面证据</summary>
-  <span role="status" class="av-feedback">点击回看可播放该时间点前后各一秒。</span><ol>${rows}</ol>
+  <span role="status" class="av-feedback">${assetAvailable(preview)?'点击回看可播放该时间点前后各一秒。':'预览暂不可用，以下为已登记记录。'}</span><ol>${rows}</ol>
   <p class="muted">未覆盖的动作、节奏、声音和口型仍需实片核验。无综合分，不作为验收结论。</p>
   </details></div>`;
 }
@@ -386,7 +398,14 @@ function releaseNotice(p,preview){
  if(!preview||historicalPreview(preview,p)||!r||r.asset_id!==preview.id)return '';
  const details=[['failed','未通过'],['pending','待核']].map(([key,lead])=>{
   const items=r[key]||[];
-  return items.length?'<p>'+lead+' · '+e(items.slice(0,8).join('、'))+(items.length>8?' 等 '+items.length+' 项':'')+'</p>':'';
+  if(!items.length)return '';
+  const links=items.map(name=>{
+   const segment=cutSegment(p,name,preview.id);
+   if(!segment)return `<span>${e(name)}</span>`;
+   return `<button type="button" data-review-shot="${e(name)}" data-preview="${e(preview.id)}" title="查看 ${e(name)} 审查记录">${e(name)} ${icon('chevron-right',13)}</button>`;
+  });
+  return `<div class="review-group ${key}"><b>${lead}</b><div>${links.slice(0,6).join('')}
+   ${links.length>6?`<details><summary>其余 ${links.length-6} 项</summary><div>${links.slice(6).join('')}</div></details>`:''}</div></div>`;
  }).join('');
  const check=r.cut_check;
  const recheck=!check?'':check.retained?
@@ -403,29 +422,37 @@ function releaseNotice(p,preview){
 function projectPreviewHTML(p){
  const previews=p.assets.filter(a=>a.kind==='preview');
  const preview=previews.find(a=>!historicalPreview(a,p))||previews[0];
+ const review=p.release_review;
+ const playable=preview&&assetAvailable(preview);
+ const historical=preview&&historicalPreview(preview,p);
+ const verifiedLink=preview&&!historical&&review?.asset_id===preview.id;
+ const summary=verifiedLink?(review.failed||[]).slice(0,3).join('、'):'';
  return `<section class="panel" id="project-preview">
-  <div class="panel-title">
-  <div>
-  <p class="eyebrow">PREVIEW</p>
-  <h2>整片预览</h2>
+  <div class="panel-title"><h2>整片预览</h2>
+   ${preview?`<button type="button" class="text-btn to-review" data-tab="review">查看审查 ${icon('chevron-right',15)}</button>
+   ${playable?`<a href="${e(assetURL(preview))}" class="text-btn full-preview" target="_blank" rel="noopener">单独播放 ${icon('video',16)}</a>`:''}`:''}
   </div>
-  <span class="muted">生成和审查状态分别记录</span>
-  </div>
-  ${releaseNotice(p,preview)}
-  ${preview?`<video class="film" controls src="${assetURL(preview)}"></video>
+  ${playable?`<video class="film" controls playsinline preload="metadata" src="${e(assetURL(preview))}"></video>`:
+   `<div class="film-empty">${icon('film',36)} ${!preview?'剪辑后在这里播放':preview.file_present===null?'预览文件状态待核实':'预览文件缺失，需核对'}</div>`}
+  ${preview?`<div class="review-summary">
+   ${badge(historical?'历史版本':verifiedLink?review.label:'待视听核验',verifiedLink?stateTone({...p,paused:false}):'warn')}
+   <span>${e(summary|| (historical?'当前预览待更新':verifiedLink?review.cut_label:'仅供预览'))}</span>
+  </div>`:''}
+  <div class="review-tools">${releaseNotice(p,preview)}
+  ${preview?`
   ${previewNotificationStatus(p,preview)?`<p class="muted">${e(previewNotificationStatus(p,preview))}</p>`:''}
   ${firstLook(p,preview)}
-  ${avPanel(p,preview)}<details class="preview-issues" id="preview-cuts" data-asset="${e(preview.id)}">
+  ${playable?`${avPanel(p,preview)}<details class="preview-issues" id="preview-cuts" data-asset="${e(preview.id)}">
   <summary>逐个检查镜头切换</summary>
   <div class="cut-items">
   <p class="muted">展开后读取预览剪辑清单。</p>
-  </div></details>
+  </div></details>`:''}
   ${previewTimingStatus(p,preview)?`<p class="issue">${e(previewTimingStatus(p,preview))}</p>`:''}
   ${previewVideoReviewStatus(p,preview)?`<p class="issue">${e(previewVideoReviewStatus(p,preview))}</p>`:''}
-  ${previewAudioReviewStatus(p,preview)?`<p class="issue">${e(previewAudioReviewStatus(p,preview))}</p>`:''}<p class="muted">${e(preview.path)} · ${preview.review==='uninspected'?'待检查':e(preview.review)}
-  ${historicalPreview(preview,p)?' · 历史版本（当前预览待更新）':''}</p>
+  ${previewAudioReviewStatus(p,preview)?`<p class="issue">${e(previewAudioReviewStatus(p,preview))}</p>`:''}<details class="preview-issues"><summary>预览文件与登记信息</summary><p class="muted">${e(preview.path)} · 文件登记 ${preview.review==='uninspected'?'待检查':e(preview.review)}
+  ${historicalPreview(preview,p)?' · 历史版本（当前预览待更新）':''}</p></details>
   ${previewIssues(p,preview)}
   ${previews.length>1?`<details class="preview-issues">
   <summary>历史整片版本（${previews.length-1}）</summary>
-  ${previews.filter(a=>a.id!==preview.id).map(a=>`<p><a href="${assetURL(a)}" target="_blank">${e(a.path)}</a> · ${e(date(a.created))} · 待检查</p>`).join('')}</details>`:''}`:'<div class="film-empty">▷　制作完成后，在这里查看整片</div>'}</section>`;
+  ${previews.filter(a=>a.id!==preview.id).map(a=>`<p><a href="${assetURL(a)}" target="_blank">${e(a.path)}</a> · ${e(date(a.created))} · 待检查</p>`).join('')}</details>`:''}`:'<p class="muted">生成整片预览后，在这里检查对白、表演和剪辑。</p>'}</div></section>`;
 }

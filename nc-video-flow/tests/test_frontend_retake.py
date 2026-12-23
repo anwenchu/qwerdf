@@ -21,7 +21,7 @@ function node(sel){
     this.html=html;
     if(sel==='#modal-body'){nodes.delete('[data-submit]');nodes.delete('[data-cancel]')}
    },get innerHTML(){return this.html||''},
-   showModal(){this.open=true},close(){this.open=false},
+   remove(){nodes.delete(sel)},showModal(){this.open=true},close(){this.open=false},
    addEventListener(type,fn){handlers.set(type,fn)},
    querySelector:node,querySelectorAll:()=>[],
    click(target=this){
@@ -113,6 +113,13 @@ const choose=async id=>{
  await node('[data-cancel]').click();
  releaseQuote();await tick();
  assert(!node('#modal').open,'stale quote reopened a cancelled confirmation');
+ // A different shot in this same segment must also invalidate the open quote.
+ requestQuote('oldtake1');await tick();
+ p.scripts=[];p.reviews=[];
+ p.shots.push({...shot,id:'other',engine_id:'S008'});
+ ctx.openSegment(seg.id,'other');
+ releaseQuote();await tick();
+ assert(!node('#modal').open,'quote for the previous shot reopened after switching shots');
  assert.equal(posts.length,2);
 })().then(()=>process.stdout.write('verified')).catch(err=>{console.error(err);process.exitCode=1});
 """
