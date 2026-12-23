@@ -75,6 +75,9 @@ function activityText(event,p){
   timeline_sync_pending:'等待核对引擎分镜',
   timeline_sync_confirmed:'已核对引擎分镜',
   segment_updated:'调整段落',
+  segment_paused:'暂停本段',
+  segment_resumed:'继续本段',
+  segment_cut:'导出段落剪片',
   shot_updated:'调整镜头顺序',
   art_plan:'规划或复用首帧',
   art_ref_plan:'规划或复用参考图',
@@ -158,11 +161,17 @@ function connectionStatus(connected,retrying=true){
   ${config?.background_visual_review_verified===false?'<p class="warn">首帧 AI 质量待实作验证</p>':''}
   ${config?.background_av_review_verified===false?'<p class="warn">自动视听审查待核实</p>':''}
   ${compat?.compatible===false?`<p class="warn">${e(compat.reason||'请核对工作台和引擎版本。')}</p>`:''}</div></details>
-  <button type="button" id="automation-toggle" aria-pressed="${!!on}" aria-label="${on?'关闭':'开启'}自动制作" ${!on&&compat?.compatible===false?'disabled':''}>${icon('bolt',16)} 自动制作 <span class="toggle-track"></span></button>`;
+  <button type="button" id="automation-toggle" aria-pressed="${!!on}" aria-label="${on?'关闭':'开启'}自动制作" ${!on&&compat?.compatible===false?'disabled':''}>${icon('bolt',16)} 自动制作 · ${on?'开':'关'} <span class="toggle-track"></span></button>`;
  local.querySelector('#automation-toggle')?.addEventListener('click',()=>{
   const enable=!config.automation_enabled;
   showModal(`<h2>${enable?'开启':'关闭'}自动制作</h2>${scoped?'<p>只影响当前单项目进程，不修改工作区开关，也不重置次数和费用上限。</p>':''}<p>${enable?'开启后，本机将领取新定稿并继续未暂停的项目。首拍可能自动提交并计费，重做只执行已单独确认的请求。暂停的项目和引擎停止标记仍会保留。':'关闭生效后停止安排新任务，不再签发新的付款许可。已获许可或已发送的请求可能继续执行并计费。'}</p><div class="modal-actions"><button class="button secondary" type="button" data-cancel>取消</button><button class="button" type="button" data-submit>${enable?'开启':'关闭'}自动制作</button></div>`,async()=>{
-   await api('/api/automation',{enabled:enable});appConfig=await api('/api/config');connectionStatus(true);toast(enable?'自动制作已开启':'自动制作已关闭');
+   await api('/api/automation',{enabled:enable});
+   appConfig=await api('/api/config');
+   connectionStatus(true);
+   const sync=()=>project?refresh():refreshHomeConfig();
+   if(modal.open)modal.addEventListener('close',sync,{once:true});
+   else sync();
+   toast(appConfig.automation_enabled?'自动制作已开启':'自动制作已关闭');
   });
  });
 }
@@ -174,7 +183,7 @@ function showModal(html,handler){
   heading.id='dialog-title';
   modal.setAttribute('aria-labelledby',heading.id);
  }
- modal.showModal();
+ if(!modal.open)modal.showModal();
  const cancel=modalBody.querySelector('[data-cancel]');
  cancel?.addEventListener('click',()=>modal.close());
  modalBody.querySelector('[data-dismiss]')?.addEventListener('click',()=>modal.close());
@@ -444,6 +453,7 @@ async function openProject(id,tab,sid,shot,subtab){
  projectTab=tab||(project?.id===id?projectTab:'overview');
  if(!sid)setProjectAddress(id,false,projectTab);
  if(project?.id!==id){
+  cutSelection.clear();
   project=null;
   crumb.textContent='工作空间 / 项目';
   view.innerHTML='<p class="muted">正在读取项目…</p>';

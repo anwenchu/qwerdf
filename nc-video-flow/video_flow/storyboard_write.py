@@ -19,6 +19,8 @@ def pending(db):
 
 
 def _context(db, path, segment_id, version, script_id):
+    from .segment_control import require_active
+    require_active(db, None)
     p=db.execute('SELECT * FROM project').fetchone()
     s=db.execute('SELECT * FROM segments WHERE id=?',(segment_id,)).fetchone()
     if p['paused'] or p['legacy'] or p['state']=='讨论':raise Conflict('项目已暂停或剧本尚在讨论')
@@ -92,6 +94,30 @@ def snapshot(store, project_id, segment_id, version, script_id):
                     'source_start':record.get('start'),'source_end':record.get('end'),
                     'scope_sha256':scope_sha256,
                     'shot_ids':ids,'board_sha256':_hash(raw),'base_storyboard':text}
+
+
+def _check_held_structure(db, root, project, segment, group, changes, created, native):
+    """Paused sources can fill empty timeline slots, never replace actual direction."""
+    from . import paper_cut, production_script, scoped_preflight
+    allowed = {'seconds','edit','beat_refs','beat_part','characters','start_state','end_state'}
+    if set(created) != set(changes) or any(set(fields) - allowed for fields in changes.values()):
+        raise Conflict('暂停段只能补齐缺失的镜头结构，不能覆盖已有分镜或写入精修内容')
+    try:
+        _, marker = verify(db, root, project['script_id'])
+        scopes = production_script.manifest(db, project, marker)
+        cast = {c['id'] for c in json.loads((root/'project.json').read_text()).get('characters', [])}
+    except Conflict:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise Conflict('无法核对当前全片剧本及角色设定') from exc
+    if not paper_cut.bound(db, project, scopes, marker):
+        raise Conflict('缺少与当前剧本及段落一致的预剪，不能补写暂停段')
+    for shot in group:
+        ids = shot.get('characters')
+        if not isinstance(ids, list) or any(not isinstance(cid, str) or cid not in cast for cid in ids):
+            raise Conflict('暂停段须使用全片登记的角色，无角色时填写空数组')
+    scope = next(s for s in scopes if s['id'] == segment['id'])
+    scoped_preflight.check_segment(group, scope, native=native)
 
 
 def apply(store, project_id, segment_id, version, script_id, expected, changes, note, request_key, metadata=None, base_storyboard=None, scope_sha256=None):
@@ -217,6 +243,10 @@ def apply(store, project_id, segment_id, version, script_id, expected, changes, 
                     validate_shot(p['api_seconds'], shot, dynamic=dynamic(p), native=native)
             if p['api_seconds']:
                 group = [item for item in shots if item.get('id') in allowed]
+                if s['paused']:
+                    if len(group) != len(allowed):
+                        raise Conflict('暂停段需一次补全本段缺失的镜头结构')
+                    _check_held_structure(db, root, p, s, group, changes, created, native)
                 if len(group) == len(allowed):
                     validate_group(p['api_seconds'], s, group, dynamic=dynamic(p), native=native)
             if not created and all(old[sid][key]['exists'] and old[sid][key]['value']==value
@@ -235,6 +265,8 @@ def apply(store, project_id, segment_id, version, script_id, expected, changes, 
         try:
             with store.connect(path,True) as db:
                 current,current_segment,_=_context(db,path,segment_id,version,script_id)
+                if current_segment['paused'] != s['paused']:
+                    raise Conflict('段落暂停状态已变更，请重新读取当前制作范围')
                 if _script_context(db,current,current_segment)[1]!=current_scope:
                     raise Conflict('写入前剧本或段落范围已变化，请重新核对')
                 if metadata and current['script_id']!=p['script_id']:

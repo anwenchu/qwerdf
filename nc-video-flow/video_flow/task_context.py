@@ -97,7 +97,8 @@ def prepare_task(store, project, job, production, engine):
                 and kind not in ('rollback_requested','preview_failed')):
             from .action_match import attach
             repair=details.get('failed_job_id') if reason=='视频提交前检查未通过' else None
-            attach(store, project, task, focus if details.get('action')=='continue_ready' or repair else [], repair=repair)
+            limited = any(s.get('paused') for s in project.get('segments', []))
+            attach(store, project, task, focus if limited or details.get('action')=='continue_ready' or repair else [], repair=repair)
         if os.environ.get('VIDEO_FLOW_SIMULATION') == '1':
             from .simulation_prompts import guidance
             task.prompt += guidance(project, kind, reason, task.images)
@@ -225,7 +226,7 @@ def _video(store, project, production, job_id, details, task):
             current=store.get(project_id)
             old_segment=next(s for s in project['segments'] if s['id']==details['segment_id'])
             new_segment=next(s for s in current['segments'] if s['id']==details['segment_id'])
-            if current['paused'] or current['state']=='讨论' or (old_segment['version'],old_segment['script_id'])!=(new_segment['version'],new_segment['script_id']):
+            if current['paused'] or new_segment.get('paused') or current['state']=='讨论' or (old_segment['version'],old_segment['script_id'])!=(new_segment['version'],new_segment['script_id']):
                 cleanup(directory)
                 raise ValueError('抽帧期间项目状态已变化')
             task.directories.append(directory);task.images.append(image)
@@ -511,7 +512,7 @@ def _continuation(store, project_id, details):
         prompt += ('\n上次 Codex 进程已明确异常退出，任务 ID：'+str(details.get('failed_job_id') or details.get('job_id'))+
                    '。先检查该任务日志和实际成果，诊断并修复能自行解决的问题，再继续允许的工作；遵守项目暂停和 hold。')
     prompt += ('\n本次是本机自动续作，'
-               '先核对现有任务、已提交视频、版本及阻断原因，推进可执行的其他段落；'
+               '先核对现有任务、已提交视频、版本及阻断原因，只推进未暂停且可执行的其他段落。'
                '不可重复提交已有或状态不明的视频，也不可伪造审查。检查状态中已恢复的 price_waiting 事件：'
                '只有当前版本仍需处理且尚无对应请求的项目才考虑继续，保留原问题编号和请求编号。')
     return prompt + _budget(store, project_id, details)

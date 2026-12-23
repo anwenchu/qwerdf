@@ -6,6 +6,7 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from .store import Conflict, now
 from .run_control import finish_single
+from .segment_control import SegmentPaused, paused, require_active
 
 
 def _isolate_corrupt(store,db,project_id,event_id):
@@ -44,6 +45,7 @@ def enqueue(store,project_id,job_id,*,match_note=None):
             return {'id':event_id,'state':event['state'],'job_state':job['state']}
         if project['paused'] or project['legacy'] or project['state']=='讨论':raise Conflict('项目已暂停或剧本尚在讨论')
         if job['state']!='queued':raise Conflict('视频任务不在可提交状态')
+        require_active(db,job['segment_id'])
         if match_note is not None:
             from .action_match import refresh
             refresh(store,db,path,project,job,match_note)
@@ -67,7 +69,7 @@ def _reject_unconfirmed(store,db,project_id,job):
         reason=str(exc) if isinstance(exc,Conflict) else '无法核对重试授权，请刷新后重新确认'
     if (job['engine_take'] or job['remote_id'] or job['acceptance']=='accepted'
             or db.execute('''SELECT 1 FROM events WHERE id=? OR
-                       (kind='video_submitting' AND json_valid(payload) AND json_extract(payload,'$.job_id')=?)''',
+                       (kind='video_submitting' AND state!='superseded' AND json_valid(payload) AND json_extract(payload,'$.job_id')=?)''',
                        ('video-authorization-'+job['id'],job['id'])).fetchone()):
         db.execute("UPDATE events SET state='unknown',error=?,updated=? WHERE id=?",
                    ('任务已有提交记录，禁止重复提交',now(),'video-dispatch-'+job['id']))
@@ -97,6 +99,7 @@ def claim(store,project_id):
                 state='unknown' if job and job['state'] in ('submitting','unknown') else 'completed'
                 db.execute('UPDATE events SET state=?,updated=? WHERE id=?',(state,now(),row['id']));store.touch(db)
                 continue
+            if paused(db,job['segment_id']):continue
             if _reject_unconfirmed(store,db,project_id,job):continue
             db.execute("UPDATE events SET state='claimed',updated=? WHERE id=?",(now(),row['id']));store.touch(db)
             return {'event_id':row['id'],'job_id':job_id}
@@ -188,6 +191,10 @@ def _run(store,project_id,work):
         _defer(store,project_id,work['event_id'])
         return
     try:submit(store,project_id,work['job_id'])
+    except SegmentPaused:
+        # A pause raced the claim. No submission has begun.
+        _defer(store,project_id,work['event_id'])
+        return
     except Exception:
         # submit itself distinguishes a known preflight failure from an
         # uncertain provider request; never expose arbitrary exception text.

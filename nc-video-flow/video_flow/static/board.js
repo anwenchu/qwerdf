@@ -328,8 +328,9 @@ function wireProjectActions(p,current){
   try{
    await api(`/api/projects/${p.id}/pause`,{paused:!p.paused});
    if(epoch!==navigationEpoch||segment)return;
-   toast(p.paused?'本项目已继续':'已暂停本项目，已提交的视频可能继续生成');
    await openProject(p.id);
+   if(project?.id===p.id)toast(!p.paused?'已暂停本项目，已提交的视频可能继续生成':
+    projectLabel(project)==='等待开启自动制作'?'已解除项目暂停，还需开启自动制作':'已解除项目暂停');
   }catch(err){button.disabled=false;toast(err.message)}
  };
  wireSegmentCards(p);
@@ -395,6 +396,12 @@ function restoreBoardState(p,state){
  }
 }
 
+function automationHint(p){
+ if(productionLabel(p)!=='等待开启自动制作')return '';
+ if(appConfig?.engine_compatibility?.compatible===false)return '<p class="segment-hint">引擎不可用，请检查本地服务。</p>';
+ return '<p class="segment-hint" role="status">项目已解除暂停。请在右上角打开「自动制作」，工作台才会领取任务。</p>';
+}
+
 function renderProject(saved=readBoardState()){
  const p=project,current=currentCodexJob(p.jobs);
  const messages=[runProgress(p),draftConflictNotice(p),handoffAlertsHTML(p),syncAlertsHTML(p),holdAlertsHTML(p),projectWarningsHTML(p)].join('').trim();
@@ -404,9 +411,8 @@ function renderProject(saved=readBoardState()){
   <span>${e(logJobDetail(current)||'查看运行记录')}</span> ${icon('chevron-right',16)}</button>`:'';
  const nextScript=scriptNextStep(p);
  const awaitingScript=p.events.some(x=>x.kind==='script_confirmed'&&x.state==='pending');
- const overviewHint=current?working:nextScript||awaitingScript?'':
-  p.progress?.waiting==='自动制作未开启'?`<p class="segment-hint">自动制作已关闭，可在工作台顶部开启。</p>`:
-  p.progress?.waiting&&(!p.release_review||!p.progress.waiting.includes(p.release_review.label))&&!p.single_run?.terminal?`<button class="live-status" data-tab="activity">${icon('clock')}<span>${e(p.progress.waiting)}</span>${icon('chevron-right',16)}</button>`:'';
+ const overviewHint=current?working:nextScript?'':automationHint(p)||(awaitingScript?'':
+  p.progress?.waiting&&(!p.release_review||!p.progress.waiting.includes(p.release_review.label))&&!p.single_run?.terminal?`<button class="live-status" data-tab="activity">${icon('clock')}<span>${e(p.progress.waiting)}</span>${icon('chevron-right',16)}</button>`:'');
  view.className='workbench';
  view.dataset.mode=segmentMode;
  view.dataset.project=p.id;

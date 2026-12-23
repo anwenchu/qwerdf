@@ -14,6 +14,9 @@ def digest(data):return hashlib.sha256(data).hexdigest()
 def source(db, path, script_id, *, allow_paused=False):
     project=db.execute('SELECT * FROM project').fetchone()
     if (project['paused'] and not allow_paused) or project['legacy'] or project['state']=='讨论':raise Conflict('项目已暂停或剧本尚在讨论')
+    if not allow_paused:
+        from .segment_control import require_active
+        require_active(db, None)
     if project['script_id']!=script_id:raise Conflict('正式剧本版本已变化')
     if db.execute("SELECT 1 FROM events WHERE kind IN ('script_impact_pending','script_sync_pending') AND state='pending'").fetchone():raise Conflict('剧本影响或同步尚未核对')
     root=project_engine_dir({**dict(project),'path':str(path)})

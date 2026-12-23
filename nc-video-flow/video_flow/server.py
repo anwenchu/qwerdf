@@ -111,6 +111,9 @@ class Handler(BaseHTTPRequestHandler):
         return self._production(s,parts,d)
 
     def _read_project(self, s, path, parts):
+        if len(parts) == 5 and parts[:2] == ['api','projects'] and parts[3] == 'segment-cut':
+            from .segment_cut import movie
+            return self.file(movie(s, parts[2], parts[4]))
         if path == '/api/health':
             return self.reply(200, {'service': 'video-flow', 'version': HEALTH_VERSION,
                                     'project_root':str(s.root), 'engine_compatibility':compatibility.status(), **public_scope(s)})
@@ -360,6 +363,16 @@ class Handler(BaseHTTPRequestHandler):
         if action == 'visual-reference' and len(parts) == 4:
             from .visual_observation import request_reference_observation
             return self.reply(202,request_reference_observation(s,pid,d.get('script_id'),d.get('engine_asset_id'),d.get('candidate_id'),d.get('plan_id'),d.get('request_key')))
+        if action == 'segment-cut' and len(parts) == 4:
+            if self.headers.get('X-Video-Flow-Instance'):
+                raise PermissionError('选段剪片只能由用户在工作台发起')
+            from .segment_cut import create
+            return self.reply(201, create(s, pid, d.get('segment_ids'), d.get('version')))
+        if action == 'segment-control' and len(parts) == 4:
+            if self.headers.get('X-Video-Flow-Instance'):
+                raise PermissionError('段落制作范围只能由用户在工作台调整')
+            from .segment_control import change
+            return self.reply(200, change(s, pid, d.get('segment_id'), d.get('action'), d.get('version')))
         if action == 'pause' and len(parts) == 4:
             s.set_paused(pid, d.get('paused')); return self.reply(200, {'ok': True})
         if action == 'hold-baseline' and len(parts) == 4:

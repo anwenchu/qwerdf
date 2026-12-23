@@ -43,7 +43,7 @@ def _cut_inputs(db,path,sid,version):
     if (p['paused'] or p['legacy'] or p['state']=='讨论' or policy(db) or run_control.terminal(db)
             or os.environ.get('VIDEO_FLOW_ENABLE_AUTOMATION')!='1'):return
     seg=db.execute("SELECT * FROM segments WHERE id=? AND version=? AND stage='首帧' AND status='blocked'",(sid,version)).fetchone()
-    if not seg:return
+    if not seg or seg['paused']:return
     if db.execute("""SELECT 1 FROM jobs WHERE state='unknown' OR
           (kind IN ('video','video_retake') AND state IN ('queued','submitting','submitted','running')) OR
           (segment_id=? AND ((kind IN ('video','video_retake') AND state!='cancelled')
@@ -156,6 +156,7 @@ def apply(store, project_id, segment_id, data):
             project=db.execute('SELECT * FROM project').fetchone()
             segment=db.execute('SELECT * FROM segments WHERE id=?',(segment_id,)).fetchone()
             if (os.environ.get('VIDEO_FLOW_ENABLE_AUTOMATION')!='1' or project['paused'] or project['legacy']
+                    or (segment and segment['paused'])
                     or project['state']=='讨论' or run_control.terminal(db)):
                 raise Conflict('自动制作已关闭、暂停或结束，不能自动修复')
             if (not segment or segment['script_id']!=data['script_id'] or project['script_id']!=data['project_script_id']

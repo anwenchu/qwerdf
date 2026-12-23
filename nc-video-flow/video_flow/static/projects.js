@@ -31,11 +31,33 @@ function preference(key,defaultValue){
  try{return localStorage.getItem('flow.'+key)||defaultValue}catch{return defaultValue}
 }
 function remember(key,value){try{localStorage.setItem('flow.'+key,value)}catch{}}
+// The stored "制作中" phase also covers idle projects. Only the detail view has live jobs.
+function productionLabel(p){
+ if(p.paused||p.legacy||p.single_run?.terminal||!['制作中','剧本确定'].includes(p.state))return '';
+ const waiting=p.progress?.waiting;
+ const jobs=p.progress?.jobs||p.jobs||[];
+ if(jobs.some(j=>j.state==='unknown'))return '任务待核实';
+ if(jobs.some(j=>['running','submitting','submitted'].includes(j.state)))return '制作中';
+ if(p.segments?.length&&p.segments.every(s=>s.paused))return '全部段落已暂停';
+ if(waiting?.startsWith('已选段落制作结束'))return '已选段落完成';
+ if(waiting?.startsWith('引擎停止'))return '引擎已暂停';
+ if(waiting?.startsWith('有段落受阻'))return '有段落受阻';
+ if(waiting?.includes('图片观察'))return waiting.includes('待核实')?'任务待核实':'制作中';
+ if((p.automation_enabled??appConfig?.automation_enabled)===false){
+  // The library knows the global switch, but cannot rule out in-flight work.
+  return p.progress||p.jobs?'等待开启自动制作':'自动制作已关闭';
+ }
+ if(jobs.some(j=>j.state==='queued'))return '已排队';
+ if(['等待本机领取剧本','等待 Codex 续作'].includes(waiting))return '等待 Codex 领取';
+ return '';
+}
 function projectLabel(p){
- return p.paused?'已暂停':p.release_review?.label||(p.state==='预览完成'?'待视听核验':p.state||'讨论');
+ return p.paused?'已暂停':productionLabel(p)||p.release_review?.label||(p.state==='预览完成'?'待视听核验':p.state||'讨论');
 }
 function stateTone(p){
  if(p.paused)return 'neutral';
+ const label=productionLabel(p);
+ if(label&&label!=='制作中')return label==='有段落受阻'?'bad':'warn';
  if(p.release_review?.state==='unverified')return 'warn';
  if(p.release_review?.state==='failed'||p.identity_conflict)return 'bad';
  if(p.state==='完成'||p.release_review?.state==='passed')return 'good';
@@ -45,7 +67,7 @@ function badge(label,tone='neutral'){return `<span class="badge ${tone}">${e(lab
 
 // Workspace list, project creation and script handoff.
 
-function homeSignature(projects){return JSON.stringify(projects.map(p=>[p.id,p.name,p.paused,p.state,p.duration_mode,p.api_seconds,p.duration,p.aspect,p.video_resolution,p.updated,p.identity_conflict,p.path,p.release_review]))}
+function homeSignature(projects){return JSON.stringify(projects.map(p=>[p.id,p.name,p.paused,projectLabel(p),p.state,p.duration_mode,p.api_seconds,p.duration,p.aspect,p.video_resolution,p.updated,p.identity_conflict,p.path,p.release_review]))}
 async function refreshHomeConfig(){
  if(project||modal.open||busy)return;
  const epoch=navigationEpoch,sequence=++refreshSequence;
@@ -139,7 +161,7 @@ function renderLibrary(updated=false){
  const list=libraryMode==='list';
  const cards=shown.map(p=>{
   if(p.identity_conflict)return `<article class="conflict-card issue" role="status"><b>已停止执行</b><h3>${e(p.name)}</h3><p>${e(p.state)}</p><p>${e(p.path)}</p>${p.id?'请将备份移出项目根目录，保留原项目。':''}</article>`;
-  const subtitle=p.release_review?.cut_label||p.state;
+  const subtitle=p.release_review?.cut_label||(p.state==='制作中'?'':p.state);
   return `<button type="button" class="project-card" data-id="${e(p.id)}">
    <span class="thumb">${projectCover(p)}<span class="duration">${p.duration_mode==='dynamic'?'动态':p.api_seconds?e(p.api_seconds)+'s/条':e(p.duration)+'s'}</span></span>
    <span class="project-title" title="${e(p.name)}"><b>${e(p.name)}</b>${subtitle&&subtitle!==projectLabel(p)?`<small>${e(subtitle)}</small>`:''}</span>

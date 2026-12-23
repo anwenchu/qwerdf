@@ -21,6 +21,29 @@ class HttpFlowTests(unittest.TestCase):
         content=None if data is None else json.dumps(data).encode()
         req=urllib.request.Request(self.base+path,data=content,headers=headers or {'Content-Type':'application/json'})
         with urllib.request.urlopen(req,timeout=3) as resp:return json.load(resp)
+    def test_segment_switch_and_manual_cut_on_paused_project(self):
+        project = self.store.create('试剪', 8, '9:16', 0)
+        pid = project['id']
+        url = '/api/projects/'+pid
+        script = self.store.save_draft(pid, '人物转身。')
+        self.store.confirm_script(pid, script, 'confirmed')
+        sid = self.store.add_segment(pid,dict(position=1,start=0,end=8,title='转身'))
+        self.store.set_paused(pid, True)
+        before = self.call(url)
+        payload = dict(action='pause',segment_id=sid,version=before['version'])
+        self.assertTrue(self.call(url+'/segment-control',payload)['paused'])
+        held = self.call(url)
+        self.assertTrue(held['paused'] and held['segments'][0]['paused'])
+        self.assertFalse(held['segments'][0]['cut_ready'])
+        for action, data in [('segment-control',payload),('segment-cut',dict(segment_ids=[sid],version=held['version']))]:
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.call(url+'/'+action,data)
+            self.assertEqual(error.exception.code,409)
+        self.assertFalse(self.call(url+'/segment-control',dict(payload,action='resume',version=held['version']))['paused'])
+        after = self.call(url)
+        self.assertTrue(after['paused'])
+        self.assertEqual(after['jobs'],before['jobs'])
+
     def test_dynamic_duration_does_not_set_a_fifteen_second_timeline(self):
         self.assertIn('dynamic', self.call('/api/config')['duration_modes'])
         body = dict(name='动态短剧', duration_mode='dynamic', aspect='9:16', budget=0)

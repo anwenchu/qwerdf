@@ -136,6 +136,9 @@ def write(path, *, project, single, preview, segments, excerpts, pending, outsta
         text.insert(7, '- ' + '｜'.join(info))
     if not segments:
         text.append('尚无段落。')
+    held = [str(s['position']) for s in segments if s.get('paused')]
+    if held:
+        text.insert(7, '- 单独暂停的段落为 ' + '、'.join(held) + '。已提交任务保留，暂停期间不安排新素材和全片合剪。')
     chapter = None
     for s in segments:
         if s.get('chapter') and s['chapter'] != chapter:
@@ -144,7 +147,7 @@ def write(path, *, project, single, preview, segments, excerpts, pending, outsta
         span = f"{s['start']:g}–{s['end']:g}秒"
         if p.get('api_seconds'):
             span = '预剪 ' + span if paper_cut else '原计划 ' + span if shot_names else '待分镜估时'
-        text.append(f"- {s['position']}. {s['title']} ({span})｜{s['stage']}｜{s['status']}｜{s['issue'] or '无已记录问题'}")
+        text.append(f"- {s['position']}. {s['title']} ({span})｜{s['stage']}｜{'已暂停 · ' if s.get('paused') else ''}{s['status']}｜{s['issue'] or '无已记录问题'}")
         text.append(f"  > 段落 ID：{s['id']}｜版本：{s['version']}｜绑定剧本：{s['script_id'] or '尚未绑定'}")
         if s['storyboard_review_stale']:
             text.append('  > 待复审：'+s['storyboard_review_reason'])

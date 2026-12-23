@@ -15,6 +15,7 @@ from pathlib import Path
 
 from . import api_timing, pricing
 from .engine import engine_lock, environment, project_engine_dir
+from .segment_control import SegmentPaused, require_active
 from .single_run import RESERVATION, matches_project, policy
 from .store import Conflict, amount, now, uid
 
@@ -99,6 +100,7 @@ def _manifest(db, job_id, engine_id, evidence, quote, issued_at, issuer):
     project = db.execute('SELECT * FROM project').fetchone()
     if not job or job['state'] != 'submitting' or job['kind'] not in ('video', 'video_retake'):
         raise Conflict('没有可提交的视频任务')
+    require_active(db,job['segment_id'])
     from .video_policy import check_kind
     check_kind(db,job['shot_id'],job['kind'],job['issue_key'],job_id)
     path=Path(db.execute('PRAGMA database_list').fetchone()['file']).parent
@@ -162,6 +164,7 @@ def _manifest(db, job_id, engine_id, evidence, quote, issued_at, issuer):
 
 
 def authorize(store, project_id, job, evidence, quote):
+    """Issue once, or return None if a pause deferred this unsent job."""
     path = store.path_for(project_id)
     issuer = _issuer(path, project_id)
     if issuer.get('pid') != os.getpid() or issuer != getattr(store, 'service_identity', None):
@@ -170,7 +173,15 @@ def authorize(store, project_id, job, evidence, quote):
     with issuing(), store.connect(path, True) as db:
         if not store.owns_run(db):
             raise Conflict('单次项目仅允许原单项目服务签发视频付款许可')
-        manifest = _manifest(db, job['id'], job['engine_id'], evidence, quote, now(), issuer)
+        try:
+            manifest = _manifest(db, job['id'], job['engine_id'], evidence, quote, now(), issuer)
+        except SegmentPaused:
+            # The pause may have committed just after validate_video_handoff.
+            # Do not roll back the same-job deferral by raising out of this transaction.
+            current = db.execute('SELECT * FROM jobs WHERE id=?',(job['id'],)).fetchone()
+            if current and store.defer_unissued_video(db, current):
+                return None
+            raise
         if manifest['project_id'] != project_id:
             raise Conflict('视频请求所属项目已变化')
         from .single_run import mark_issued

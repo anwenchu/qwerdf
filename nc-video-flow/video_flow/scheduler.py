@@ -59,7 +59,7 @@ def _action_links(store, db):
         return set(), {}
     waiting, followers=set(), {}
     if not links:return waiting, followers
-    shots=db.execute("""SELECT h.id,h.engine_id,h.segment_id,s.stage,s.status,
+    shots=db.execute("""SELECT h.id,h.engine_id,h.segment_id,s.stage,s.status,s.paused,
         EXISTS(SELECT 1 FROM jobs j WHERE j.shot_id=h.id AND j.kind IN ('video','video_retake')
             AND j.state IN ('queued','submitting','submitted','running','unknown')) AS active,
         EXISTS(SELECT 1 FROM jobs j WHERE j.shot_id=h.id AND j.kind IN ('video','video_retake')
@@ -70,10 +70,10 @@ def _action_links(store, db):
         FROM shots h JOIN segments s ON s.id=h.segment_id ORDER BY s.position,h.position,h.id""").fetchall()
     for before,after in zip(shots,shots[1:]):
         edge=links.get(after['engine_id'])
-        if (not edge or not before['engine_id'] or edge.get('from')!=before['engine_id']
+        if (not edge or after['paused'] or not before['engine_id'] or edge.get('from')!=before['engine_id']
                 or after['stage']!='视频' or after['active'] or after['settled'] or after['status']=='blocked'):
             continue
-        if before['active'] or (not before['settled'] and before['status']!='blocked'
+        if before['active'] or (not before['paused'] and not before['settled'] and before['status']!='blocked'
                                and before['stage'] not in ('剪辑','完成')):
             waiting.add(after['id'])
         else:
@@ -92,7 +92,7 @@ def ready_segments(store, db, exclude=(), *, waiting=None):
         if request.get('segment_id'):
             busy.add((request['segment_id'],request.get('version')))
     ready = []
-    for seg in db.execute("SELECT * FROM segments WHERE stage IN ('剧本','分镜','首帧','视频') ORDER BY position,id"):
+    for seg in db.execute("SELECT * FROM segments WHERE paused=0 AND stage IN ('剧本','分镜','首帧','视频') ORDER BY position,id"):
         sid = seg['id']
         if sid in busy or (sid,seg['version']) in busy or not store.can_continue_segment(db,seg):
             continue
@@ -115,7 +115,6 @@ def ready_segments(store, db, exclude=(), *, waiting=None):
 
 
 def _queue_ready(store, db, p, job, decision, previous, *, after_video=None):
-    from .store import LOCAL_PENDING_WHERE
     excluded = {decision.get('segment_id')}
     if decision['outcome']=='waiting_provider':
         for eid in decision['evidence_ids']:
@@ -139,20 +138,27 @@ def _queue_ready(store, db, p, job, decision, previous, *, after_video=None):
         ids=[sid]
     else:
         ids = ready_segments(store, db, excluded if decision['outcome']!='done' else ())
-    if not ids:
-        return False
+    return _enqueue_targets(store,db,p,job['id'],ids,previous)
+
+
+def _enqueue_targets(store, db, p, job_id, ids, previous):
+    """Only a live claim for a current target can stand in for the next handoff."""
+    from .store import LOCAL_PENDING_WHERE
+    if not ids:return False
     targets = {r['id']:r['version'] for r in db.execute('SELECT id,version FROM segments') if r['id'] in ids}
     for row in db.execute(f"""SELECT payload FROM events WHERE {LOCAL_PENDING_WHERE}
             AND kind='local_continuation' AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.action') END='continue_ready'"""):
         pending=json.loads(row[0])
-        if not after_video or (pending.get('script_id')==p['script_id'] and sid in (pending.get('segment_ids') or [])
-                               and (pending.get('segment_versions') or {}).get(sid)==targets[sid]):
+        versions = pending.get('segment_versions') or {}
+        if pending.get('script_id') == p['script_id'] and any(
+                sid in targets and versions.get(sid) == targets[sid]
+                for sid in pending.get('segment_ids') or ()):
             return True
     fingerprint = store.production_fingerprint(db)
     if (previous.get('action')=='continue_ready' and previous.get('fingerprint')==fingerprint
             and previous.get('segment_ids')==ids):
         return True
-    store.event(db,'local_continuation',dict(project_id=p['id'],script_id=p['script_id'],job_id=job['id'],
+    store.event(db,'local_continuation',dict(project_id=p['id'],script_id=p['script_id'],job_id=job_id,
                 attempt=1,fingerprint=fingerprint,reason='仅继续未阻断段落',segment_ids=ids,
                 segment_versions=targets,action='continue_ready'),'pending')
     return True
@@ -170,7 +176,8 @@ def preview_key(store,db,p):
 
 
 def preview_needed(store,db,p,action):
-    if policy(db):return False
+    from .segment_control import any_paused
+    if policy(db) or any_paused(db):return False
     if action=='assembly_preview':
         # Older result events may still be waiting for their version check.
         # Only the current timeline can invalidate this local edit.
@@ -248,7 +255,7 @@ def _block_segment(store,db,path,p,job,decision,previous):
             AND state='pending' AND json_valid(payload) AND json_extract(payload,'$.script_id')=?
             AND json_extract(payload,'$.action')='blocked_segments'""",(p['script_id'],)).fetchone():
         return
-    ids=[r[0] for r in db.execute("SELECT id FROM segments WHERE status='blocked' ORDER BY position")]
+    ids=[r[0] for r in db.execute("SELECT id FROM segments WHERE paused=0 AND status='blocked' ORDER BY position")]
     store.event(db,'coordination_required',dict(project_id=p['id'],script_id=p['script_id'],
                 job_id=job['id'],action='blocked_segments',segment_ids=ids,reason=reason),'pending')
 
@@ -388,6 +395,15 @@ def _defer_disconnect(store,db,p,jid,data,attempt,kind,suffix=''):
     db.execute("UPDATE events SET next_attempt=? WHERE id=?",(time.time()+delay,key))
     db.execute("UPDATE jobs SET detail=? WHERE id=?",
                (f'Codex 网络连接中断，已安排 {delay} 秒后恢复未完成部分（{attempt+1}/{len(DISCONNECT_DELAYS)}）',jid))
+    wake_open_work(store,db,p,data)
+
+
+def wake_open_work(store, db, p, previous):
+    """A returned or deferred claim may now belong entirely to a held segment."""
+    from .segment_control import any_paused, resume_if_needed
+    if (not p['paused'] and any_paused(db) and not previous.get('review_stop')
+            and previous.get('action') not in ('frame_cut_repair','review_edit')):
+        resume_if_needed(store,db,p,'段落制作范围变更')
 
 
 def on_exit(store, db, path, job, state, decision, progress, stop, recoverable_exit, detail):
@@ -406,7 +422,15 @@ def on_exit(store, db, path, job, state, decision, progress, stop, recoverable_e
                     'recorded','disconnect-'+job['id'])
     if p['legacy'] or p['paused'] or job['script_id']!=p['script_id']:
         return
+    from .segment_control import all_paused, any_paused, paused
+    if all_paused(db) and not disconnected:
+        return
     previous = _origin(db,job)
+    if decision and decision.get('segment_id') and paused(db, decision['segment_id']):
+        # The worker's receipt is retained. A pause is not evidence of a broken shot.
+        if not previous.get('review_stop') and previous.get('action') not in ('frame_cut_repair','review_edit'):
+            _queue_ready(store,db,p,job,dict(outcome='done'),previous)
+        return
     if not single:
         from .stage_handoff import handoff_advanced
         if handoff_advanced(store,db,path,p,job,previous,decision,disconnected=disconnected):return
@@ -453,14 +477,26 @@ def on_exit(store, db, path, job, state, decision, progress, stop, recoverable_e
                 and previous.get('action') in ('video_result','review_download') and previous.get('video_job_id')
                 and _queue_ready(store,db,p,job,decision,previous,after_video=previous['video_job_id'])):
             return
+        if (not single and decision['outcome']=='done' and decision.get('segment_id') and any_paused(db)
+                and db.execute("SELECT 1 FROM segments WHERE id=? AND stage IN ('剪辑','完成')",
+                               (decision['segment_id'],)).fetchone()):
+            # The previous continue_ready scope has finished. Use the current
+            # production range, leaving any held neighbours at the paper cut.
+            _queue_ready(store,db,p,job,decision,previous)
+            return
     _general(store,db,job,p,path,previous,state,recoverable_exit,detail)
 
 
 def _general(store,db,job,p,path,previous,state,recoverable_exit,detail):
-    from .store import LOCAL_PENDING_WHERE,now
+    from .local_claim import next_event
+    from .segment_control import any_paused
+    from .store import now
     project_id,job_id=p['id'],job['id']
     stale_ids=previous.get('segment_ids') if previous.get('reason')=='分镜需复审' else None
     stale_work=bool(stale_ids and store.actionable_stale_storyboards(db,path,p,set(stale_ids)))
+    partial = any_paused(db)
+    if partial and not stale_work and not store.has_segment_work(db):
+        return  # Never start a new worker just to export an incomplete timeline.
     if state == 'failed' and not recoverable_exit:
         store.event(db, 'coordination_required', {'project_id':project_id,'script_id':job['script_id'],'job_id':job_id,
             'reason':str(detail or 'Codex 任务失败，需核对')[:500]}, 'pending')
@@ -470,7 +506,7 @@ def _general(store,db,job,p,path,previous,state,recoverable_exit,detail):
         price_wait=store.has_price_or_budget_wait(db)
         other_work=store.has_segment_work(db) or stale_work
         blocked_preview=store.needs_blocked_preview(db,p['script_id'])
-        preview_work=bool(((waiting or unknown) and store.needs_waiting_video_preview(db,p['script_id'])) or blocked_preview)
+        preview_work=not partial and bool(((waiting or unknown) and store.needs_waiting_video_preview(db,p['script_id'])) or blocked_preview)
         if unknown:
             alert_id='video-unknown-'+str(job['script_id'])
             if not db.execute('SELECT 1 FROM events WHERE id=?',(alert_id,)).fetchone():
@@ -489,7 +525,7 @@ def _general(store,db,job,p,path,previous,state,recoverable_exit,detail):
             fingerprint=store.production_fingerprint(db)
             attempt=previous.get('attempt',0)+1 if previous.get('fingerprint')==fingerprint else 1
             if attempt<=2:
-                pending=db.execute(f"SELECT id,payload FROM events WHERE {LOCAL_PENDING_WHERE} AND kind='local_continuation' LIMIT 1").fetchone()
+                pending=next_event(db, ready=False, continuations_only=True)
                 if pending and recoverable_exit:
                     payload=json.loads(pending['payload'])
                     payload['failed_job_id']=job_id
@@ -507,11 +543,11 @@ def _general(store,db,job,p,path,previous,state,recoverable_exit,detail):
                 # segments one separate bounded continuation;
                 # never recursively create another such batch.
                 deferred=False
-                blocked=db.execute("SELECT 1 FROM segments WHERE status='blocked' LIMIT 1").fetchone()
+                blocked=db.execute("SELECT 1 FROM segments WHERE paused=0 AND status='blocked' LIMIT 1").fetchone()
                 if blocked and previous.get('reason')!='仅继续未阻断段落':
                     eligible=[r['id'] for r in db.execute('SELECT * FROM segments ORDER BY position,id').fetchall()
                               if store.can_continue_segment(db,r)]
-                    existing=db.execute(f"SELECT 1 FROM events WHERE {LOCAL_PENDING_WHERE} AND kind='local_continuation' LIMIT 1").fetchone()
+                    existing=next_event(db, ready=False, continuations_only=True)
                     if eligible and not existing:
                         store.event(db,'local_continuation',{'project_id':project_id,'script_id':job['script_id'],
                             'fingerprint':fingerprint,'attempt':1,'reason':'仅继续未阻断段落','segment_ids':eligible},'pending')

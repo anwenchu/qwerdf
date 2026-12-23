@@ -56,7 +56,7 @@ function segmentJobs(p,seg){
  });
 }
 function segmentStatus(p,seg,jobs=segmentJobs(p,seg)){
- const parts=[];
+ const parts=seg.paused?['本段已暂停']:[];
  if(seg.storyboard_review_stale)parts.push(seg.storyboard_review_reason||'分镜待复审');
  else if(p.legacy||seg.status==='blocked'||seg.status==='待检查')parts.push(statusLabel(seg.status));
  if(seg.frame_readiness_issue)parts.push(seg.frame_readiness_issue);
@@ -64,18 +64,18 @@ function segmentStatus(p,seg,jobs=segmentJobs(p,seg)){
   if(event.kind!=='rollback_requested'||event.state!=='pending')return false;
   try{const x=JSON.parse(event.payload);return x.segment_id===seg.id&&x.version===seg.version}catch{return false}
  });
- if(rollbackPending)parts.push('已回退到'+seg.stage+'，等待'+(rollbackWait(p)||'重新审查'));
+ if(rollbackPending)parts.push('已回退到'+seg.stage+'，等待'+(rollbackWait(p,seg)||'重新审查'));
  const repairQueued=(p.events||[]).some(event=>{
   if(event.kind!=='local_continuation'||event.state!=='pending')return false;
   try{const x=JSON.parse(event.payload||'{}');return x.reason==='阶段审查未通过'&&(x.segment_ids||[]).includes(seg.id)}catch{return false}
  });
- if(repairQueued)parts.push('等待 Codex 修复审查问题');
+ if(repairQueued&&!seg.paused)parts.push('等待 Codex 修复审查问题');
  const targeted=(p.events||[]).find(event=>{
   if(event.kind!=='local_continuation'||!['pending','claimed'].includes(event.state))return false;
   try{const x=JSON.parse(event.payload||'{}');return x.reason==='仅继续未阻断段落'&&x.script_id===p.script_id&&Array.isArray(x.segment_ids)&&x.segment_ids.includes(seg.id)}catch{return false}
  });
  const partialVideoWait=seg.stage==='视频'&&['视频价格待核实，其他工作可继续','视频重做预算不足，其他工作可继续'].includes(seg.issue);
- if(targeted&&(seg.status!=='blocked'||partialVideoWait)&&['剧本','分镜','首帧','视频','剪辑'].includes(seg.stage)){
+ if(!seg.paused&&targeted&&(seg.status!=='blocked'||partialVideoWait)&&['剧本','分镜','首帧','视频','剪辑'].includes(seg.stage)){
   const parent=(p.jobs||[]).find(j=>j.kind==='codex'&&['queued','running','unknown'].includes(j.state)&&
    (j.request_key==='local:'+targeted.id||j.request_key?.startsWith('local:'+targeted.id+':retry:')));
   if(targeted.state==='claimed'&&parent)parts.push(parent.state==='unknown'?'Codex 任务待核实':'Codex 已领取，等待段落进度');
@@ -248,8 +248,8 @@ function rollbackControl(p,s,detail=false){
    ${previous.map(stage=>`<option value="${stage}">${stage}</option>`).join('')}
   </select></label>`;
 }
-function rollbackWait(p){
- return [p.state==='讨论'?'采纳剧本':'',p.paused?'继续项目':'',p.automation_enabled===false?'开启自动制作':''].filter(Boolean).join('、');
+function rollbackWait(p,s){
+ return [s?.paused?'继续本段':'',p.state==='讨论'?'采纳剧本':'',p.paused?'继续项目':'',p.automation_enabled===false?'开启自动制作':''].filter(Boolean).join('、');
 }
 function chooseRollback(event){
  const select=event.target,target=select.value;
@@ -312,6 +312,157 @@ function durationPlanHTML(p){
   </div>
  </details>`;
 }
+// Clip selection is local to this project. Pausing a segment never changes its editorial state.
+const cutSelection=new Map();
+function segmentTools(p,s){
+ return !p.legacy&&!p.single_run&&Number.isInteger(p.version)&&s&&[0,1,false,true].includes(s.paused);
+}
+function selectedForCut(p){
+ const valid=p.segments.filter(s=>s.cut_ready&&cutSelection.has(s.id)&&cutSelection.get(s.id)===s.version);
+ const ids=new Set(valid.map(s=>s.id));
+ for(const id of cutSelection.keys())if(!ids.has(id))cutSelection.delete(id);
+ return valid.sort((a,b)=>a.position-b.position);
+}
+function segmentControls(p,s){
+ if(!segmentTools(p,s))return '';
+ const label=s.paused?'继续本段':'暂停本段';
+ const reason=s.cut_ready?'按片序合成勾选段落':s.cut_reason||'待本段视频齐备';
+ return `<div class="segment-controls">
+   <button type="button" data-toggle-segment="${e(s.id)}" aria-label="${label}，第 ${e(s.position)} 段">
+    ${icon(s.paused?'play':'pause',14)} ${label}</button>
+   <label title="${e(reason)}"><input type="checkbox" data-cut-segment="${e(s.id)}"
+    aria-label="第 ${e(s.position)} 段加入剪片${s.cut_ready?'':'，'+e(reason)}"
+    ${s.cut_ready?(cutSelection.get(s.id)===s.version?'checked':''):'disabled'}>加入剪片</label>
+ </div>`;
+}
+function segmentScopeHTML(p){
+ if(!segmentTools(p,p.segments[0]))return '';
+ const active=p.segments.filter(s=>!s.paused),paused=p.segments.length-active.length;
+ if(!paused)return '';
+ const label=!active.length?'全部段落已暂停':active.length<=12?'允许制作第 '+active.map(s=>s.position).join('、')+' 段':
+  '允许制作 '+active.length+' / '+p.segments.length+' 段';
+ const wait=p.paused||p.state==='讨论'?rollbackWait(p):'';
+ return `<div class="segment-scope"><b>${e(label)}</b>　${paused} 段暂停，整片合剪暂缓。
+  ${active.length&&wait?'开始制作还需'+e(wait)+'。':''}已提交的视频可能继续生成。</div>`;
+}
+function cutBarContent(p){
+ const selected=selectedForCut(p);
+ return `<span>${selected.length?'已选第 '+e(selected.map(s=>s.position).join('、'))+' 段':'勾选视频齐备的段落，按片序剪片'}</span>
+  ${selected.length?'<button type="button" class="text-btn" data-clear-cut>清空</button>':''}
+  ${p.segment_cut?'<button type="button" class="text-btn" data-last-cut>最近一次剪片</button>':''}
+  <button type="button" class="button" data-make-cut ${selected.length?'':'disabled'}>${icon('film',15)} 剪片（${selected.length}）</button>`;
+}
+function cutBar(p){
+ return segmentTools(p,p.segments[0])?`<div class="segment-cut-bar">${cutBarContent(p)}</div>`:'';
+}
+function wireSegmentControls(root){
+ root.querySelectorAll('[data-toggle-segment]').forEach(button=>{
+  button.onclick=()=>toggleSegment(button.dataset.toggleSegment);
+ });
+ root.querySelectorAll('[data-cut-segment]').forEach(input=>{
+  input.onchange=()=>{
+   const s=project.segments.find(item=>item.id===input.dataset.cutSegment);
+   if(!s?.cut_ready){input.checked=false;return}
+   if(input.checked)cutSelection.set(s.id,s.version);
+   else cutSelection.delete(s.id);
+   refreshCutBar(project);
+  };
+ });
+}
+function refreshCutBar(p){
+ const bar=view.querySelector('.segment-cut-bar');
+ if(!bar)return;
+ const html=cutBarContent(p);
+ if(bar.dataset.html===html)return;
+ bar.innerHTML=html;bar.dataset.html=html;
+ const clear=bar.querySelector('[data-clear-cut]'),last=bar.querySelector('[data-last-cut]');
+ if(clear)clear.onclick=()=>{
+  cutSelection.clear();
+  view.querySelectorAll('[data-cut-segment]').forEach(input=>input.checked=false);
+  refreshCutBar(project);
+ };
+ if(last)last.onclick=()=>playSegmentCut(project.segment_cut);
+ bar.querySelector('[data-make-cut]').onclick=()=>makeSegmentCut(project);
+}
+function playSegmentCut(cut){
+ if(!cut?.url?.startsWith('/api/projects/'+encodeURIComponent(project.id)+'/'))return toast('剪片地址无效，请刷新项目');
+ pauseOtherMedia();
+ showModal(`<div class="panel-title"><h2>最近一次剪片</h2>
+  <button type="button" class="square" aria-label="关闭" data-cancel>${icon('close')}</button></div>
+  <p>第 ${e(cut.segments.join('、'))} 段 · ${e(cutSeconds(cut.duration))} 秒 · 仅供试看，未替换整片预览</p>
+  <video class="quick-preview" controls playsinline src="${e(cut.url)}"></video>
+  <div class="modal-actions"><button class="button secondary" data-dismiss type="button">关闭</button>
+   <a class="button" href="${e(cut.url)}" download="${e(cut.filename)}">${icon('download',15)} 下载剪片</a></div>`);
+ const player=modalBody.querySelector('video');
+ modal.addEventListener('close',()=>player?.pause(),{once:true});
+}
+function makeSegmentCut(p){
+ const selected=selectedForCut(p),epoch=navigationEpoch;
+ if(!selected.length||!segmentTools(p,selected[0]))return;
+ const ids=selected.map(s=>s.id);
+ showModal(`<h2>剪成一个视频</h2>
+  <p>按片序合成第 ${e(selected.map(s=>s.position).join('、'))} 段，共 ${ids.length} 段。</p>
+  <p class="muted">只在本地剪辑已有视频。不会生成素材、改变暂停状态或替换整片预览。</p>
+  <div class="modal-actions"><button type="button" class="button secondary" data-cancel>取消</button>
+   <button type="button" class="button" data-submit>开始剪片</button></div>`,async()=>{
+  if(epoch!==navigationEpoch||project?.id!==p.id)return;
+  const button=modalBody.querySelector('[data-submit]');
+  button.textContent='本地剪辑中…';
+  let cut;
+  try{cut=await api(`/api/projects/${encodeURIComponent(p.id)}/segment-cut`,{segment_ids:ids,version:p.version})}
+  finally{button.textContent='开始剪片'}
+  if(epoch!==navigationEpoch||project?.id!==p.id)return;
+  project.segment_cut=cut;
+  refreshCutBar(project);
+  if(!modal.open||modalBody.querySelector('[data-submit]')!==button)return;
+  playSegmentCut(cut);return false;
+ });
+}
+async function toggleSegment(id){
+ const p=project,epoch=navigationEpoch,s=p.segments.find(item=>item.id===id);
+ if(!segmentTools(p,s)||busy)return;
+ const resume=!!s.paused,action=resume?'resume':'pause';
+ async function save(){
+  if(epoch!==navigationEpoch||project?.id!==p.id||busy)return;
+  busy=true;
+  const switches=view.querySelectorAll('[data-toggle-segment]');
+  switches.forEach(b=>b.disabled=true);
+  try{
+   const url='/api/projects/'+encodeURIComponent(p.id);
+   await api(url+'/segment-control',{action,segment_id:id,version:p.version});
+   const snapshot=await api(url).catch(()=>{throw Error('段落状态已保存，页面更新失败，请刷新查看')});
+   if(epoch!==navigationEpoch||project?.id!==p.id)return;
+   appliedRefreshSequence=++refreshSequence;
+   project=snapshot;
+   if(segment){
+    const root=view.querySelector('.sd-page');
+    openSegment(segment.id,root?.dataset.selected,root?.dataset.tab);
+   }else{
+    // Keep the same row under the pointer when the first pause adds the scope summary.
+    const control=()=>Array.from(view.querySelectorAll('[data-toggle-segment]')).find(b=>b.dataset.toggleSegment===id);
+    const top=control()?.getBoundingClientRect().top;
+    renderProject();
+    const updated=control();
+    if(updated&&top!=null){
+     updated.focus({preventScroll:true});
+     globalThis.scrollBy?.(0,updated.getBoundingClientRect().top-top);
+    }
+   }
+   const wait=rollbackWait(snapshot);
+   const pending=p.jobs.some(j=>j.segment_id===id&&['video','video_retake'].includes(j.kind)&&
+    ['submitting','submitted','running','unknown'].includes(j.state));
+   toast(`第 ${s.position} 段`+(resume?'已恢复'+(wait?'，还需'+wait:''):'已暂停'+(pending?'，已提交的视频可能继续生成并计费':'')));
+  }finally{busy=false;switches.forEach(b=>b.disabled=false)}
+ }
+ if(resume&&!p.paused&&p.automation_enabled!==false){
+  const plan=segmentDurationPlan(p,s);
+  showModal(`<h2>继续第 ${e(s.position)} 段</h2>
+   <p>${e(s.title)}${plan?' · '+e(planTiming(plan)):''}</p>
+   <p class="issue">自动制作已开启，恢复后可能提交首拍并计费。保留已有素材，不自动重拍。</p>
+   <div class="modal-actions"><button class="button secondary" type="button" data-cancel>取消</button>
+    <button class="button" type="button" data-submit>继续本段</button></div>`,save);
+ }else try{await save()}catch(err){toast(err.message)}
+}
 function segmentCard(p,s,compact=false,counts=segmentCounts(p,s)){
  const {shots,frames,videos,jobs}=counts;
  const plan=segmentDurationPlan(p,s),target=shots.length||plan?.count||0;
@@ -326,7 +477,7 @@ function segmentCard(p,s,compact=false,counts=segmentCounts(p,s)){
  const warningTitle=warn[0]&&(/[a-f0-9]{20}|[\n{]/i.test(warn[0])||warn[0].length>86)
   ?(s.status==='blocked'?'本段受阻，查看原因':affected.length?'本版剪辑中 '+affected.join('、')+' 未通过审查':'查看本段制作问题'):warn[0];
  const control=rollbackControl(p,s);
- return `<article class="segment" draggable="${compact&&!!control}" data-id="${e(s.id)}">
+ return `<article class="segment"${s.paused?' data-paused="true"':''} draggable="${compact&&!!control}" data-id="${e(s.id)}">
   <button type="button" class="segment-open" data-open-segment="${e(s.id)}">
    <span class="segment-index">${number}</span>
    <span class="segment-name"><b>${e(s.title||'第 '+number+' 段')}</b>
@@ -340,8 +491,10 @@ function segmentCard(p,s,compact=false,counts=segmentCounts(p,s)){
   <div class="segment-foot">
    <span>${icon('image',15)} ${p.legacy?'历史首帧':'首帧'} ${e(frames)}/${e(target)}</span>
    <span>${icon('video',16)} ${p.legacy?'历史视频':'视频'} ${e(videos)}/${e(target)}</span>
+   ${segmentControls(p,s)}
    ${control}
    <details><summary>制作明细 ${icon('chevron-down',13)}</summary>
+    ${s.cut_ready===false&&s.cut_reason?`<p>剪片 · ${e(s.cut_reason)}</p>`:''}
     ${plan&&!shots.length?'<p>本段已规划时长，尚未登记原片分镜。</p>':`<p>${e(status)} · 已登记首帧候选 ${currentFrameCandidateCount(p,s)}/${shots.length} · ${s.media?.registered_images!=null?`已登记镜头图 ${e(s.media.registered_images)}/${shots.length} · `:''}已绑定首帧 ${e(frames)}/${shots.length}${s.media?.reviewed_images!=null?` · 已审首帧 ${e(s.media.reviewed_images)}/${shots.length} · ${e(s.media.generation_check)}`:''} · ${p.legacy?'历史视频':'视频'} ${e(videos)}/${shots.length}${historic}</p>`}
    </details>
   </div>
@@ -371,8 +524,10 @@ function chapterGroup(p,segments){
   }
   return segmentCard(p,s,false,counts);
  }).join('');
- const next=segments.find(s=>!['剪辑','完成'].includes(s.stage));
+ const next=segments.find(s=>!s.paused&&!['剪辑','完成'].includes(s.stage));
+ const paused=segments.filter(s=>s.paused).length;
  const status=[
+  paused?badge(paused+' 段暂停','warn'):'',
   blocked?badge(blocked+' 段异常','bad'):'',
   pending?badge(pending+' 段待核','warn'):'',
   active.size?badge([...active].join('、')+'进行中','active'):''
@@ -399,7 +554,7 @@ function segmentBoardHTML(p){
  const multi=hasChapters(p)&&groups.every((group,i)=>group[0].chapter&&
   (!i||groups[i-1][0].chapter<group[0].chapter));
  const chapterCount=p.chapters?.length||(multi?groups.length:0);
- const options=group=>group.map(s=>`<option value="${e(s.id)}">${e(String(s.position).padStart(2,'0'))} · ${e(segmentTime(p,s))} · ${e(s.stage)}${s.status==='blocked'?'受阻':''} · ${e(s.title)}</option>`).join('');
+ const options=group=>group.map(s=>`<option value="${e(s.id)}">${e(String(s.position).padStart(2,'0'))} · ${e(segmentTime(p,s))} · ${e(s.stage)}${s.status==='blocked'?'受阻':''}${s.paused?' · 已暂停':''} · ${e(s.title)}</option>`).join('');
  const jump=!multi&&p.segments.length<3?'':`<label class="segment-jump">定位段落 ${icon('chevron-down',14)}
   <select aria-label="定位段落"><option disabled selected value="">选择段落</option>${multi?groups.map(group=>`<optgroup label="${e(chapterLabel(group[0]))}">${options(group)}</optgroup>`).join(''):options(p.segments)}</select></label>`;
  const head=`<div class="segments-title"><h2>段落进度 <span class="count">${p.segments.length}</span></h2>
@@ -410,6 +565,7 @@ function segmentBoardHTML(p){
   if(p.api_seconds)return head+`<div class="empty">${icon('layers',36)}<b>${p.script_id?'等待导演分镜':'等待剧本定稿'}</b><p>按对白、动作和剪点排好分镜后，这里会显示故事段和预剪时间。</p></div>`;
   return head+`<div class="empty">${icon('layers',36)}<b>${p.script_id?'等待拆分段落':'还没有段落'}</b><p>Codex 拆分段落和镜头后，这里会显示每段的制作进度。</p></div>`;
  }
+ const cut=cutBar(p);
  const old=p.api_seconds&&!plannedShots(p)&&!p.shots.length?'旧版分段尚未绑定镜头，片长待分镜确认。':'';
  const hint=old+(chapterCount>1?`共 ${chapterCount} 章，按全剧段落顺序统一剪辑。`:'')+(reason||(board?'拖动段落到较早的阶段即可回退。后续阶段由系统推进。':''));
  const content=board?`<div class="board">${stages.map(stage=>{
@@ -419,7 +575,7 @@ function segmentBoardHTML(p){
    ${matches.map(s=>segmentCard(p,s,true)).join('')}
   </div>`;
  }).join('')}</div>`:multi?groups.map(group=>chapterGroup(p,group)).join(''):p.segments.map(s=>segmentCard(p,s)).join('');
- return durationPlanHTML(p)+head+(hint?`<p class="segment-hint">${e(hint)}</p>`:'')+content;
+ return segmentScopeHTML(p)+durationPlanHTML(p)+head+cut+(hint?`<p class="segment-hint">${e(hint)}</p>`:'')+content;
 }
 
 function locateSegment(id){
@@ -431,6 +587,8 @@ function locateSegment(id){
  target.scrollIntoView({block:'start',inline:'center'});
 }
 function wireSegmentCards(p){
+ wireSegmentControls(view);
+ refreshCutBar(p);
  const jump=view.querySelector('.segment-jump select');
  if(jump)jump.onchange=()=>{locateSegment(jump.value);jump.selectedIndex=0};
  document.querySelectorAll('[data-play-clip]').forEach(b=>b.onclick=()=>shotClip(p,b.dataset.playClip));
@@ -478,7 +636,7 @@ function rollback(id,target,savedNote='',inFlight=false){
  if(reason){toast(reason);return}
  if(!stages.includes(target)||stages.indexOf(target)>=stages.indexOf(s.stage)){toast('只能回退到之前的阶段');return}
  const active=inFlight||p.jobs.some(j=>j.segment_id===id&&['video','video_retake'].includes(j.kind)&&['submitting','submitted','running','unknown'].includes(j.state));
- const wait=rollbackWait(p);
+ const wait=rollbackWait(p,s);
  showModal(`<h2>回退到${e(target)}</h2>
   <p>第 ${e(s.position)} 段 · ${e(s.title)} · 当前阶段为${e(s.stage)}。</p>
   <p>保留已有素材并重新审查，取消本段尚未提交的视频任务。付费重拍仍需另行确认。</p>

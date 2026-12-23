@@ -24,6 +24,13 @@ def matches(plan, project, segments):
                     for s, group in zip(segments, groups)))
 
 
+def bound(db, project, segments, marker):
+    """Only the current paper edit can supply a partial production timeline."""
+    plan = current(db, project['script_id'])
+    if matches(plan, project, segments) and plan.get('script_sha256') == marker['sha256']:
+        return plan
+
+
 def creative_ready(db, root, script_id):
     """Only a completed handoff for this script may seed the first batch of sources."""
     from .creative_write import digest
@@ -133,6 +140,8 @@ def apply(store, project_id, script_id, plan, replace_version=None):
             if file.is_symlink() or (file.exists() and (not isinstance(items, dict) or items.get(field) != [])):
                 raise Conflict('引擎已有分镜或原片记录，不能整表重排')
         _check_replace(db, project, previous, replace_version)
+        if any(s['paused'] for s in previous):
+            raise Conflict('有单独暂停的段落，不能整表替换预剪')
         if previous:
             store.event(db, 'paper_cut_replaced', {'script_id':script_id, 'segments':previous})
             db.execute('DELETE FROM segments')

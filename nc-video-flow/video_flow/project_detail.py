@@ -49,7 +49,7 @@ def load(store, db, path, include_progress):
     add_impact(store,db,path,p)
     p['jobs'] = [dict(x) for x in db.execute('SELECT * FROM jobs ORDER BY rowid DESC')]
     submission_times={}
-    for row in db.execute("SELECT payload,created FROM events WHERE kind='video_submitting' ORDER BY rowid DESC"):
+    for row in db.execute("SELECT payload,created FROM events WHERE kind='video_submitting' AND state!='superseded' ORDER BY rowid DESC"):
         payload=json.loads(row['payload']);job_id=payload.get('job_id')
         if job_id and job_id not in submission_times:submission_times[job_id]=row['created']
     for job in p['jobs']:
@@ -59,6 +59,8 @@ def load(store, db, path, include_progress):
     from .delivery import attach_bindings
     attach_bindings(db, p['assets'])
     observed = board_read.annotate_media(db, path, p, p['segments'], p['assets'], p['shots'])
+    from .segment_cut import annotate
+    annotate(db, p)
     p['av_review'] = board_read.current_review(db, path, p, p['assets'])
     p['release_review'] = board_read.release_review(db,p,p['assets'],p['av_review'])
     if include_progress:

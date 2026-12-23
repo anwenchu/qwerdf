@@ -275,8 +275,13 @@ def _waiting(db, project, active, held, single):
     if visual:
         where='第 '+str(visual['position'])+' 段' if visual['position'] else '参考图'
         return where+' · 图片观察'+('结果待核实' if visual['state']=='unknown' else '进行中')+' · '+visual['id'][-8:]
+    from .segment_control import all_paused, any_paused
+    if all_paused(db):
+        return '所有段落已暂停，已提交的任务仍会收回'
     if active:
         return ''
+    if any_paused(db) and not db.execute("SELECT 1 FROM segments WHERE paused=0 AND stage NOT IN ('剪辑','完成')").fetchone():
+        return '已选段落制作结束，可勾选剪片。继续其余段落后再合剪全片'
     event = db.execute("""SELECT kind,state,CASE WHEN json_valid(payload) THEN json_extract(payload,'$.dispatch') END AS dispatch FROM events WHERE kind IN
         ('script_confirmed','local_continuation','script_impact_pending','script_sync_pending',
          'rollback_requested','budget_blocked','price_waiting','video_result','preview_failed')
@@ -284,7 +289,7 @@ def _waiting(db, project, active, held, single):
         ORDER BY rowid DESC LIMIT 1""").fetchone()
     if project['state']=='预览完成' and not event:
         return '预览已生成，质量待核对'
-    if not event and db.execute("SELECT 1 FROM segments WHERE status='blocked'").fetchone():
+    if not event and db.execute("SELECT 1 FROM segments WHERE status='blocked' AND paused=0").fetchone():
         return '有段落受阻，请查看卡片中的原因'
     if not project['automation_enabled']:
         return '自动制作未开启'
@@ -352,7 +357,7 @@ def progress(db, path, project, snapshot_warning='', *, observed=None):
     segments = project.get('segments')
     assets = project.get('assets')
     if segments is None or assets is None or observed is None:
-        segments = [dict(r) for r in db.execute("""SELECT id,position,stage,status,version,script_id
+        segments = [dict(r) for r in db.execute("""SELECT id,position,stage,status,version,script_id,paused
                                                FROM segments ORDER BY position,id""")]
         assets = media_rows(db)
         observed = annotate_media(db, path, project, segments, assets, db.execute('SELECT id,segment_id FROM shots'))
@@ -369,7 +374,7 @@ def progress(db, path, project, snapshot_warning='', *, observed=None):
     held, files = _file_state(path, project, observed)
     info['waiting'] = _waiting(db, project, active, held, single)
     info['jobs'] = active
-    info['segments'] = [{k: s[k] for k in ('id','position','stage','status','version','script_id','media')}
+    info['segments'] = [{k: s[k] for k in ('id','position','stage','status','version','script_id','media','paused')}
                         for s in segments]
     info['latest'] = next(({k:a[k] for k in ('id','kind','segment_id','shot_id','created','segment_version')}
                            for a in assets if a.get('usable') or

@@ -22,13 +22,14 @@ def task_scope(project, kind='', details=None):
     ids.add(details.get('segment_id'))
     ids.discard(None)
     segments = sorted(project.get('segments', []), key=lambda s: s.get('position', 0))
-    focus = [i for i, row in enumerate(segments) if row['id'] in ids]
+    focus = [i for i, row in enumerate(segments) if row['id'] in ids and not row.get('paused')]
     target = details.get('segment_id')
     if details.get('action')=='continue_ready' and details.get('segment_ids'):
         target = details['segment_ids'][0]
-    primary = next((s for s in segments if s['id'] == target), None)
+    primary = next((s for s in segments if s['id'] == target and not s.get('paused')), None)
     if primary is None:
-        primary = segments[focus[0]] if focus else next((s for s in segments if s.get('stage') != '完成'), None)
+        from .segment_control import default_target
+        primary = segments[focus[0]] if focus else default_target(segments)
     stage = primary.get('stage', '分镜') if primary else '剧本'
     if project.get('script_impact_pending') or reason == '自主修订后续作':
         stage = '剧本'
@@ -49,7 +50,7 @@ def task_scope(project, kind='', details=None):
         focus.sort(key=lambda i:order.get(segments[i]['id'],len(order)))
     indexes = sorted({k for i in focus[:3] for k in (i-1,i,i+1) if 0 <= k < len(segments)})
     summary = [{k: segments[i].get(k) for k in ('position','id','script_id','version','stage','start','end')}
-               | {k:segments[i][k] for k in ('chapter','chapter_title') if k in segments[i]}
+               | {k:segments[i][k] for k in ('chapter','chapter_title','paused') if k in segments[i]}
                | {'target': i in focus} for i in indexes]
     if details.get('action')=='continue_ready' and primary:
         summary.sort(key=lambda row:row['id']!=primary['id'])
@@ -101,8 +102,16 @@ def _checklist(project, job, stage, target):
         paper = project.get('api_seconds') and not project.get('single_run') and not project.get('shots')
         if project.get('script_impact_pending') or (project.get('segments') and not paper):
             return start + _steps(pid, stage, project.get('api_seconds'))
-        registration = (_paper_instructions(pid,current) if paper else
-                        f'用 `segment {pid} --position <序号> --title <标题> --start <秒> --end <秒> --script-id {current}` 按顺序从 0 连续覆盖全稿。核实每段版本后用 `segment-script {pid} <段落ID> <连续原文文件> --version <段落版本> --script-id <段落剧本ID> --source-start <原文起点>`。保留全部非空内容。跨段拆拍先查 guide 的 --shared-beat。全部登记后只需再取一次制作稿核对 manifest 和 manifest_error。')
+        if paper and project.get('paper_cut'):
+            registration = ('先核对 production_scope.paper_ready、制作稿 sha256、manifest_error 和原文覆盖。'
+                            '直接复用本版已审的纸面分镜、预剪和原片时长计划，不重排、不重复登记。'
+                            '有出入先查明版本和受影响范围，不能照搬旧结论。')
+        elif paper:
+            registration = _paper_instructions(pid, current)
+        else:
+            registration = (f'用 `segment {pid} --position <序号> --title <标题> --start <秒> --end <秒> --script-id {current}` 按顺序从 0 连续覆盖全稿。'
+                            f'核实每段版本后用 `segment-script {pid} <段落ID> <连续原文文件> --version <段落版本> --script-id <段落剧本ID> --source-start <原文起点>`。'
+                            '保留全部非空内容。跨段拆拍先查 guide 的 --shared-beat。全部登记后只需再取一次制作稿核对 manifest 和 manifest_error。')
         return start + creative_instructions(stage,pid) + f"""1. 全稿及分拍取 {read}。用原文 source 和 beats 的 Python 字符范围 source[start:end]，不用正则拆剧本。自动编号不改原文。需要调整切分先查 guide 的 --starts。先核对全稿和本轮创作要求。
 2. {registration}
 3. 先核对 project.json 人物、声线与风格，先拟定必要的 creative-settings（仅 style、characters、story_mode、audio_mode）与 creative（version=1，story、characters、beats）。对真实文本及创作设计做两轮内容检查，在本轮工作目录分别留证，修复阻断后复审。改稿和影响分析先查 guide。
@@ -112,14 +121,26 @@ def _checklist(project, job, stage, target):
     sid, version, script = target['id'], target['version'], target['script_id']
     scope = f'--version {version} --script-id {script}'
     seconds = project.get('api_seconds')
+    incremental = (seconds and project.get('paper_cut') and not project.get('single_run')
+                   and any(s.get('paused') for s in project.get('segments', [])))
+    selected = ' --shots <本段按片序连续的全部引擎镜号>' if incremental else ''
+    diagnostics = (f'运行 quality.py validate <引擎项目目录> --stage director{selected} 和 '
+                   f'quality.py audit-prompts <引擎项目目录>{selected}，逐条处置。其他段未完不能冒充全片通过。')
+    timeline = ('本轮把制作稿结果一次存为工作快照，按段提取所需字段，版本或镜表有变化再读取。'
+                '核对 production_scope、paper_cut 和 duration_plan，按段 ID 查 registered_shots 的已登记序号及镜号，与引擎 shots.json 对照。'
+                '计划不代表已登记，已登记不重复创建。全片结构和相邻交接计划就绪后再登记整段分镜通过，避免新邻镜使审查失效。'
+                '若已通过实际镜号及交接核对，不重写全片结构。缺少时按段用 shots 和 storyboard 各批量补一次，使用对应段的 ID、版本和剧本 ID。'
+                '暂停段仅补结构，characters 使用全片角色 ID，无人镜用空数组。'
+                '精修只做本轮开放目标，逐镜核对原文和两侧真实邻镜，不跨过暂停段接切。'
+                if incremental else '')
     timing = ('按 paper_cut 复核表演，原片可合并连贯动作或拆开长镜。本段所有原片剪入时长之和必须等于本段时间窗，同拍拆镜填连续 beat_part，跨段拆拍按 shared_parts 填 beat_part'
               if seconds else '核对段内实际剪入时长之和（有 edit.in/out 按窗口），同拍拆镜连续填 beat_part 的 index/count')
-    return start + creative_instructions(stage,pid) + f"""1. 当前段原文取 context 的 segment_scripts.get("{sid}")，scripts 可能为空。缺失时核对该段绑定版本，不拿新版替换旧段。全片清单和制作稿用 {read}。核对 manifest_error、该段 required_beats、shared_parts、beat_aliases、review_reason 及两侧交接。跨段、调整顺序、撤回或过期需查 guide。
-2. {_register_shots(pid, sid, version, script, api_seconds=seconds)}
+    return start + creative_instructions(stage,pid) + f"""1. 当前段原文取 context 的 segment_scripts.get("{sid}")，scripts 可能为空。缺失时核对该段绑定版本，不拿新版替换旧段。全片清单和制作稿用 {read}。核对 manifest_error、该段 required_beats、shared_parts、beat_aliases、review_reason 及两侧交接。context.reviews 中分镜 pass 且 binding_current 为真、证据仍适用时复用；内容或相邻交接改变后，复审受影响项和整段。跨段、调整顺序、撤回或过期需查 guide。
+2. {timeline}{_register_shots(pid, sid, version, script, api_seconds=seconds)}
 3. 构思改动前原样保存 shots.json 基准及其 SHA256。新镜先用该基准，不能对尚未写入引擎的新镜请求 storyboard-snapshot。写前逐镜核对 seconds、characters、dialogue 中原句与 at/until、说听关系、动作接切，保留完整台词。{timing}。仅写本段镜号到创作字段的映射。`storyboard {pid} {sid} <分镜文件> {scope} --base-storyboard <基准文件> --expected-sha256 <基准摘要> --note <依据> --request-key <唯一ID>`。新片或元数据不符时加 --metadata <文件>，填 script_sha256（取制作稿 sha256）和 required_beats。严禁直接改引擎。
-4. 逐镜落实 purpose、visual、action、camera、start_state、end_state、prompt 原台词、beat_refs 及 performance、cinema、sound、execution 和对白表演。核对实际写入，做两轮有证据的导演审查。第一轮在原速下按角色试演。读回 context.rehearsal，beats 用原片秒，handles 是剪点外头尾帧，tail_frames 是末个已排动作或对白到切点的帧数，source_spare_frames 是全段计划原片超出目标的帧数。核对谁看见、谁先开口、谁改变主意，重叠或无余量时保护表演和反应。动态档可在首拍前按需增加源片余量，固定档遵守给定长度。不得改变已授权、已提交的请求。读回后运行 quality.py validate <引擎项目目录> --stage director 和 quality.py audit-prompts <引擎项目目录>，逐条处置。其他段未完不能冒充全片通过。
+4. 逐镜落实 purpose、visual、action、camera、start_state、end_state、prompt 原台词、beat_refs 及 performance、cinema、sound、execution 和对白表演。核对实际写入，做两轮有证据的导演审查。第一轮在原速下按角色试演。读回 context.rehearsal，beats 用原片秒，handles 是剪点外头尾帧，tail_frames 是末个已排动作或对白到切点的帧数，source_spare_frames 是全段计划原片超出目标的帧数。核对谁看见、谁先开口、谁改变主意，重叠或无余量时保护表演和反应。动态档可在首拍前按需增加源片余量，固定档遵守给定长度。不得改变已授权、已提交的请求。{'先核对两侧纸面接切，计划就绪后再做下列选段检查。' if incremental else diagnostics}
 5. 核对引擎 shots.json 中的全片真实镜号及顺序，稳定后才配置制作计划。仅在看板登记镜号还不够。brief 含 format、audience、promise、dramatic_engine、review_route、非空列表 must_have 和 forbidden，有产品操作才列 product_shots。handoffs 按相邻镜对填 from、to、type、time_space、character_eyeline、action_props、visual_bridge、sound_bridge、orientation_cue。type 只能用 continuous、time_jump、location_change、parallel、flashback、montage。`production-plan {pid} <计划文件> --script-id {current} --expected-board-sha256 <当前分镜摘要> --request-key <唯一ID>`。有效计划不重写。
-6. 计划写入后重跑 audit-prompts，第二轮把实际请求按片序连读，核对每一对交接的动作阶段、注意力落点与声音。发现问题修正文后重审。在最终计划上用 quality.py binding <引擎项目目录> --stage script 取绑定。核对真实创作报告和当前有效通过记录。无有效记录时对照全稿和 brief 完成复审，用 `engine-review {pid} --script-id {current} --stage script --report <报告文件> --note <依据> --request-key <唯一ID>` 登记一次。绑定失效必须复审。仅全片导演审完后才同法以 director 登记全片结论。证据覆盖全部节拍或镜号，不能以局部代替全片。
+6. {'核实计划后' + diagnostics if incremental else '计划写入后重跑 audit-prompts。'}第二轮把实际请求按片序连读，核对每一对交接的动作阶段、注意力落点与声音。发现问题修正文后重审。在最终计划上用 quality.py binding <引擎项目目录> --stage script 取绑定。核对真实创作报告和当前有效通过记录。无有效记录时对照全稿和 brief 完成复审，用 `engine-review {pid} --script-id {current} --stage script --report <报告文件> --note <依据> --request-key <唯一ID>` 登记一次。绑定失效必须复审。仅全片导演审完后才同法以 director 登记全片结论。证据覆盖全部节拍或镜号，不能以局部代替全片。
 7. 逐镜 `review {pid} {sid} --stage 分镜 {scope} --shot <镜头ID> --verdict <结论> --evidence <证据> --job-id {job['id']}`，再去掉 --shot 审整段和相邻接切。仅实际通过并满足条件才 `advance {pid} {sid} --stage 首帧 --version {version} --job-id {job['id']}`。核实回执。"""
 
 
@@ -184,7 +205,7 @@ def _guide(project_id, stage, api_seconds):
 也可用 `python3 -m video_flow.cli storyboard-snapshot {project_id} <段落ID> --version <版本> --script-id <剧本ID> > <快照文件>` 取得服务核对的分镜基准，再将上述命令中的 `--expected-sha256` 和 `--base-storyboard` 替换为 `--snapshot <快照文件>`；快照必须在构思修改之前获取，不能把别的段落或版本的快照用于当前写入。快照不授权并行修改共享文件，所有写入仍须经服务。
 核对完整剧本后如需更新 shots.json 的剧本摘要或 required_beats，可将 `script_sha256` 和 `required_beats` 写入单独 JSON 文件并给 storyboard 命令增加 `--metadata <文件>`；服务会核对当前项目制作稿的实际 SHA256 和 B 编号顺序。未受影响段落可能仍绑定旧版剧本：命令的 `--script-id` 使用该段状态中的 script_id，元数据使用已同步的当前项目剧本；不能把两者混为一谈。元数据绑定不代表分镜或创作审查通过，仍须记录真实 review。
 正式自动制作进入首帧前，先完成当前剧本的创作交接，并为该段每镜填写有实际内容的 purpose、visual、action、camera、start_state、end_state、prompt 和 beat_refs。创作节拍、分镜元数据必须与当前剧本一致；每镜 beat_refs 必须引用当前剧本中的节拍且不能重复。逐镜完成分镜 review 后，再复核整个段落及相邻交接并记录整段 review。不得用占位文字冒充设计；其他段未完成不影响本段检查。字段齐全只是基本条件，不代替专业 review 或引擎完整校验。
-如启用引擎 enterprise-v1，还要按引擎 quality.py 的要求，为每个人物设计 performance，为镜头填写 cinema、sound、execution，按实际对白补充表演字段。通过 storyboard CLI 保存结构字段和实际发送的 prompt 正文，正文须包含原台词。不要复制契约后缀或直接覆盖 shots.json。重新读取后运行引擎 quality.py validate --stage director；其他段未完成导致全剧校验失败时，仅记录实际范围并继续处理其他段，不能声称整个项目通过。修改分镜后重新完成逐镜和整段 review。
+如启用引擎 enterprise-v1，还要按引擎 quality.py 的要求，为每个人物设计 performance，为镜头填写 cinema、sound、execution，按实际对白补充表演字段。通过 storyboard CLI 保存结构字段和实际发送的 prompt 正文，正文须包含原台词。不要复制契约后缀或直接覆盖 shots.json。重新读取后运行引擎 quality.py validate <引擎项目目录> --stage director。增量模式下先核实全片交接计划，这条命令和 audit-prompts 均加 --shots <本段按片序连续的全部引擎镜号>，两侧真实接切仍须审查。其他段未完成导致全剧校验失败时，仅记录实际范围并继续处理其他段，不能声称整个项目通过。修改分镜后重新完成逐镜和整段 review。
 引擎也需要自己的版本绑定审查：实际检查完整剧本或全片导演方案后，用引擎 `quality.py binding <引擎目录> --stage script|director` 只读取得绑定值，按照 quality.py 的检查项制作真实 report JSON（包含 stage、binding、verdict、reviewer=codex、summary、逐项 checks 及 findings），再通过 `python3 -m video_flow.cli engine-review {project_id} --script-id <当前正式剧本ID> --stage script|director --report <报告文件> --note <具体核对依据> --request-key <唯一请求ID>` 提交；竖线代表二选一。只有真正检查后且无阻断才提交 pass，不得编造依据。工作台受管自动模式下，完成制作计划及完整剧本的引擎 script 审查后，各段可按当前逐镜及整段分镜审查、表演声音契约、首帧附图凭据和相邻接切独立推进；受管视频提交时引擎会重新核对当前段，不要求其他段完成导演或首帧。只有实际完成全片导演审查时才记录全片 director；不要伪造全片通过。独立旧模式仍遵循引擎原有全片预审。请求结果不明先查询原事件和引擎记录，不盲目重发。若原事件明确为 not_started，表示引擎进程未启动；先修复启动环境并核对版本，再用同一个 request-key 重试一次。若仍无法启动则记录原因、处理其他可做工作，不得更换编号无限重试。
 引擎首次提交还要求与剧本绑定的制作计划。根据实际全片镜头及邻接关系填写 workflow.py validate_plan 所需的 brief、handoffs 和每对切点的时间空间、人物视线、动作道具、画面及声音衔接，确保镜号和顺序真实；产品操作镜头在 brief.product_shots 中逐项列出。看板不要求样片、风格确认或旧版分批表。在剧本、创作交接和镜头清单稳定后，读取 shots.json 的 SHA256，将 JSON 保存项目内，通过 `python3 -m video_flow.cli production-plan {project_id} <计划文件> --script-id <当前正式剧本ID> --expected-board-sha256 <当前shots.json的SHA256> --request-key <唯一请求ID>` 写入。计划会影响引擎审查绑定，配置后再获取 binding 并重新审查；失败或结果不明先核对原事件和 workflow.json，不直接覆盖或盲目重发。仅当原事件明确为 not_started 时，先修复启动环境并核对版本，再使用原 request-key 重试一次；仍失败则记录原因并处理其他工作，不换编号无限重试。
 状态中 `storyboard_review_stale` 为 true 时，表示本段或相邻交接镜头与已有分镜审查不再一致、记录缺失或分镜不可读取，旧通过记录只作历史。若已进入首帧、视频或剪辑阶段，先回退该段至分镜；有生成中视频需要用户二次确认时，不得自行代替确认，先保留问题并处理其他段落。读取实际引擎分镜，核对相邻动作和切点，修复后对受影响的段落和有旧检查的镜头重新 review，再推进；无法核实时如实记录问题，其他段落可以继续。'''
@@ -257,10 +278,20 @@ def build(project, job, production, engine, *, stage=None, focus=None):
 回退或剧本变更后，旧视频不会自动算作当前版本的结果。如果核对后决定复用，先用 `asset --kind video` 按当前段落版本和剧本 ID 登记原有项目内文件，再记录实际的视频审查；不得编造生成或视听通过。整片预览仍可使用旧版或占位，保留问题说明。
 导出预览后读取其素材记录中的问题：若有拼接时长偏差、段落时间空隙或重叠，比较当前分段、镜头实际长度和剪辑清单，修复可在现有素材与授权范围内解决的问题并重新导出；不能解决的保留具体原因。当前引擎按镜头顺序串接，时间重叠不会自动实现叠化；不要声称已实现未制作的转场或视听审查。
 预览命令若提示任务已创建但启动失败或结果不明，先用返回的任务 ID 核对状态；确认仍为 queued 且已修复原因后，使用返回的相同 request-key 重试，不要另建任务。若已运行、已完成或状态不明，先核实原任务，不要盲目重复启动。\n'''
+    if any(s.get('paused') for s in project.get('segments',[])):
+        allowed = [s['position'] for s in project['segments'] if not s.get('paused')]
+        preview_rule = (f'当前仅开放段落序号 {allowed}。以 progress 中的实时 paused 为准。'
+                        '全片统一设定、原文节拍、真实镜序和相邻 handoffs 保持完整。'
+                        'context.production_scope.mode=incremental 时，复用已核实的预剪、创作交接和制作计划，'
+                        '仅补暂停段缺失的镜号、标题、seconds、edit、beat_refs、characters 和必要的 beat_part、start_state、end_state。'
+                        '已有内容不覆盖，不精修暂停段。恢复时只补缺失或失效的工作，变动处连同真实相邻接切复审。'
+                        '暂停段不得登记分镜通过、推进阶段、生成或提交任何素材。'
+                        '接动作依赖暂停段尚缺的实拍前镜时明确报告所缺镜号，继续其他独立镜，不得越界、代拍或放宽审查。'
+                        '开放段视频复审后推进到剪辑即停。存在暂停段时不自动剪整片，不做占位预览，不自行解除暂停。')
     return f'''你是短剧制作负责人。项目目录 {project['path']}，项目 ID {project_id}，正式剧本版本 {job['script_id']}。
 引擎目录 {production}。通过本机项目服务读取当前状态；项目正式剧本可能已更新，但影响分析确认未受影响的段落可保留各自的旧剧本版本。对段落操作必须使用该段当前 script_id 和 version，不得仅因它们不同于项目正式剧本就跳过或重做；共享剧本和创作元数据使用当前项目正式剧本。在 {ROOT} 运行 `python3 -m video_flow.cli {context_command}` 并使用该 CLI 记录段落、镜头、review、素材和阶段。使用本次启动指令中的运行范围和交接协议。
 先读取 {engine}/skills/nc-drama/SKILL.md 和其中的自动制作模式规则；执行对应专业工作前读取 {engine}/skills/nc-drama-script/SKILL.md（剧本）、{engine}/skills/nc-drama-director/SKILL.md（分镜）、{engine}/skills/nc-drama-art/SKILL.md（美术）、{engine}/skills/nc-drama-review/SKILL.md（审查）或 {engine}/skills/nc-drama-post/SKILL.md（剪辑及声音）。遵循已确认的自动模式约定、用户需求与项目状态；每阶段应真实检查对应产物，不以读取规范代替 review。
-每次开始新的图片生成、引擎写入、视频请求或下一段制作前先用 progress 核实项目状态；若 `automation_enabled` 为 false、项目暂停、进入讨论或版本改变，停止启动新工作，只登记已经完成的结果并退出。服务端会阻止关闭时的新视频提交，但不能强制撤回已经开始的图片生成或请求。
+每次开始新的图片生成、引擎写入、视频请求或下一段制作前先用 progress 核实项目及对应段落状态。若 `automation_enabled` 为 false、项目暂停、进入讨论或版本改变，停止启动新工作，只登记已经完成的结果并退出。某段 paused 为真时停止该段新素材和阶段推进，有暂停段时不得自动导出全片。已经开始的请求不能撤回。
 {preview_rule}
 分镜先设计接切。逐对记录上镜最后动作与下镜第一动作、视线与站位、左右手及道具朝向、前后光源和空间锚点。连续动作只发生一次，时间或地点跳转要有可见依据。每句明确原话、说者和听者、画内或同场画外、反应留白。不要用固定镜长硬切台词，不要把说话者与听者的嘴部要求写反。
 为了让看板实时显示你在处理的段落，开始某段分镜、美术或审查前，先通过 CLI `job {project_id} --kind director|art|review --segment <段落ID> --segment-version <段落版本> --script-id <该段剧本ID> --request-key progress:{job_id}:<唯一标识>` 创建对应任务（竖线表示三选一，不是字面参数），可按需加 `--shot <镜头ID>`；视频任务同样必须携带段落版本和该段剧本 ID。再用 `job-update {project_id} <任务ID> --state running --detail <简短正在做的事>` 登记开始。实际完成后登记 completed；失败登记 failed 和具体原因；暂停或中断时不要冒充完成。每次新工作使用新的唯一标识，同一次重试复用请求 ID 并先核对状态。状态记录是工作过程，不代替阶段 review。视频及剪辑任务只能走已有专用入口，不能用 job-update 手工标记。

@@ -114,6 +114,38 @@ def _visual_index(db, project, target):
     return [dict(row) for row in rows]
 
 
+def _production_scope(db, p, segments, focus):
+    from .engine import project_engine_dir
+    from . import paper_cut, production_script
+    from .store import Conflict
+    active = [s['position'] for s in segments if not s['paused']]
+    paused = [s['position'] for s in segments if s['paused']]
+    root = project_engine_dir(p)
+    plan = None
+    if p['api_seconds'] and segments and not p['script_impact_pending'] and not p['legacy']:
+        try:
+            _, marker = production_script.verify(db, root, p['script_id'])
+            plan = paper_cut.bound(db, p, segments, marker)
+        except (Conflict, OSError, ValueError):
+            # Keep context available to diagnose a script / sync conflict.
+            pass
+    if plan and focus:
+        from .duration_plan import saved
+        window = {s['id'] for s in focus}
+        p['paper_cut'] = [s for s in plan['segments'] if s['id'] in window]
+        allocation = saved(db, p, segments, plan)
+        if allocation:
+            p['duration_plan'] = [s for s in allocation['segments'] if s['id'] in window]
+    incremental = plan and paused and not p['single_run']
+    return dict(mode='incremental' if incremental else 'full', active_positions=active,
+                paused_positions=paused, target=p['target'],
+                neighbors=[s['id'] for s in focus if s['id'] != p['target']],
+                paper_ready=bool(plan), creative_ready=paper_cut.creative_ready(db, root, p['script_id']),
+                plan_registered=bool(db.execute("""SELECT 1 FROM events WHERE kind='production_plan'
+                    AND state='completed' AND json_extract(payload,'$.script_id')=? LIMIT 1""",
+                    (p['script_id'],)).fetchone()))
+
+
 def read(store, project_id, segment_id=None):
     path = store.path_for(project_id)
     with store.connect(path) as db:
@@ -125,8 +157,9 @@ def read(store, project_id, segment_id=None):
         project_detail.add_impact(store,db,path,p)
         segments = [dict(s) for s in db.execute('SELECT * FROM segments ORDER BY position,id')]
         if not segment_id:
-            segment_id = next((s['id'] for s in segments if s['stage']!='完成' and s['status']!='blocked'),
-                              segments[0]['id'] if segments else None)
+            from .segment_control import default_target
+            target = default_target(segments)
+            segment_id = target['id'] if target else next((s['id'] for s in segments if not s['paused']), None)
         index = next((i for i,s in enumerate(segments) if s['id']==segment_id),None)
         if segment_id and index is None:
             raise FileNotFoundError('当前项目未找到该段落')
@@ -137,16 +170,7 @@ def read(store, project_id, segment_id=None):
             p['segment_versions']={s['id']:s['version'] for s in segments}
             base=(p['script_impact'] or {}).get('base_script')
             p['scripts']=dict(db.execute('SELECT id,content FROM scripts WHERE id IN (?,?)',(base,p['script_id'])))
-        if p['api_seconds'] and focus:
-            from .paper_cut import current, matches
-            plan = current(db, p['script_id'])
-            if matches(plan, p, segments):
-                window = {s['id'] for s in focus}
-                p['paper_cut'] = [s for s in plan['segments'] if s['id'] in window]
-                from .duration_plan import saved
-                allocation = saved(db, p, segments, plan)
-                if allocation:
-                    p['duration_plan'] = [s for s in allocation['segments'] if s['id'] in window]
+        p['production_scope'] = _production_scope(db, p, segments, focus)
         for segment in focus:
             sid=segment['id']
             p['shots'].extend(dict(s) for s in db.execute(
@@ -158,10 +182,18 @@ def read(store, project_id, segment_id=None):
                 from .rehearsal import segment as rehearse
                 p['rehearsal']=rehearse(p,target)
             params=(segment_id,target['script_id'],target['version'])
-            p['reviews']=[dict(r) for r in db.execute("""SELECT id,shot_id,stage,verdict,evidence
+            p['reviews']=[dict(r) for r in db.execute("""SELECT id,shot_id,stage,verdict,evidence,engine_hash
                 FROM reviews WHERE rowid IN (SELECT MAX(rowid) FROM reviews
                 WHERE segment_id=? AND script_id=? AND segment_version=? GROUP BY shot_id,stage)
                 ORDER BY rowid""",params)]
+            for review in p['reviews']:
+                binding = review.pop('engine_hash')
+                if review['stage'] == '分镜' and review['verdict'] == 'pass':
+                    try:
+                        current = store.storyboard_hash(db, path, p, segment_id, review['shot_id'], required=True)
+                        review['binding_current'] = bool(binding and binding == current)
+                    except (ValueError, OSError):
+                        review['binding_current'] = False
             p['assets']=[dict(a) for a in db.execute("""SELECT id,kind,shot_id,state,path,review
                 FROM assets WHERE rowid IN (SELECT MAX(rowid) FROM assets WHERE segment_id=?
                 AND script_id=? AND COALESCE(effective_version,segment_version)=?

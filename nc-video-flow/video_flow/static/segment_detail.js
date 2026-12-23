@@ -48,7 +48,7 @@ function renderVisualObservations(p,s){
  entries.map(x=>`<details class="history-group"><summary>${e(shotName(x.shot_id))} · ${x.candidate?'候选 '+e(x.candidate.candidate_id):'已绑定首帧'} · 段落版本 ${e(x.version)}${x.version!==s.version||x.script_id!==s.script_id?' · 历史版本':''} · ${e(observationContext(x))} · ${e(date(x.created))}</summary>${observationImage(p,x)}${observationCheck(x)}${observationChecks(x)}<p><b>观察</b><br>${e(x.observations.join('\n'))}</p><p><b>无法确定</b><br>${e(x.uncertainties.join('\n')||'未记录')}</p></details>`).join('');
  wireObservationChecks(panel,p);
 }
-function detailSignature(p,s){return JSON.stringify([s.version,s.script_id,s.chapter,s.chapter_title,s.storyboard_review_stale,s.storyboard_review_reason,p.storyboard_content_signature,p.duration_mode,p.api_seconds,segmentDurationPlan(p,s),assetPresenceSignature(p,s.id),p.shots.filter(x=>x.segment_id===s.id),p.events.filter(x=>x.kind==='storyboard_write').map(x=>[x.id,x.state,x.updated])])}
+function detailSignature(p,s){return JSON.stringify([s.version,s.script_id,s.paused,s.chapter,s.chapter_title,s.storyboard_review_stale,s.storyboard_review_reason,p.storyboard_content_signature,p.duration_mode,p.api_seconds,segmentDurationPlan(p,s),assetPresenceSignature(p,s.id),p.shots.filter(x=>x.segment_id===s.id),p.events.filter(x=>x.kind==='storyboard_write').map(x=>[x.id,x.state,x.updated])])}
 function scriptExcerpt(text,title){if(!text)return '';const beat=(title||'').match(/B[0-9]+/);if(!beat)return '';const lines=text.split('\n');const start=lines.findIndex(x=>new RegExp('^#{1,3}\\s*'+beat[0]+'(?:\\s|$)').test(x));if(start<0)return '';let end=lines.findIndex((x,i)=>i>start&&/^#{1,3}\s*B[0-9]+(?:\s|$)/.test(x));return lines.slice(start,end<0?undefined:end).join('\n')}
 function readableDialogue(dialogue,names={}){
  if(!Array.isArray(dialogue))return typeof dialogue==='string'?dialogue:'';
@@ -102,7 +102,7 @@ function assetCard(a,shots,allowRetake=false,visible=false){
 }
 
 function mediaGroups(assets,shots,p,s,visible=true){
- const canRetake=!p.single_run&&!p.legacy&&s.stage==='视频';
+ const canRetake=!s.paused&&!p.single_run&&!p.legacy&&s.stage==='视频';
  const shared=assets.filter(a=>!a.shot_id);
  const gallery=(items,can=false,current=false)=>`<div class="sd-assets">${items.map(a=>assetCard(a,shots,can,visible&&current)).join('')}</div>`;
  const body=shots.map(shot=>{
@@ -131,7 +131,9 @@ function segmentHeaderHTML(p,s){
    <h1>${e(s.title)}</h1>
   </div>
   <div class="sd-status" role="status"><span id="segment-stage">${e(s.stage)} · ${e(segmentStatus(p,s))}</span>
-   <span id="segment-work" ${segmentWork(p,s)?'':'hidden'}>${e(segmentWork(p,s,Infinity))}</span></div>
+   <span id="segment-work" ${segmentWork(p,s)?'':'hidden'}>${e(segmentWork(p,s,Infinity))}</span>
+   <div id="detail-controls">${segmentControls(p,s)}</div></div>
+  ${cutBar(p)}
   <p class="muted" id="rollback-limit" ${rollbackReason(p)?'':'hidden'}>${e(rollbackReason(p))}</p>
   <p class="issue" id="segment-old-work" ${oldVersionWork(p,s)?'':'hidden'}>${e(oldVersionWork(p,s))}</p>
   <details class="sd-issue" id="segment-warning" ${s.issue?'':'hidden'} ${s.status==='blocked'?'open':''}>
@@ -147,7 +149,7 @@ function failedVideoJobsHTML(p,s,shots){
  return `<details class="sd-issue" ${current.length?'open':''}><summary>${current.length?'失败的任务 · '+current.length:'历史失败记录 · '+failed.length}</summary>${failed.map(j=>`<div class="shot">
   <span>${e(shots.find(x=>x.id===j.shot_id)?.engine_id||'镜头')} · ${e(j.detail)}
   ${supersededFailure(p,j)?' · 历史失败，不可直接重试':''}</span>
-  ${p.legacy||supersededFailure(p,j)?'':`<button class="button secondary" data-retry="${e(j.id)}">重试</button>`}</div>`).join('')}</details>`;
+  ${p.legacy||s.paused||supersededFailure(p,j)?'':`<button class="button secondary" data-retry="${e(j.id)}">重试</button>`}</div>`).join('')}</details>`;
 }
 
 function shotReviewHTML(p,shot){
@@ -274,6 +276,14 @@ function refreshSegment(p,id){
  const shots=detailShots(p,s);
  const stage=document.querySelector('#segment-stage'),version=document.querySelector('#segment-version'),issue=document.querySelector('#segment-issue');
  if(stage)stage.textContent=s.stage+' · '+segmentStatus(p,s);
+ const controls=document.querySelector('#detail-controls');
+ refreshCutBar(p);
+ if(controls){
+  const html=segmentControls(p,s);
+  if(controls.dataset.html!==html){
+   controls.innerHTML=html;controls.dataset.html=html;wireSegmentControls(controls);
+  }
+ }
  if(version)version.textContent='版本 '+s.version;
  const warning=document.querySelector('#segment-warning');
  if(warning){
@@ -327,6 +337,8 @@ function refreshSegment(p,id){
 }
 
 function wireSegmentDetails(p,s){
+ wireSegmentControls(view);
+ refreshCutBar(p);
  document.querySelector('#backproj').onclick=()=>returnToProject(p.id);
  const root=document.querySelector('.sd-page');
  document.querySelectorAll('[data-segment-go]').forEach(b=>b.onclick=()=>openSegment(b.dataset.segmentGo));

@@ -353,7 +353,18 @@ def describe(store, project_id, script_id, starts=None, request_key=None):
             scopes, error = manifest(db, project, marker), ''
         except Conflict as exc:
             scopes, error = [], str(exc)
-        from .paper_cut import current, matches
-        plan = current(db, script_id)
+        from .paper_cut import bound
+        from .duration_plan import saved
+        plan = bound(db, project, scopes, marker)
+        allocation = saved(db, project, scopes, plan) if plan else None
+        # A single snapshot tells the planner which proposed slots were actually
+        # registered, including after an interrupted batch. No per-segment reads.
+        registered = {}
+        if plan:
+            for row in db.execute('SELECT segment_id,position,engine_id FROM shots ORDER BY segment_id,position,id'):
+                registered.setdefault(row['segment_id'], []).append(
+                    dict(position=row['position'], engine_id=row['engine_id']))
         return {**marker, 'source':original, 'manifest':scopes, 'manifest_error':error,
-                'paper_cut':plan if matches(plan,project,scopes) else None, 'project_version':project['version']}
+                'registered_shots':registered,
+                'paper_cut':plan, 'duration_plan':allocation and allocation['segments'],
+                'project_version':project['version']}

@@ -11,6 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 from .engine import ENGINE, environment, python_binary, project_engine_dir
 from .worker import redact
+from .segment_control import SegmentPaused, require_active
 
 
 def read_takes(production):
@@ -247,6 +248,9 @@ def submit(store, project_id, job_id):
             raise ValueError('无法核对引擎视频配置') from exc
     from .single_run import policy
     with store.connect(store.path_for(project_id)) as db:
+        target = next((j for j in project['jobs'] if j['id'] == job_id), None)
+        if target and target['state']=='queued':
+            require_active(db,target['segment_id'])
         single_policy=policy(db)
         if single_policy and not store.owns_run(db):
             from .store import Conflict
@@ -254,7 +258,6 @@ def submit(store, project_id, job_id):
     planned = None
     if single_policy:
         from .store import Conflict
-        target = next((j for j in project['jobs'] if j['id'] == job_id), None)
         if not target or target['state'] != 'queued' or target['kind'] != 'video':
             raise Conflict('单次执行不能重试或重复提交')
         shot = next(s for s in project['shots'] if s['id'] == target['shot_id'])
@@ -264,6 +267,8 @@ def submit(store, project_id, job_id):
     single_quote = planned[1] if planned else None
     try:
         job = store.begin_video_submission(project_id, job_id, require_storyboard=True, single_run_quote=single_quote)
+    except SegmentPaused:
+        raise
     except ValueError as exc:
         store.note_queued_video_block(project_id, job_id, str(exc))
         if getattr(exc,'budget_snapshot',None):
@@ -312,6 +317,8 @@ def _submit_claimed(store,project_id,job_id,project,production,job,planned=None)
         if not store.validate_video_handoff(project_id,job_id):
             return
         authorization = authorize(store, project_id, job, body['_managed_request'], current_quote)
+        if authorization is None:
+            return
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError, subprocess.TimeoutExpired) as exc:
         from .store import Conflict
         reason = str(exc) if isinstance(exc, Conflict) or str(exc).startswith('价格待核实') else '视频规格、请求摘要或最新价格无法核对，或最新报价超过预留'
@@ -642,6 +649,7 @@ def retry_plan(store, project_id, job_id):
         if project['legacy'] or project['paused'] or project['state']=='讨论':
             raise Conflict('项目暂停或尚未完成接入核对')
         intent,shot,segment=target(db,job_id)
+        require_active(db,segment['id'])
         problem=store.storyboard_review_problem(db,path,project,segment)
         if problem:
             raise Conflict(problem)

@@ -199,6 +199,7 @@ class ApiSecondsTests(unittest.TestCase):
         self.assertEqual(project['duration_plan']['baseline_seconds'], 20)
         self.assertEqual(project['duration_plan']['total_seconds'], 15)
         self.assertEqual(work_context.read(store,pid,first)['duration_plan'],groups)
+        self.assertEqual(production_script.describe(store,pid,script)['duration_plan'],groups)
         self.assertEqual(json.loads((root/'project.json').read_bytes())['duration_mode'], 'dynamic')
         for key in ('segments','jobs','assets','reviews','shots'):
             self.assertEqual(before[key],project[key])

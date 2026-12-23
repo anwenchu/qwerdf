@@ -104,3 +104,89 @@ vm.runInContext('navigationEpoch++',ctx);
 await dialog.submit();
 assert.deepEqual(calls,[]);
 """)
+
+    def test_segment_switches_are_independent_and_never_resume_the_project(self):
+        self.dashboard(r"""
+Object.assign(p,{version:66,paused:true,automation_enabled:false});
+s.paused=0;
+p.segments.push({...s,id:'t',position:4,paused:1});
+for(const render of [ctx.segmentCard,ctx.segmentHeaderHTML]){
+ const html=render(p,s);
+ assert.match(html,/暂停本段/);
+ assert.match(render(p,p.segments[1]),/继续本段/);
+ assert.doesNotMatch(html,/只制作|全部恢复/);
+ for(const guard of [{legacy:true},{single_run:{}},{version:undefined}])
+  assert.doesNotMatch(render({...p,...guard},s),/data-toggle-segment|data-cut-segment/);
+}
+assert.match(ctx.segmentScopeHTML(p),/允许制作第 3 段[\s\S]*继续项目、开启自动制作/);
+const changes=[];
+ctx.api=async(path,data)=>{
+ if(!data){assert.equal(path,'/api/projects/p'); return p}
+ changes.push([path,JSON.parse(JSON.stringify(data))]);
+ s.paused=data.action==='pause'?1:0;
+ p.version++;
+};
+ctx.renderProject=()=>{};
+await ctx.toggleSegment('s');
+assert.match(ctx.segmentScopeHTML(p),/全部段落已暂停/);
+p.jobs.push({segment_id:s.id,script_id:s.script_id,segment_version:s.version,state:'submitted',kind:'video'});
+assert.match(ctx.segmentStatus(p,s),/本段已暂停.*视频已提交/);
+assert.match(ctx.rollbackWait(p,s),/继续本段、继续项目、开启自动制作/);
+await ctx.toggleSegment('s');
+assert.equal(dialog,undefined);
+assert.deepEqual(changes,[
+ ['/api/projects/p/segment-control',{action:'pause',segment_id:'s',version:66}],
+ ['/api/projects/p/segment-control',{action:'resume',segment_id:'s',version:67}]]);
+assert(p.paused&&!p.automation_enabled&&p.segments[1].paused);
+s.paused=1;p.paused=false;p.automation_enabled=true;
+await ctx.toggleSegment('s');
+assert.equal(changes.length,2);
+assert.match(dialog.html,/首拍并计费/);
+assert.doesNotMatch(dialog.html,/<开场>/);
+await dialog.submit();
+assert.equal(changes.length,3);
+assert.equal(changes[2][1].action,'resume');
+""")
+
+    def test_cut_selection_orders_only_current_ready_segments_and_preserves_paused_work(self):
+        self.dashboard(r"""
+Object.assign(p,{version:66,paused:true,automation_enabled:false});
+Object.assign(s,{paused:1,cut_ready:true});
+const first={...s,id:'a',position:1,paused:0},gap={...s,id:'gap',position:2,cut_ready:false,cut_reason:'缺少<视频>'};
+p.segments=[first,gap,s];
+assert.match(ctx.segmentCard(p,gap),/缺少&lt;视频&gt;/);
+assert.match(ctx.segmentControls(p,gap),/disabled/);
+assert.doesNotMatch(ctx.segmentControls(p,s),/disabled/);
+const check=id=>({dataset:{cutSegment:id},checked:true});
+const one=check('a'),two=check('gap'),three=check('s');
+ctx.wireSegmentControls({querySelectorAll:sel=>sel==='[data-cut-segment]'?[one,two,three]:[]});
+three.onchange();two.onchange();one.onchange();
+assert(!two.checked);
+assert.match(ctx.cutBar(p),/已选第 1、3 段[\s\S]*剪片（2）/);
+assert.match(ctx.segmentBoardHTML(p),/剪片（2）/);
+assert.match(ctx.segmentHeaderHTML(p,s),/剪片（2）/);
+assert.deepEqual(Array.from(ctx.selectedForCut({...p,segments:[...p.segments].reverse()}),s=>s.id),['a','s']);
+vm.runInContext("segmentMode='board'",ctx);
+assert.match(ctx.segmentBoardHTML(p),/data-cut-segment="s"[^>]*checked/);
+const submit=node('submit'),player=node('video');
+node('#modal-body').querySelector=sel=>sel==='video'?player:submit;
+const result={id:'cut',url:'/api/projects/p/segment-cut/cut',filename:'cut.mp4',segments:[1,3],duration:9};
+const save=ctx.api;
+ctx.api=async(...args)=>{await save(...args);return result};
+ctx.makeSegmentCut(p);
+assert.equal(calls.length,0);
+assert.match(dialog.html,/第 1、3 段/);
+await dialog.submit();
+assert.deepEqual(calls,[['/api/projects/p/segment-cut',{segment_ids:['a','s'],version:66}]]);
+assert.match(dialog.html,/最近一次剪片[\s\S]*仅供试看[\s\S]*download="cut.mp4"/);
+assert.equal(p.segment_cut,result);
+assert(p.paused&&s.paused&&!p.automation_enabled&&!first.paused);
+first.version++;
+assert.match(ctx.cutBar(p),/剪片（1）/);
+s.cut_ready=false;
+assert.match(ctx.cutBar(p),/data-make-cut disabled/);
+s.cut_ready=true;
+assert.equal(ctx.selectedForCut(p).length,0);
+ctx.makeSegmentCut(p);
+assert.equal(calls.length,1);
+""")

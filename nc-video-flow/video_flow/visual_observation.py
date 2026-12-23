@@ -914,7 +914,7 @@ def schedule_frame_candidate(store,project_id):
     segments={s['id']:s for s in project['segments']}
     for candidate in project.get('frame_candidates',[]):
         segment=segments.get(candidate.get('segment_id'))
-        if not segment or (segment['stage'],segment['version'],segment['script_id']) != ('首帧',candidate.get('version'),candidate.get('script_id')):continue
+        if not segment or segment.get('paused') or (segment['stage'],segment['version'],segment['script_id']) != ('首帧',candidate.get('version'),candidate.get('script_id')):continue
         selection={'engine_asset_id':candidate['engine_asset_id'],'candidate_id':candidate['candidate_id'],'plan_id':candidate['plan_id']}
         same=[(state,payload) for state,request,payload in requests if request.get('candidate')==selection and
               request.get('segment_id')==segment['id'] and request.get('version')==segment['version'] and request.get('script_id')==segment['script_id']]

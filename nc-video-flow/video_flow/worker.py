@@ -97,11 +97,31 @@ def redaction_environment():
     return values
 
 
+def _return_unstarted(store, project_id, job):
+    """Return the original claim and wake any newly opened work in one transaction."""
+    from .local_claim import claim_allowed
+    from .scheduler import _origin, wake_open_work
+    with store.connect(store.path_for(project_id), True) as db:
+        if not store._return_unstarted_codex(db,job['id'],'启动前项目状态变化，未启动 Codex'):
+            return
+        p = db.execute('SELECT * FROM project').fetchone()
+        if p['paused'] or p['script_id'] != job['script_id'] or claim_allowed(db,job):
+            return
+        wake_open_work(store,db,p,_origin(db,job))
+
+
 def start(store, project_id, job_id):
     project = store.get(project_id)
     job = next(j for j in project['jobs'] if j['id'] == job_id)
     if job['state'] != 'queued':
         raise ValueError('Codex 任务已经启动或结束')
+    if any(segment.get('paused') for segment in project.get('segments', [])):
+        from .local_claim import claim_allowed
+        with store.connect(store.path_for(project_id)) as db:
+            allowed = claim_allowed(db, job)
+        if not allowed:
+            _return_unstarted(store, project_id, job)
+            return
     if os.environ.get('VIDEO_FLOW_ENABLE_AUTOMATION') != '1':
         if not store.return_unstarted_codex(project_id,job_id):
             store.update_job(project_id, job_id, 'failed', detail='自动制作已关闭；未启动 Codex')
@@ -139,7 +159,7 @@ def start(store, project_id, job_id):
     try:
         task = prepare_task(store, project, job, production, engine)
     except VisualInputsChanged:
-        store.return_unstarted_codex(project_id, job_id)
+        _return_unstarted(store, project_id, job)
         return
     except VisualAttachmentUnavailable:
         store.defer_codex_launch(project_id, job_id, '无法读取完整审查附图，未启动 Codex', limit=2)
@@ -164,7 +184,8 @@ def _launch(store, project, job, engine, codex, child_env, task):
         store.update_job(project_id,job_id,'failed',detail='模型配置、临时目录或回执文件不安全，未启动')
         return
     contract={'job_id':job_id,'script_id':job['script_id'],
-              'run_id':run_policy['run_id'] if run_policy else job['script_id'],**runtime}
+              'run_id':run_policy['run_id'] if run_policy else job['script_id'],**runtime,
+              'paused_segments':[s['id'] for s in project.get('segments',[]) if s.get('paused')]}
     prompt = task.prompt + result_prompt(contract,staging,run_policy,project)
     command=[codex,'exec','--json','--skip-git-repo-check',*flags(runtime,paths),
              '-C',str(staging),'--output-schema',str(SCHEMA),'--output-last-message',str(result_file)]
@@ -179,7 +200,7 @@ def _launch(store, project, job, engine, codex, child_env, task):
     try:store.begin_codex_launch(project_id,job_id,contract=contract)
     except Conflict:
         task.cleanup()
-        store.return_unstarted_codex(project_id,job_id)
+        _return_unstarted(store,project_id,job)
         return
     try:
         fd=os.open(spec,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)

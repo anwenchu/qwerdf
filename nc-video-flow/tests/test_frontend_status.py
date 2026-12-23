@@ -6,6 +6,59 @@ from frontend_source import dashboard_source
 
 class SegmentStatusTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'), 'Node.js is needed to execute dashboard code')
+    def test_automation_wait_is_distinct_from_claim_and_active_work(self):
+        script=r"""
+const vm=require('node:vm'),assert=require('node:assert/strict');
+let press,dialog,closed,reads=0,writes=[];
+const local={dataset:{},querySelector:()=>({addEventListener:(event,fn)=>{press=fn}})};
+const modal={open:true,addEventListener:(event,fn)=>{closed=fn}};
+const ctx=vm.createContext({document:{querySelector:id=>id==='.local'?local:id==='#modal'?modal:null}});
+vm.runInContext(require('fs').readFileSync(0,'utf8'),ctx);
+const summary={id:'p',state:'制作中',paused:0};
+const p={...summary,automation_enabled:false,progress:{waiting:'自动制作未开启',jobs:[]},
+ segments:[{paused:0},{paused:1}],jobs:[{kind:'codex',state:'failed'}]};
+vm.runInContext('appConfig={automation_enabled:false}',ctx);
+const before=ctx.homeSignature([summary]);
+assert.equal(ctx.projectLabel(summary),'自动制作已关闭');
+assert.equal(ctx.projectLabel(p),'等待开启自动制作');
+assert.equal(ctx.stateTone(p),'warn');
+assert.match(ctx.automationHint(p),/右上角.*自动制作/);
+assert.doesNotMatch(ctx.automationHint(p),/<button|<input|data-enable-automation/);
+for(const [patch,label] of [
+ [{paused:1},'已暂停'],[{state:'讨论'},'讨论'],[{state:'预览完成'},'待视听核验'],
+ [{segments:[{paused:1}]},'全部段落已暂停'],
+ [{progress:{waiting:'有段落受阻，请查看卡片中的原因'}},'有段落受阻'],
+ [{progress:{jobs:[{state:'unknown'}]}},'任务待核实'],
+ [{progress:{jobs:[{state:'submitted'}]}},'制作中'],
+ [{automation_enabled:true,progress:{waiting:'等待 Codex 续作'}},'等待 Codex 领取'],
+ [{automation_enabled:true,progress:{jobs:[{state:'queued'}]}},'已排队'],
+ [{automation_enabled:true,progress:{jobs:[{state:'running'}]}},'制作中']
+]){
+ const snapshot={...p,...patch};
+ assert.equal(ctx.projectLabel(snapshot),label);
+ assert.equal(ctx.automationHint(snapshot),'');
+}
+ctx.showModal=(html,submit)=>{dialog={html,submit}};
+ctx.toast=()=>{};
+ctx.refreshHomeConfig=()=>{reads++};
+ctx.api=async(path,data)=>{if(data)writes.push([path,data.enabled]);return {automation_enabled:true}};
+(async()=>{
+ ctx.connectionStatus(true);
+ assert.match(local.innerHTML,/自动制作 · 关/);
+ assert.equal((local.innerHTML.match(/id="automation-toggle"/g)||[]).length,1);
+ press();
+ assert.match(dialog.html,/首拍可能自动提交并计费/);
+ assert.deepEqual(writes,[]);
+ await dialog.submit();
+ assert.deepEqual(writes,[['/api/automation',true]]);
+ assert.match(local.innerHTML,/自动制作 · 开/);
+ assert.notEqual(ctx.homeSignature([summary]),before);
+ closed();assert.equal(reads,1);
+})().catch(error=>{console.error(error);process.exitCode=1});
+"""
+        subprocess.run(['node','-e',script],input=dashboard_source(),text=True,check=True)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node.js is needed to execute dashboard code')
     def test_blocked_frame_shows_local_registration_and_current_review_separately(self):
         script=r"""
 process.env.TZ='Asia/Shanghai';

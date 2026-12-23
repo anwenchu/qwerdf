@@ -124,7 +124,8 @@ def attach(store, project, task, focus, *, repair=None):
         return
     if not needs:return
     targets={s['id'] for s in focus if s.get('target')}
-    active={s['id'] for s in project['segments'] if s['stage']=='视频' and s.get('status')!='blocked'}
+    active={s['id'] for s in project['segments']
+            if not s.get('paused') and s['stage']=='视频' and s.get('status')!='blocked'}
     attempted={j['shot_id'] for j in project['jobs'] if j['kind'] in ('video','video_retake')
                and j['state']!='cancelled' and j.get('acceptance')!='not_accepted'
                and not (j['id']==repair and j['state']=='queued')}
@@ -215,7 +216,7 @@ def refresh(store, db, path, project, job, note):
     """Only an explicitly unsent queue entry can be rebound during diagnosis."""
     if (job['kind']!='video' or job['state']!='queued' or job['engine_take'] or job['remote_id']
             or job['acceptance']=='accepted' or db.execute("""SELECT 1 FROM events WHERE id=?
-            OR (kind='video_submitting' AND json_valid(payload) AND json_extract(payload,'$.job_id')=?)""",
+            OR (kind='video_submitting' AND state!='superseded' AND json_valid(payload) AND json_extract(payload,'$.job_id')=?)""",
             ('video-authorization-'+job['id'],job['id'])).fetchone()):
         raise Conflict('不能为可能已提交的视频补接动作凭据')
     if not db.execute("""SELECT 1 FROM segments WHERE id=? AND script_id=? AND version=? AND stage='视频'""",

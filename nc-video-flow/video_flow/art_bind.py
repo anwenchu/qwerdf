@@ -21,6 +21,9 @@ def _context(db,path,segment_id,shot_id,version,script_id,*,allow_paused=False):
     shot=db.execute('SELECT * FROM shots WHERE id=? AND segment_id=?',(shot_id,segment_id)).fetchone()
     if (project['paused'] and not allow_paused) or project['legacy'] or project['state']=='讨论':raise Conflict('项目已暂停或剧本尚在讨论')
     if not segment or segment['version']!=version or segment['script_id']!=script_id:raise Conflict('段落或剧本版本已变化')
+    if not allow_paused:
+        from .segment_control import require_active
+        require_active(db, segment_id)
     if segment['stage']!='首帧':raise Conflict('段落不在首帧阶段')
     if not shot or not shot['engine_id']:raise Conflict('镜头尚未绑定引擎镜号')
     from .store import Store

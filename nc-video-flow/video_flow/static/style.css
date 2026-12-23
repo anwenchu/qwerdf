@@ -520,6 +520,23 @@ dialog::backdrop{background:#07080bd1;backdrop-filter:blur(6px)}
 .segment-foot{border-top:1px solid var(--line);margin-top:16px;padding-top:8px;gap:4px 18px;flex-wrap:wrap;color:var(--muted);font-size:12px;line-height:1.6}
 .segment-foot>span,.segment-foot summary,.segment-rollback{gap:6px;white-space:nowrap;min-height:32px}
 .segment-foot>span:nth-child(2){margin-right:auto}
+.segment-controls,.segment-controls button,.segment-controls label,.segment-cut-bar{display:flex;align-items:center;flex-wrap:wrap}
+.segment-controls{gap:2px 14px}
+.segment-controls button,.segment-controls label{gap:5px;min-height:32px;line-height:1.6;color:var(--muted);white-space:nowrap;cursor:pointer}
+.segment-controls button:hover,.segment-controls label:has(:checked),.segment-controls label:hover,.segment[data-paused] [data-toggle-segment]{color:var(--accent)}
+.segment-controls label:has(:disabled){opacity:.65;color:var(--muted);cursor:help}
+.segment-controls input{width:15px;height:15px;margin:0;accent-color:var(--brand);cursor:inherit}
+.column .segment-controls{flex-basis:100%;gap:0 10px}
+.segment[data-paused] .segment-index{background:var(--raised);color:var(--muted)}
+.segment[data-paused] .segment-state:not(.bad){color:var(--warn)}
+#detail-controls{margin-left:auto}
+.segment-scope{background:#a797ff0d;border:1px solid #a797ff36;border-radius:12px;padding:13px 16px;margin-bottom:16px;color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+.segment-scope b{font-size:14px;color:var(--accent)}
+.segment-cut-bar{justify-content:flex-end;gap:6px 14px;background:var(--bg);margin:6px 0 12px;padding:6px 0;color:var(--muted);font-size:13px}
+.segment-cut-bar>span{flex:1 1 180px;overflow-wrap:anywhere;max-height:60px;overflow:auto}
+.segment-cut-bar .button{min-height:34px;padding:6px 10px}
+.workbench .segment-cut-bar{position:sticky;top:48px;z-index:4}
+.workbench:has(.segment-cut-bar) .segment-open{scroll-margin-top:158px}
 .segment-foot details[open]{flex-basis:100%}
 .segment-foot summary,.segment-rollback{cursor:pointer}
 .segment-rollback{position:relative}
@@ -598,7 +615,9 @@ dialog::backdrop{background:#07080bd1;backdrop-filter:blur(6px)}
  .job-row{padding:14px 1px}
  .job-meta{gap:6px}
  .project-tabs button{min-height:42px}
- .segment-foot summary,.segment-rollback{min-height:40px}
+ .segment-foot summary,.segment-rollback,.segment-controls button,.segment-controls label{min-height:40px}
+ .workbench .segment-cut-bar{top:37px}
+ .segment-cut-bar>span{flex-basis:100%;max-height:40px}
 }
 @media(max-width:370px){
  .segments-title{gap:6px}

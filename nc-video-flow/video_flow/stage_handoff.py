@@ -7,7 +7,7 @@ from .single_run import policy
 
 def _transition(db,project,job,segment_id,source,target):
     segment=db.execute("SELECT * FROM segments WHERE id=? AND stage=?",(segment_id,target)).fetchone()
-    if (not segment or project['paused'] or project['legacy'] or project['state']=='讨论'
+    if (not segment or segment['paused'] or project['paused'] or project['legacy'] or project['state']=='讨论'
             or not project['script_id'] or job['script_id']!=project['script_id']
             or policy(db) or run_control.terminal(db) or run_control.current_handoff(db)):
         return None

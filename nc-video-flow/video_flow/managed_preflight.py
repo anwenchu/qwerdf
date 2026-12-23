@@ -9,6 +9,7 @@ from pathlib import Path
 from .engine import project_engine_dir
 from .production_script import check_frozen_plan, manifest, verify
 from .scoped_preflight import validate as validate_scope
+from .segment_control import require_active
 from .store import Store
 
 
@@ -28,6 +29,7 @@ def validate(root,project,data,job_id,engine_shot):
             segment['stage']!='视频' or segment['version']!=job['segment_version'] or segment['script_id']!=job['script_id'] or
             not shot or shot['segment_id']!=segment['id'] or shot['engine_id']!=engine_shot):
             raise ValueError('视频任务或段落版本已变化')
+        require_active(db,segment['id'])
         if project_engine_dir({**dict(flow),'path':str(db_path.parent)})!=root:raise ValueError('引擎项目不匹配')
         pending=db.execute("SELECT 1 FROM events WHERE (kind IN ('script_impact_pending','script_sync_pending','video_settings_sync_pending') OR (kind='budget_sync_pending' AND ?='video_retake')) AND state='pending' LIMIT 1",(job['kind'],)).fetchone()
         if pending or Store.segment_needs_timeline_sync(db,segment['id']) or Store.pending_storyboard_write(db):

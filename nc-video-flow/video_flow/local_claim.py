@@ -4,7 +4,7 @@ import json
 import time
 
 from . import run_control, scheduler
-from .store import LOCAL_READY_WHERE, Conflict, asset_file_present, now, uid
+from .store import LOCAL_PENDING_WHERE, LOCAL_READY_WHERE, Conflict, asset_file_present, now, uid
 
 
 # Leave rollbacks and provider results first. A failed observation is diagnostic
@@ -12,6 +12,94 @@ from .store import LOCAL_READY_WHERE, Conflict, asset_file_present, now, uid
 LOCAL_READY_ORDER = """CASE WHEN kind!='local_continuation' THEN 0
     WHEN CASE WHEN json_valid(payload) THEN json_extract(payload,'$.reason') END='图片观察失败' THEN 2
     ELSE 1 END,rowid"""
+
+
+def _paused(db):
+    return {r[0] for r in db.execute('SELECT id FROM segments WHERE paused=1')}
+
+
+def _split(db, payload, held):
+    """Separate mixed batches by their durable targets, keeping evidence with its segment."""
+    active, deferred = dict(payload), dict(payload)
+    moved = remaining = False
+    for field in ('segment_ids','observation_ids','asset_ids','job_ids','budget_wait_ids','price_event_ids'):
+        ids = payload.get(field)
+        if not isinstance(ids, list) or not ids:
+            continue
+        if field == 'segment_ids':
+            paused_ids = held
+        else:
+            source = {'asset_ids':'assets', 'job_ids':'jobs'}.get(field, 'events')
+            owner = "CASE WHEN json_valid(payload) THEN json_extract(payload,'$.segment_id') END" if source == 'events' else 'segment_id'
+            rows = db.execute(f"SELECT id,{owner} FROM {source} WHERE id IN (SELECT value FROM json_each(?))",
+                              (json.dumps(ids),))
+            paused_ids = {row[0] for row in rows if row[1] in held}
+        active[field] = [key for key in ids if key not in paused_ids]
+        deferred[field] = [key for key in ids if key in paused_ids]
+        moved |= bool(deferred[field])
+        remaining |= bool(active[field])
+    if not moved:
+        return payload, None
+    if not remaining:
+        return None, payload
+    if 'segment_versions' in payload:
+        for part in (active, deferred):
+            part['segment_versions'] = {sid:v for sid,v in payload['segment_versions'].items()
+                                        if sid in part.get('segment_ids',[])}
+    return active, deferred
+
+
+def _parts(db, event, held):
+    if event['kind'] == 'preview_failed':
+        return None, None
+    try:
+        data = json.loads(event['payload'])
+        reason = data.get('reason') or ''
+        if (data.get('segment_id') in held or (data.get('candidate') or {}).get('segment_id') in held
+                or data.get('preview_asset_id') or reason.startswith('预览') or reason == '旧视频可替换预览占位'
+                or data.get('action') == 'review_edit' or scheduler.preview_action(data)):
+            return None, None
+        if data.get('price_event_id') and not data.get('price_event_ids'):
+            data['price_event_ids'] = [data['price_event_id']]
+        active, deferred = _split(db, data, held)
+        if deferred and data.get('price_event_id'):
+            for part in (active, deferred):
+                if part is not None:
+                    part.pop('price_event_id', None)
+        return active, deferred
+    except (ValueError, TypeError, AttributeError):
+        return {}, None  # Keep the normal corrupt-event diagnostic path.
+
+
+def next_event(db, *, ready=True, continuations_only=False):
+    """Do not consume paused callbacks or let them starve a later eligible event."""
+    where = LOCAL_READY_WHERE if ready else LOCAL_PENDING_WHERE
+    if continuations_only:
+        where += " AND kind='local_continuation'"
+    held = _paused(db)
+    if held and not db.execute("SELECT 1 FROM segments WHERE paused=0 AND stage NOT IN ('剪辑','完成') LIMIT 1").fetchone():
+        return None
+    rows = db.execute(f"SELECT * FROM events WHERE {where} ORDER BY {LOCAL_READY_ORDER}", (time.time(),) if ready else ())
+    return next((row for row in rows if not held or _parts(db, row, held)[0] is not None), None)
+
+
+def claim_allowed(db, job, contract=None):
+    """Recheck under the launch lock, including changes during prompt/attachment preparation."""
+    held = _paused(db)
+    if contract and 'paused_segments' in contract and set(contract['paused_segments']) != held:
+        return False
+    if not held:
+        return True
+    if job['segment_id'] in held or not db.execute('SELECT 1 FROM segments WHERE paused=0 LIMIT 1').fetchone():
+        return False
+    key = job['request_key'] or ''
+    if not key.startswith('local:'):
+        return True
+    event = db.execute('SELECT kind,payload FROM events WHERE id=?',(key[6:].split(':retry:',1)[0],)).fetchone()
+    if not event:
+        return False
+    active, deferred = _parts(db, event, held)
+    return active is not None and deferred is None
 
 
 def claim(store, db, path, project_id):
@@ -29,9 +117,10 @@ def claim(store, db, path, project_id):
         AND EXISTS (SELECT 1 FROM jobs old JOIN jobs newer ON newer.rowid>old.rowid AND newer.shot_id=old.shot_id
             AND newer.segment_version=old.segment_version AND newer.script_id=old.script_id
             AND newer.kind IN ('video','video_retake') AND newer.state!='cancelled'
-            WHERE old.id=CASE WHEN json_valid(events.payload) THEN json_extract(events.payload,'$.job_id') ELSE NULL END)""",(now(),)).rowcount
+            WHERE old.id=CASE WHEN json_valid(events.payload) THEN json_extract(events.payload,'$.job_id') ELSE NULL END
+            AND NOT EXISTS (SELECT 1 FROM segments WHERE id=old.segment_id AND paused=1))""",(now(),)).rowcount
     if outdated:store.touch(db)
-    event = db.execute(f"SELECT * FROM events WHERE {LOCAL_READY_WHERE} ORDER BY {LOCAL_READY_ORDER} LIMIT 1", (time.time(),)).fetchone()
+    event = next_event(db)
     if not event:
         return None
     try:
@@ -52,6 +141,17 @@ def claim(store, db, path, project_id):
         if payload.get('script_id')!=p['script_id']:
             return _supersede(store,db,event)
         if event['kind']=='local_continuation':
+            held = _paused(db)
+            if held:
+                active, deferred = _parts(db, event, held)
+                if active is None:
+                    return None
+                if deferred:
+                    store.event(db,'local_continuation',deferred,'pending')
+                    payload = active
+                    db.execute('UPDATE events SET payload=?,updated=? WHERE id=?',
+                               (json.dumps(payload,ensure_ascii=False),now(),event['id']))
+                    store.touch(db)
             for check in (_media, _storyboard, _segments, _dispatch, _visual, _preview):
                 if not check(store,db,path,p,event,payload):
                     return None
@@ -227,10 +327,11 @@ def _segments(store,db,path,p,event,payload):
             store.touch(db)
             return None
     if payload.get('reason')=='仅继续未阻断段落':
-        from .scheduler import ready_segments
         ids = payload.get('segment_ids',[])
+        ready = []
         if payload.get('action')=='continue_ready':
-            allowed = set(ready_segments(store,db))
+            ready = scheduler.ready_segments(store,db)
+            allowed = set(ready)
             versions=payload.get('segment_versions') or {}
             current={r[0]:r[1] for r in db.execute('SELECT id,version FROM segments')}
             actionable = [sid for sid in ids if sid in allowed and versions.get(sid,current[sid])==current[sid]]
@@ -242,9 +343,13 @@ def _segments(store,db,path,p,event,payload):
                     actionable.append(sid)
         if not actionable:
             db.execute("UPDATE events SET state='superseded',updated=? WHERE id=?",(now(),event['id']))
-            if db.execute("SELECT 1 FROM segments WHERE status='blocked' LIMIT 1").fetchone():
+            if db.execute("SELECT 1 FROM segments WHERE paused=0 AND status='blocked' LIMIT 1").fetchone():
                 store.event(db,'coordination_required',{'project_id':project_id,'script_id':p['script_id'],
                     'reason':'待继续的段落已变化，仍有阻断问题需核对','source_event_id':event['id']},'pending')
+            # A scope change can leave only an obsolete wake-up. Never transfer
+            # its authority to a newer version of the same segment.
+            if ready and _paused(db) and not payload.get('reuse_only') and not next_event(db, ready=False):
+                scheduler._enqueue_targets(store,db,p,payload.get('job_id'),[s for s in ready if s not in ids],{})
             store.touch(db);return None
         if actionable!=payload.get('segment_ids'):
             payload['segment_ids']=actionable
