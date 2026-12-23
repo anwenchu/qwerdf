@@ -1,0 +1,227 @@
+// Project overview, notifications and actions.
+
+function referenceCandidatesHTML(p){
+ const candidates=p.reference_candidates||[];if(!candidates.length)return '';
+ return '<section class="panel"><div class="panel-title"><h2>角色、场景与道具候选</h2></div><p class="muted">候选不代表已接纳或审查通过；旧设定的候选也会保留。</p><div class="media-grid">'+candidates.map(c=>{
+  const url=`/api/projects/${encodeURIComponent(p.id)}/reference-candidates/${encodeURIComponent(c.plan_id)}/${encodeURIComponent(c.candidate_id)}/image`;
+  const kind=({character:'角色',location:'场景',prop:'道具'})[c.kind]||'参考图';
+  const state=referenceCandidateState(p,c);
+  return `<div class="asset"><a href="${e(url)}" target="_blank" rel="noopener"><img loading="lazy" src="${e(url)}" alt="参考图候选" style="max-width:100%;max-height:300px;object-fit:contain"></a><p>${e(kind)} · ${e(c.engine_asset_id)} · ${e(c.candidate_id)}</p><p class="muted">${c.script_id===p.script_id?'当前剧本，设定需核对':'历史剧本'} · ${e(state)}</p></div>`;
+ }).join('')+'</div></section>';
+}
+function referenceCandidateState(p,c){
+ if(c.file_present===false)return '文件缺失，需核对';
+ if(c.file_present===null)return '文件状态待核实';
+ const matches=x=>x?.engine_asset_id===c.engine_asset_id&&x?.candidate_id===c.candidate_id&&x?.plan_id===c.plan_id;
+ const request=(p.visual_requests||[]).find(x=>x.request?.scope==='reference'&&x.request?.script_id===c.script_id&&matches(x.request.candidate));
+ if(request?.state==='running')return '图片观察进行中';
+ if(request?.state==='unknown')return '图片观察结果待核实，不会自动重复';
+ if(request?.state==='failed')return '图片观察失败，等待排查';
+ const issue=(p.events||[]).some(event=>{if(event.kind!=='local_continuation'||event.state!=='pending')return false;try{const x=JSON.parse(event.payload||'{}');return x.reason==='参考图候选无法观察'&&x.script_id===c.script_id&&matches(x.candidate)}catch(_){return false}});
+ if(issue)return '图片候选待排查';
+ const observation=(p.visual_observations||[]).find(x=>x.scope==='reference'&&x.script_id===c.script_id&&matches(x.candidate));
+ if(observation)return observation.context_state==='matched'?'已有观察记录，文件和审查仍需核对':'观察关联的设定已变化或待核实';
+ return c.status==='approved'?'引擎记录已选，接纳与审查仍需核对':'已生成，待审查';
+}
+
+function timelineMismatch(project){
+ if(!project.segments.length)return '';
+ const end=Math.max(...project.segments.map(s=>Number(s.end))),target=Number(project.duration);
+ if(!Number.isFinite(end)||!Number.isFinite(target)||Math.abs(end-target)<=0.05)return '';
+ return `段落时间轴 ${end} 秒，项目目标 ${target} 秒；剪辑范围仍需核对。`;
+}
+
+function isolatedImportConflict(event){
+ if(event.kind!=='art_import'||event.state!=='conflict')return false;
+ try{return JSON.parse(event.payload||'{}').isolation_safe===true}catch{return false}
+}
+
+function boardProgress(p){
+ const status=p.progress;if(!status)return '';
+ const scope=item=>{
+  const row=p.segments.find(s=>s.id===item.segment_id);
+  const shot=p.shots.find(x=>x.id===item.shot_id);
+  return [row?'段落 '+String(row.position).padStart(2,'0'):'',shot?.engine_id].filter(Boolean).join(' · ');
+ };
+ const jobs=status.jobs||[],latest=status.latest;
+ const names={codex:'Codex',director:'Codex 分镜',script:'Codex 剧本',review:'Codex 审查',art:'Codex 美术',edit:'本机剪辑',video:'Grok 视频',video_retake:'Grok 视频重做'};
+ const current=jobs.filter(j=>['running','submitting','submitted','queued'].includes(j.state));
+ const first=current.find(j=>j.segment_id&&j.state!=='queued')||current.find(j=>j.state!=='queued')||current[0];
+ const phase={running:'进行中',submitting:'提交中',submitted:'已提交',queued:'排队中'};
+ const parts=[];
+ if(first)parts.push([scope(first),names[first.kind]||first.kind,phase[first.state]].filter(Boolean).join(' · '));
+ // The newest review and newest registered file can be hours apart.
+ const review=(p.reviews||[]).find(r=>p.segments.some(s=>s.id===r.segment_id&&s.version===r.segment_version&&s.script_id===r.script_id&&s.stage===r.stage));
+ const blocked=p.segments.filter(s=>s.status==='blocked');
+ if(status.waiting&&!status.single_run?.terminal){
+  const media=blocked.length===1&&blocked[0].stage==='首帧'&&blocked[0].media;
+  if(status.waiting==='有段落受阻，请查看卡片中的原因'&&media?.shots&&Number.isInteger(media.passed_images)){
+   parts.push('首帧通过 '+media.passed_images+'/'+media.shots+' · 等待修复');
+  }else parts.push(status.waiting);
+ }
+ if(review){
+  const verdict=({pass:'通过',fail:'未通过',uninspected:'待检查'})[review.verdict]||'已记录';
+  parts.push(['最近审查',scope(review),review.stage+verdict,date(review.created)].filter(Boolean).join(' · '));
+ }
+ if(latest)parts.push(['最近素材登记',scope(latest),({image:'首帧',video:'视频',preview:'整片预览'})[latest.kind]||latest.kind,date(latest.created)].filter(Boolean).join(' · '));
+ const pending=jobs.filter(j=>j.state==='unknown'&&['codex','edit'].includes(j.kind));
+ if(!parts.length&&!pending.length)return '';
+ return '<section class="board-progress" aria-label="本轮进度">'+parts.map(label=>'<span>'+e(label)+'</span>').join('')+
+  pending.map(j=>`<button class="button secondary" type="button" data-reconcile="${e(j.id)}">核对${e(names[j.kind])}退出凭据 · ${e(j.id.slice(-6))}</button>`).join('')+'</section>';
+}
+function wireReconciliation(p){
+ view.querySelectorAll('[data-reconcile]').forEach(button=>button.onclick=async()=>{
+  const epoch=navigationEpoch;
+  button.disabled=true;
+  try{
+   const result=await api('/api/projects/'+encodeURIComponent(p.id)+'/jobs/'+encodeURIComponent(button.dataset.reconcile)+'/reconcile',{});
+   if(epoch!==navigationEpoch||project?.id!==p.id||segment)return;
+   toast(result.reason||result.detail||'已核对原有凭据');
+   await refresh();
+  }catch(error){if(epoch===navigationEpoch)toast(error.message)}
+  finally{button.disabled=false}
+ });
+}
+
+function projectHeaderHTML(p){
+ const reserved=p.jobs.filter(j=>j.kind==='video_retake'&&j.state!=='cancelled').reduce((sum,j)=>sum+Number(j.cost||0),0);
+ return `<div class="page-head">
+  <div>
+  <button class="back" id="back">← 全部项目</button>
+  <p class="eyebrow">PROJECT OVERVIEW</p>
+  <h1>${e(p.name)}</h1>
+  <p class="project-path">
+  <span>项目目录：${e(p.path)}</span> <button type="button" id="copy-path" class="button secondary">复制路径</button></p>
+  <div class="summary">
+  <span class="pill ${p.release_review?.state==='failed'?'review-failed':''}">${e(p.release_review?p.release_review.cut_label+' · '+p.release_review.label:p.state==='预览完成'?'预览已导出 · 待视听核验':p.state)}</span>
+  <span class="pill">
+  ${p.duration} 秒 · ${e(p.aspect)}</span>
+  ${runBudget(p,reserved)}<span class="pill">${e(p.video_model)} · ${e(p.video_resolution)}</span>
+  <span class="muted">更新于 ${e(date(p.updated))}</span>
+  </div>
+  </div>
+  <div>
+  <button id="video-settings" class="button secondary" ${p.single_run?'hidden disabled':''}>视频设置</button> <button id="budget-edit" class="button secondary" ${p.single_run?'hidden disabled':''}>调整重做预算</button> <button id="script" class="button secondary" ${p.legacy?'disabled title="旧项目尚未完成接入核对"':''}>复制剧本讨论指令</button> <button id="pause" class="button secondary" ${p.single_run?.terminal?'hidden disabled':p.legacy?'disabled title="旧项目尚未完成接入核对"':''}>
+  ${p.legacy?'待核对':p.paused?'继续项目':'暂停项目'}</button>
+  </div>
+  </div>`;
+}
+
+function handoffAlertsHTML(p){
+ const rejected=p.events.filter(x=>['script_confirmed','preview_ready','coordination_required','budget_blocked'].includes(x.kind)&&x.state==='delivery_rejected');
+ const uncertain=p.events.filter(x=>x.kind!=='script_confirmed'&&['preview_ready','coordination_required','budget_blocked'].includes(x.kind)&&x.state==='delivery_unknown');
+ return `${p.snapshot_warning?`<div class="issue" style="margin-bottom:20px">${e(p.snapshot_warning)}；请以本页面为准，系统会自动重试更新项目状态文件。</div>`:''}
+  ${rejected.map(event=>`<div class="issue" style="margin-bottom:20px">Bot 通知未接收：${e(activityText(event,p))}。${event.error?.includes('交接事件数据无效')?'请检查项目记录。':`检查配置后可重试。 <button class="button secondary" data-retry-handoff="${e(event.id)}">重新排队</button>`}</div>`).join('')}
+  ${uncertain.map(event=>`<div class="issue" style="margin-bottom:20px">Bot 通知结果不明：${e(activityText(event,p))}；请先核实，不会自动重发。</div>`).join('')}
+  ${p.events.filter(x=>['rollback_requested','video_result','preview_failed','local_continuation'].includes(x.kind)&&x.state==='conflict').map(x=>`<div class="issue" style="margin-bottom:20px">本地续作记录损坏待核对（${e(x.id)}）；保留原记录，其他任务可继续。</div>`).join('')}`;
+}
+
+function syncAlertsHTML(p){
+ return `${p.events.filter(x=>x.kind==='video_settings_sync_pending'&&x.state==='pending').map(x=>`<div class="issue" style="margin-bottom:20px">视频设置等待同步${x.error?'：'+e(x.error):''}；同步前不会提交视频。</div>`).join('')}
+  ${p.events.some(x=>x.kind==='timeline_sync_pending'&&x.state==='pending')?`<div class="issue" style="margin-bottom:20px">段落或镜头已调整，等待 Codex 同步并核对引擎分镜；同步前不会提交受影响段落的新视频，其他段落和临时预览可继续。</div>`:''}
+  ${p.events.some(x=>['storyboard_write','creative_write','art_bind','art_reference','art_ref_select','art_frame_select','art_import'].includes(x.kind)&&['pending','conflict'].includes(x.state)&&!isolatedImportConflict(x))?'<div class="issue" style="margin-bottom:20px">创作、分镜或图片写入结果待核对；当前不能审查、推进或提交新视频。</div>':''}
+  ${p.events.filter(isolatedImportConflict).map(x=>`<div class="issue" style="margin-bottom:20px">图片导入冲突已隔离（${e(x.id)}）；该素材需核对，其他可执行工作可继续。不会重复生成。</div>`).join('')}
+  ${p.events.filter(x=>['production_plan','engine_review'].includes(x.kind)&&['pending','conflict','not_started'].includes(x.state)).map(x=>`<div class="issue" style="margin-bottom:20px">${x.kind==='production_plan'?'制作计划':'引擎审查'}
+  ${x.state==='pending'?'正在写入或结果待核实':x.state==='not_started'?'进程未启动，可修复后使用原请求重试':'写入未完成，需核对'}（${e(x.id)}）${x.error?'：'+e(x.error):''}；${x.state==='not_started'?'请先修复启动环境。':'先检查 Codex 任务和引擎记录，不要重复写入。'}</div>`).join('')}`;
+}
+
+function holdAlertsHTML(p){
+ return `${p.engine_hold?`<div class="issue" style="margin-bottom:20px">引擎停止标记仍生效：${e(p.engine_hold.reason)}。不会因迁移或预算变化自动解除。</div>`:''}
+  ${p.source_conflict?`<div class="issue" style="margin-bottom:20px">${e(p.source_conflict)}；不要依据旧看板索引覆盖原文件，请先核对。</div>`:''}
+  ${p.hold_reconcile?`<div class="issue" style="margin-bottom:20px">停止核对：${p.hold_reconcile.baseline_recorded?'已记录原停止标记基线':'尚未记录原停止标记基线'}；${p.hold_reconcile.release_verified?(p.paused?'解除记录已核对，项目仍需单独继续':'解除记录已核对'):p.engine_hold?'停止标记仍生效':'解除记录尚未核对'}。${p.paused&&p.engine_hold&&!p.hold_reconcile.baseline_recorded&&!p.source_conflict?'<button class="button secondary" id="hold-baseline">记录停止基线</button>':''}
+  ${p.paused&&!p.engine_hold&&p.hold_reconcile.baseline_recorded&&!p.hold_reconcile.release_verified?'<button class="button secondary" id="hold-reconcile">核对解除记录</button>':''}</div>`:''}`;
+}
+
+function projectWarningsHTML(p){
+ const pending=p.events.find(x=>x.kind==='script_confirmed'&&['pending','sending','accepted','delivery_unknown','queued_local'].includes(x.state));
+ const unknownVideo=p.jobs.filter(j=>['video','video_retake'].includes(j.kind)&&j.state==='unknown');
+ const unknownShots=[...new Set(unknownVideo.map(j=>p.shots.find(x=>x.id===j.shot_id)?.engine_id).filter(Boolean))].join('、');
+ return `${!p.legacy&&unknownVideo.length?`<div class="issue" style="margin-bottom:20px">${unknownVideo.length} 个视频任务结果不明${unknownShots?'（'+e(unknownShots)+'）':''}；其中 ${unknownVideo.filter(j=>!j.remote_id).length} 个缺少远端 ID。需先核实，不能重复提交。</div>`:''}
+  ${p.engine_dir==='.'&&p.source_review&&Object.keys(p.source_review).length?`<div class="issue" style="margin-bottom:20px">原项目审查记录（有效性待重新核对）：${p.source_review.error?e(p.source_review.error):[['script','剧本'],['director','导演'],['art','美术'],['preflight','生成前']].filter(([key])=>p.source_review[key]).map(([key,label])=>`${label} ${e(({pass:'记录为通过',fail:'记录为未通过',uninspected:'未检查'}[p.source_review[key]]||'未知'))}`).join('；')}。</div>`:''}
+  ${!p.legacy&&timelineMismatch(p)?`<div class="issue" style="margin-bottom:20px">${e(timelineMismatch(p))}</div>`:''}
+  ${p.legacy?`<div class="issue" style="margin-bottom:20px">旧项目已只读接入并暂停。保留原始素材和审查；${unknownVideo.length} 个视频任务结果不明（${e(unknownShots)||'镜头待核对'}），不能重复提交。视频重做预算 $${e(p.budget)}。${timelineMismatch(p)?' '+e(timelineMismatch(p)):''}</div>`:''}
+  ${p.events.some(x=>x.kind==='script_impact_pending'&&x.state==='pending')?'<div class="issue" style="margin-bottom:20px">新版剧本已确认，等待 Codex 核对受影响段落；已有视频继续完成，新的视频提交暂缓。</div>':''}
+  ${pending&&!p.single_run?.terminal?`<div class="issue" style="margin-bottom:20px">${e(handoffStatus(p,pending))}</div>`:''}
+  ${p.events.filter(x=>x.state==='failed'&&x.launch_attempts>0).map(x=>`<div class="issue" style="margin-bottom:20px">Codex 自动启动未完成：${e(x.error)}。</div>`).join('')}`;
+}
+
+function codexJobsHTML(p,current){
+ const codexJobs=p.jobs.filter(j=>j.kind==='codex').slice(0,10);
+ return `${current?`<section class="panel">
+  <div class="panel-title">
+  <h2>${current.state==='unknown'?'Codex 状态待核实':current.state==='queued'?'Codex 任务排队中':'Codex 正在处理'}</h2>
+  <button id="showlog" class="button secondary">查看运行日志</button>
+  </div>
+  <p class="script">${e(logJobDetail(current)||(current.state==='queued'?'等待启动':'点击查看运行日志，了解本轮进度。'))}</p>
+  <p class="muted">最后更新 ${e(date(current.updated))}</p>
+  </section>`:''}
+  ${codexJobs.length?`<section class="panel">
+  <div class="panel-title">
+  <h2>Codex 任务记录</h2>
+  <span class="muted">最近 ${codexJobs.length} 条</span>
+  </div>${codexJobs.map(j=>`<div class="shot">
+  <span>${e(({queued:'排队中',running:'进行中',unknown:'状态待核实',completed:'已结束',failed:'失败',cancelled:'已取消'}[j.state]||j.state))} · ${e(date(j.updated))}<br>
+  <span class="muted">${e(codexResult(p,j)?.reason||logJobDetail(j)||'查看记录了解本轮进度')}</span></span>
+  <button class="button secondary" data-codex-log="${e(j.id)}">查看记录</button>
+  </div>`).join('')}</section>`:''}`;
+}
+
+function recentActivityHTML(p){
+ return `<section class="panel" style="margin-top:22px">
+  <div class="panel-title">
+  <h2>最近活动</h2>
+  <span class="muted">最近 ${Math.min(p.events.length,5)} 条</span>
+  </div>
+  ${p.events.length?p.events.slice(0,5).map(x=>`<div class="shot">
+  <span>${e(activityText(x,p))}</span>
+  <span class="muted">${e(date(x.updated))}</span>
+  </div>`).join(''):'<p class="muted">暂无活动记录</p>'}</section>`;
+}
+
+function wireProjectActions(p,current){
+ wireReconciliation(p);installCutNavigator(p);installAvReview(p);renderReferenceObservations(p);
+ document.querySelector('#hold-baseline')?.addEventListener('click',async()=>{
+  try{
+   await api(`/api/projects/${p.id}/hold-baseline`,{});toast('基线已记录；项目仍暂停');
+   await openProject(p.id)
+  }catch(err){toast(err.message)}
+ });
+ document.querySelector('#hold-reconcile')?.addEventListener('click',async()=>{
+  try{
+   await api(`/api/projects/${p.id}/hold-reconcile`,{note:'核对引擎解除记录、原停止标记和来源文件'});toast('解除记录已核对；项目仍暂停');
+   await openProject(p.id)
+  }catch(err){toast(err.message)}
+ });
+ document.querySelector('#back').onclick=home;
+ document.querySelector('#copy-path').onclick=()=>copy(p.path).catch(()=>toast('复制失败，请手动选择项目路径'));
+ document.querySelectorAll('[data-retry-handoff]').forEach(button=>button.addEventListener('click',async()=>{
+  try{
+   await api(`/api/projects/${p.id}/events/${encodeURIComponent(button.dataset.retryHandoff)}/retry-delivery`,{});toast('已重新排队；自动交接启用后发送');
+   await openProject(p.id)
+  }catch(err){toast(err.message)}
+ }));
+ wireProjectCosts(p);
+ document.querySelector('#showlog')?.addEventListener('click',()=>showCodexLog(p.id,current.id));
+ document.querySelectorAll('[data-codex-log]').forEach(b=>b.onclick=()=>showCodexLog(p.id,b.dataset.codexLog));
+ document.querySelector('#script').onclick=()=>copy(promptFor(p));
+ document.querySelector('#pause').onclick=async()=>{
+  try{
+   await api(`/api/projects/${p.id}/pause`,{paused:!p.paused});
+   await openProject(p.id)
+  }catch(err){toast(err.message)}
+ };
+ wireSegmentCards(p);
+}
+
+function renderProject(){
+ const p=project;
+ const current=currentCodexJob(p.jobs);
+ crumb.innerHTML=`工作空间 <span>/</span> ${e(p.name)}`;
+ setProjectHTML([
+  projectHeaderHTML(p),runProgress(p),boardProgress(p),draftConflictNotice(p),
+  handoffAlertsHTML(p),syncAlertsHTML(p),holdAlertsHTML(p),projectWarningsHTML(p),
+  projectPreviewHTML(p),referenceCandidatesHTML(p),codexJobsHTML(p,current),
+  segmentBoardHTML(p),recentActivityHTML(p)
+ ].join(''));
+ wireProjectActions(p,current);
+}

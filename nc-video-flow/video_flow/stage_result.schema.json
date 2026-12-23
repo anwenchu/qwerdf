@@ -1,0 +1,16 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["run_id","job_id","script_id","segment_id","segment_version","stage","outcome","evidence_ids","reason"],
+  "properties": {
+    "run_id": {"type":"string"},
+    "job_id": {"type":"string"},
+    "script_id": {"type":"string"},
+    "segment_id": {"type":["string","null"]},
+    "segment_version": {"type":["integer","null"]},
+    "stage": {"type":"string"},
+    "outcome": {"type":"string","enum":["done","waiting_visual_review","waiting_provider","blocked","failed","unknown"]},
+    "evidence_ids": {"type":"array","items":{"type":"string"}},
+    "reason": {"type":"string"}
+  }
+}

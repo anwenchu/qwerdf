@@ -1,0 +1,420 @@
+// Whole-film preview, cut navigation and playback of review evidence.
+
+function historicalPreview(asset,project){return ['historical','历史预览','needs_review'].includes(asset.state)||asset.script_id!==project.script_id}
+function previewNotificationStatus(p,preview){
+ if(!preview||historicalPreview(preview,p))return '';
+ const pending=(p.events||[]).some(event=>{if(event.kind!=='preview_ready'||event.state!=='pending')return false;try{return JSON.parse(event.payload||'{}').asset_id===preview.id}catch{return false}});
+ if(!pending)return '';
+ if(!assetAvailable(preview))return '预览文件不可用，通知等待核对。';
+ if(p.paused)return '预览已可查看；项目暂停，通知等待恢复。';
+ if(p.automation_enabled===false)return '预览已可查看；自动制作关闭，通知尚未发送。';
+ const oldVideoCheck=(p.events||[]).some(event=>{
+  if(event.kind!=='local_continuation'||!['pending','claimed'].includes(event.state))return false;
+  try{const x=JSON.parse(event.payload||'{}');if(x.reason!=='旧视频可替换预览占位'||x.preview_asset_id!==preview.id)return false;
+   return event.state==='pending'||(p.jobs||[]).some(j=>j.kind==='codex'&&['queued','running'].includes(j.state)&&
+    (j.request_key==='local:'+event.id||j.request_key?.startsWith('local:'+event.id+':retry:')))}catch{return false}
+ });
+ if(oldVideoCheck)return '预览已可查看；旧视频是否替换占位正在核对，通知暂缓。';
+ const inFlight=(p.jobs||[]).some(j=>['video','video_retake'].includes(j.kind)&&['queued','submitting','submitted','running'].includes(j.state)&&
+  (p.segments||[]).some(s=>s.id===j.segment_id&&s.version===j.segment_version&&s.script_id===j.script_id));
+ return inFlight?'预览已可查看；当前视频仍在处理，完成后再通知。':'预览通知等待发送或完成本地核对。';
+}
+function cutSegment(p,shotId,previewId){
+ const preview=(p.assets||[]).find(a=>a.id===previewId&&a.kind==='preview');
+ if(!preview||historicalPreview(preview,p))return null;
+ const matches=(p.shots||[]).filter(s=>s.engine_id===shotId);
+ if(matches.length!==1)return null;
+ return (p.segments||[]).find(s=>s.id===matches[0].segment_id)||null;
+}
+function avTime(value){
+ return Number.isFinite(value)&&value>=0?Number(value.toFixed(3))+' 秒':'时间待核实';
+}
+function avRangeButton(start,end,label){
+ if(!Number.isFinite(start)||!Number.isFinite(end)||start<0||end<=start)return '<span class="av-missing">回看范围待核实</span>';
+ const range=Number(start.toFixed(3))+'–'+avTime(end);
+ return `<button class="button secondary av-play" type="button" data-av-start="${start}" data-av-end="${end}" aria-pressed="false">▶ ${e(label)} <span>${range}</span></button>`;
+}
+function avFindings(item){
+ const status=({uninspected:'待核实',partial:'仅部分核实',failed:'发现问题',inspected:'有审查记录'})[item.status]||'待核实';
+ const flags=(item.placeholder?' · 含占位':'')+(item.source?' · '+e(item.source):'');
+ const rows=(item.issues||[]).map(i=>{
+  const level=['blocker','warning','info'].includes(i.level)?i.level:'info';
+  const when=Number.isFinite(i.time)?' · '+avTime(i.time):'';
+  return `<li class="av-${level}"><strong>${({blocker:'阻断',warning:'注意',info:'提示'})[level]}${when}</strong> ${e(i.message||i.code||'内容待核实')}${i.source?` <small>来源 · ${e(i.source)}</small>`:''}</li>`;
+ }).join('');
+ return `<div class="av-status">${status}${flags}</div>${rows?`<ul class="av-issues">${rows}</ul>`:''}`;
+}
+function avHandoff(data){
+ const fields={type:'切换方式',orientation_cue:'方位线索',match:'接切要对上的画面',action_props:'动作与道具',character_eyeline:'人物与视线',time_space:'时空衔接',visual_bridge:'画面衔接',sound_bridge:'声音衔接'};
+ if(!data||!Object.keys(fields).some(k=>data[k]))return '<p class="av-missing">切镜衔接依据待核实</p>';
+ const rows=Object.entries(fields).map(([key,label])=>{
+  const value=data[key];
+  return `<dt>${label}</dt><dd>${e(typeof value==='string'?value||'待核实':value?JSON.stringify(value):'待核实')}</dd>`;
+ }).join('');
+ return `<details class="av-handoff"><summary>查看衔接设计</summary><dl>${rows}</dl></details>`;
+}
+function avClues(clip){
+ const rows=[['自动识别文字',clip.transcript],['口部运动候选',clip.mouth_note]]
+  .filter(([,text])=>typeof text==='string'&&text.trim())
+  .map(([label,text])=>`<div><b>${label}</b> ${e(text)}</div>`).join('');
+ return rows?`<div class="av-clues">${rows}<small>仅供定位。实际说话人、对白和口型同步仍需核实。</small></div>`:'';
+}
+function avReviewHTML(data){
+ if(!data?.summary||!Array.isArray(data.clips)||!Array.isArray(data.cuts))throw Error('审片报告格式异常');
+ const stats=Object.entries({shots:'镜头',cuts:'切点',issues:'问题',unverified:'待核实'}).map(([key,label])=>
+  `<span>${label} <b>${e(data.summary[key]??'—')}</b></span>`).join('');
+ const cuts=data.cuts.map(c=>`<article class="av-entry"><div class="av-row"><strong>${e(c.from_shot)} → ${e(c.to_shot)} · ${avTime(c.time)}</strong>${avRangeButton(c.seek,c.end,'回看切点')}</div>${avFindings(c)}${avHandoff(c.handoff)}</article>`).join('');
+ const clips=data.clips.map(c=>{
+  const lines=(c.dialogue||[]).map(d=>{
+   const inClip=d.timing_source==='planned'&&Number.isFinite(c.start)&&Number.isFinite(c.end)&&d.start>=c.start&&d.end<=c.end;
+   const delivery=({on_screen:'画内对白',offscreen_in_scene:'同场画外对白'})[d.delivery]||d.delivery;
+   const cue=d.delivery==='on_screen'&&d.mouth_cue;
+   const replay=cue&&cue.replay_start>=c.start&&cue.replay_end<=c.end?avRangeButton(cue.replay_start,cue.replay_end,'回看口型'):'';
+   const text=[d.speaker||'说话人待核实',delivery].filter(Boolean).map(e).join(' · ');
+   return `<div class="av-row av-dialogue"><div><small>${text||'说话人待核实'} · ${inClip?'计划时段，实际发声待核实':'发声时段待核实'}</small><div>${e(d.text||'台词待核实')}</div></div>${avRangeButton(inClip?d.start:null,d.end,'回听该句')}${replay}</div>`;
+  }).join('');
+  const src=c.placeholder?'占位画面':c.take!=null?'素材 '+e(c.take):'素材来源待核实';
+  const sourceRange=Number.isFinite(c.source_in)&&Number.isFinite(c.source_out)?' · 原素材 '+avTime(c.source_in)+' 至 '+avTime(c.source_out):'';
+  return `<article class="av-entry"><div class="av-row"><strong>${e(c.shot)}</strong>${avRangeButton(c.start,c.end,'回看镜头')}</div><div class="av-source">${src}${sourceRange}</div>${avFindings(c)}${avClues(c)}${lines||'<p class="av-missing">未记录对白</p>'}</article>`;
+ }).join('');
+ return `<div class="av-stats">${stats}</div><p class="av-note">${e(data.note||'按预览剪辑清单定位，实际动作、口型和声音仍需播放核实。')}</p>
+  <div class="av-tabs" role="group" aria-label="审片内容"><button type="button" data-av-tab="cuts" aria-pressed="${!!cuts}">切点与衔接</button><button type="button" data-av-tab="clips" aria-pressed="${!cuts}">镜头与对白</button></div>
+  <div class="av-list" data-av-list="cuts" ${cuts?'':'hidden'}>${cuts||'<p>单镜头预览没有切点。</p>'}</div>
+  <div class="av-list" data-av-list="clips" ${cuts?'hidden':''}>${clips||'<p>暂无镜头记录。</p>'}</div>`;
+}
+function previewIssues(p,preview){
+ const old=historicalPreview(preview,p);
+ const summary=!old&&p.av_review?.asset_id===preview.id?p.av_review:null;
+ const findings=Array.isArray(summary?.findings)?summary.findings:[];
+ if(!preview.issues&&!findings.length&&!summary?.unverified)return '';
+ const rows=findings.map(row=>{
+  const level=['blocker','warning','info'].includes(row.level)?row.level:'info';
+  const where=row.shot||[row.from_shot,row.to_shot].filter(Boolean).join(' → ');
+  const label=({blocker:'阻断',warning:'注意',info:'提示'})[level];
+  return `<li class="av-${level}"><strong>${e(where)} · ${avTime(row.time)} · ${label}</strong> ${e(row.message||row.code||'待核实')}</li>`;
+ }).join('');
+ const heading=summary?`本版审片 · ${e(summary.issues??findings.length)} 个问题 · ${e(summary.unverified??0)} 项待核实`:'查看预览中的待处理问题';
+ return `<details class="preview-issues"><summary>${heading}</summary>
+  ${rows?'<ul class="av-issues">'+rows+'</ul>':''}
+  ${old?'<p class="muted">以下为生成时记录，请以当前镜头和任务状态为准。</p>':''}
+  ${preview.issues?'<p>生成时记录 · '+e(preview.issues)+'</p>':''}</details>`;
+}
+function avPanel(p,preview){
+ const binding=JSON.stringify([p.id,p.script_id,p.storyboard_content_signature,preview.id,preview.script_id,preview.state,preview.review,preview.file_present,preview.file_revision,p.progress?.av_review?.revision]);
+ return `<details id="av-review" data-asset="${e(preview.id)}" data-binding="${e(binding)}"><summary>审片报告 · 切点与对白回看</summary>
+ <div class="av-tools"><span role="status" class="av-feedback">展开后读取本版预览记录</span><button type="button" class="button secondary" data-av-refresh>重新读取</button></div>
+ <div class="av-body"></div></details>`;
+}
+
+let avPlayback=null;
+function stopAvPlayback(pause=true){
+ const old=avPlayback;if(!old)return;
+ avPlayback=null;
+ old.cleanup();
+ if(pause)old.video.pause();
+}
+function pauseOtherMedia(keep){
+ if(avPlayback&&avPlayback.video!==keep)stopAvPlayback();
+ for(const item of view.querySelectorAll?.('video,audio')||[])if(item!==keep&&!item.paused)item.pause();
+}
+document.addEventListener?.('play',event=>{
+ if(event.target?.matches?.('video,audio'))pauseOtherMedia(event.target);
+},true);
+
+function replayRange(video,start,end,button,feedback,current){
+ if(!current()||!Number.isFinite(start)||!Number.isFinite(end)||start<0||end<=start)return;
+ stopAvPlayback();pauseOtherMedia(video);
+ const run={video};avPlayback=run;
+ let frame=null;
+ const valid=()=>avPlayback===run&&current()&&video.isConnected;
+ const finish=(message,atEnd=false)=>{
+  if(avPlayback!==run)return;
+  stopAvPlayback();
+  if(atEnd)video.currentTime=end;
+  if(current())feedback.textContent=message;
+ };
+ const check=()=>{
+  if(!valid()){finish('');return}
+  if(!video.seeking&&video.currentTime>=end)finish('回看结束，可再次点击播放。',true);
+ };
+ const tick=()=>{check();if(avPlayback===run)frame=requestAnimationFrame(tick)};
+ const manualPause=()=>{if(video.paused&&avPlayback===run){stopAvPlayback(false);if(current())feedback.textContent='回看已暂停。'}};
+ const fail=()=>finish('无法播放该范围，请检查预览文件。');
+ const metadata=()=>{
+  if(!valid()){finish('');return}
+  if(Number.isFinite(video.duration))end=Math.min(end,video.duration);
+  if(start>=end){fail();return}
+  try{video.currentTime=start}catch{fail();return}
+  feedback.textContent='正在回看 '+avTime(start)+' 至 '+avTime(end);
+  button.setAttribute('aria-pressed','true');
+  video.addEventListener('timeupdate',check);
+  video.addEventListener('pause',manualPause);
+  video.addEventListener('ended',check);
+  frame=requestAnimationFrame(tick);
+  try{video.play().catch(fail)}catch{fail()}
+ };
+ run.cleanup=()=>{
+  if(frame!==null)cancelAnimationFrame(frame);
+  video.removeEventListener('loadedmetadata',metadata);
+  video.removeEventListener('error',fail);
+  video.removeEventListener('timeupdate',check);
+  video.removeEventListener('pause',manualPause);
+  video.removeEventListener('ended',check);
+  button.setAttribute('aria-pressed','false');
+  if(current())feedback.textContent='本次回看已停止。';
+ };
+ video.addEventListener('error',fail);
+ if(video.readyState>=1)metadata();
+ else{
+  feedback.textContent='正在读取预览时长…';
+  video.addEventListener('loadedmetadata',metadata,{once:true});
+  try{video.load()}catch{fail()}
+ }
+}
+
+function installFirstLook(p){
+ const box=view.querySelector('.first-look');
+ if(!box||box.dataset.bound)return;
+ const video=view.querySelector('#project-preview video'),hint=box.querySelector('.av-feedback');
+ const epoch=navigationEpoch, details=box.querySelector('details');
+ const current=()=>box.isConnected&&details.open&&navigationEpoch===epoch&&project?.id===p.id&&!segment&&
+  !previewDeferred&&view.querySelector('#project-preview video')===video;
+ box.dataset.bound='1';box.dataset.epoch=String(epoch);
+ details.ontoggle=()=>{if(!details.open&&avPlayback?.video===video)stopAvPlayback()};
+ box.onclick=event=>{
+  const button=event.target.closest('[data-av-start]');
+  if(!button||!current())return;
+  replayRange(video,Number(button.dataset.avStart),Number(button.dataset.avEnd),button,hint,current);
+ };
+}
+function installAvReview(p){
+ installFirstLook(p);
+ const panel=view.querySelector('#av-review');
+ if(!panel||panel.dataset.bound)return;
+ panel.dataset.bound='1';panel.dataset.epoch=String(navigationEpoch);
+ const epoch=navigationEpoch,asset=panel.dataset.asset;
+ const video=view.querySelector('#project-preview video'),body=panel.querySelector('.av-body');
+ const feedback=panel.querySelector('.av-feedback'),reload=panel.querySelector('[data-av-refresh]');
+ const source=assetURL({id:asset},p.id);
+ const videoSource=assetURL(p.assets?.find(a=>a.id===asset)||{id:asset},p.id);
+ const current=()=>navigationEpoch===epoch&&project?.id===p.id&&!segment&&panel.isConnected&&
+  view.querySelector('#av-review')===panel&&video?.getAttribute('src')===videoSource&&view.querySelector('#project-preview video')===video;
+ async function load(){
+  if(!current()||panel.dataset.loading||previewDeferred)return;
+  panel.dataset.loading='1';reload.disabled=true;feedback.textContent='正在读取审片报告…';
+  try{
+   const data=await api(source+'/av-review');
+   if(!current()||previewDeferred)return;
+   body.innerHTML=avReviewHTML(data);
+   panel.dataset.loaded='1';
+   feedback.textContent='本版预览 · '+new Date().toLocaleTimeString('zh-CN',{hour12:false})+' 读取';
+  }catch(err){
+   if(!current())return;
+   feedback.textContent='报告读取失败，'+err.message+'。可以重新读取或直接播放原片。';
+   body.innerHTML='';delete panel.dataset.loaded;
+  }finally{delete panel.dataset.loading;reload.disabled=false}
+ }
+ panel.ontoggle=()=>{
+  if(panel.open){if(!panel.dataset.loaded)load()}
+  else if(avPlayback?.video===video)stopAvPlayback();
+ };
+ reload.onclick=()=>{if(!current()||previewDeferred)return;stopAvPlayback();load()};
+ body.onclick=event=>{
+  const button=event.target.closest('button');
+  if(!button||!current()||panel.dataset.loading||!panel.open)return;
+  if(previewDeferred){feedback.textContent='已有新版预览，请暂停后核对。';return}
+  if(button.dataset.avTab){
+   stopAvPlayback();
+   body.querySelectorAll('[data-av-tab]').forEach(x=>x.setAttribute('aria-pressed',String(x===button)));
+   body.querySelectorAll('[data-av-list]').forEach(x=>{x.hidden=x.dataset.avList!==button.dataset.avTab});
+   feedback.textContent='点击时间范围可单次回看。';return;
+  }
+  if(button.dataset.avStart!==undefined){
+   replayRange(video,Number(button.dataset.avStart),Number(button.dataset.avEnd),button,feedback,current);
+  }
+ };
+}
+
+function installCutNavigator(p){
+ const panel=document.querySelector('#preview-cuts');if(!panel)return;
+ panel.ontoggle=async()=>{
+  if(!panel.open||panel.dataset.loaded||panel.dataset.loading)return;
+  panel.dataset.loading='1';const target=panel.querySelector('.cut-items');
+  try{
+   const data=await api(`/api/projects/${encodeURIComponent(p.id)}/assets/${encodeURIComponent(panel.dataset.asset)}/cuts`);
+   if(!panel.isConnected)return;
+   target.innerHTML=data.cuts.length?'<p class="muted">播放按钮从切镜前约一秒开始；可进入相关段落修改，历史预览不关联当前段落。</p>'+data.cuts.map(c=>{
+    const from=cutSegment(p,c.from_shot,panel.dataset.asset),to=cutSegment(p,c.to_shot,panel.dataset.asset);
+    const links=[{segment:from,shot:c.from_shot},{segment:to,shot:c.to_shot}].filter((x,i,all)=>x.segment&&all.findIndex(y=>y.segment?.id===x.segment.id)===i);
+    return `<div class="shot"><span><button type="button" class="button secondary" data-cut-seek="${e(c.seek)}">播放 ${e(c.from_shot)} → ${e(c.to_shot)} · ${e(c.time)} 秒${c.placeholder?' · 含占位':''}</button></span><span>${links.map(x=>`<button type="button" class="button secondary" data-cut-shot="${e(x.shot)}" data-cut-segment="${e(x.segment.id)}">查看段落 ${e(x.segment.position)}</button>`).join(' ')}</span></div>`;
+   }).join(''):'<p class="muted">该预览只有一个镜头，没有切镜。</p>';
+   target.querySelectorAll('[data-cut-seek]').forEach(button=>button.onclick=()=>{const video=document.querySelector('#project-preview video');if(!video||!panel.isConnected||previewDeferred||project?.id!==p.id||segment)return;stopAvPlayback();pauseOtherMedia(video);video.currentTime=Number(button.dataset.cutSeek);video.play().catch(()=>toast('请点击播放器开始播放'));});
+   target.querySelectorAll('[data-cut-segment]').forEach(button=>button.onclick=()=>{
+    if(!project||cutSegment(project,button.dataset.cutShot,panel.dataset.asset)?.id!==button.dataset.cutSegment){toast('预览或段落已变化，请刷新后核对');return}
+    openSegment(button.dataset.cutSegment);
+   });
+   panel.dataset.loaded='1';
+  }catch(err){target.textContent='无法读取切镜清单：'+err.message+'；可直接播放预览。'}finally{delete panel.dataset.loading}
+ };
+}
+
+function previewTimingStatus(p,preview){
+ if(!preview)return '';
+ for(const event of p.events){
+  if(event.kind!=='local_continuation'||!['pending','claimed'].includes(event.state))continue;
+  let info;try{info=JSON.parse(event.payload||'{}')}catch{continue}
+  if(info.reason!=='预览时间轴需核对'||info.script_id!==p.script_id)continue;
+  if(event.state==='pending'&&info.preview_asset_id===preview.id){
+   if(p.paused)return '项目已暂停，预览时间轴复核等待继续';
+   if(p.engine_hold)return '引擎停止标记生效，预览时间轴复核等待核对';
+   return p.automation_enabled?'预览时间轴等待 Codex 复核，完成通知暂缓':'预览时间轴等待复核；自动制作未启用，完成通知暂缓';
+  }
+  if(event.state==='claimed'){
+   const key='local:'+event.id;
+   const job=p.jobs.find(j=>j.kind==='codex'&&['queued','running','unknown'].includes(j.state)&&(j.request_key===key||j.request_key?.startsWith(key+':retry:')));
+   if(job)return job.state==='unknown'?'预览复核状态待核实，完成通知暂缓':job.state==='queued'?(p.paused?'项目已暂停，预览复核等待继续':p.engine_hold?'引擎停止标记生效，预览复核等待核对':p.automation_enabled?'预览复核等待 Codex 启动，完成通知暂缓':'自动制作未启用，预览复核等待启动'):'Codex 正在复核预览时间轴，完成通知暂缓';
+  }
+ }
+ return '';
+}
+function previewVideoReviewStatus(p,preview){
+ if(!preview)return '';
+ for(const event of p.events){
+  if(event.kind!=='local_continuation'||!['pending','claimed'].includes(event.state))continue;
+  let info;try{info=JSON.parse(event.payload||'{}')}catch{continue}
+  if(info.reason!=='视频审查需复核'||info.script_id!==p.script_id)continue;
+  if(event.state==='pending'&&info.preview_asset_id===preview.id){
+   if(p.paused)return '项目已暂停，视频审查复核等待继续';
+   if(p.engine_hold)return '引擎停止标记生效，视频审查复核等待核对';
+   return p.automation_enabled?'视频审查变化等待 Codex 复核':'视频审查变化等待复核；自动制作未启用';
+  }
+  if(event.state==='claimed'&&(info.preview_asset_id===preview.id||(preview.issues||'').includes('视频文件或候选在审查后变化'))){
+   const key='local:'+event.id;
+   const job=p.jobs.find(j=>j.kind==='codex'&&['queued','running','unknown'].includes(j.state)&&(j.request_key===key||j.request_key?.startsWith(key+':retry:')));
+   if(job)return job.state==='unknown'?'视频审查复核状态待核实':job.state==='queued'?(p.paused?'项目已暂停，视频审查复核等待继续':p.engine_hold?'引擎停止标记生效，视频审查复核等待核对':p.automation_enabled?'视频审查复核等待 Codex 启动':'自动制作未启用，视频审查复核等待启动'):'Codex 正在复核视频审查变化';
+  }
+ }
+ return '';
+}
+function previewAudioReviewStatus(p,preview){
+ if(!preview)return '';
+ for(const event of p.events){
+  if(event.kind!=='local_continuation'||!['pending','claimed'].includes(event.state))continue;
+  let info;try{info=JSON.parse(event.payload||'{}')}catch{continue}
+  if(info.reason!=='预览对白需核对'||info.script_id!==p.script_id||info.preview_asset_id!==preview.id)continue;
+  if(event.state==='pending'){
+   if(p.paused)return '项目已暂停，对白问题等待核对';
+   if(p.engine_hold)return '引擎停止标记生效，对白问题等待核对';
+   return p.automation_enabled?'对白问题等待 Codex 核对':'对白问题等待核对；自动制作未启用';
+  }
+  const key='local:'+event.id;
+  const job=p.jobs.find(j=>j.kind==='codex'&&['queued','running','unknown'].includes(j.state)&&(j.request_key===key||j.request_key?.startsWith(key+':retry:')));
+  if(job)return job.state==='unknown'?'对白核对状态待核实':job.state==='queued'?(p.paused?'项目已暂停，对白核对等待继续':p.engine_hold?'引擎停止标记生效，对白核对等待核对':p.automation_enabled?'对白核对等待 Codex 启动':'自动制作未启用，对白核对等待启动'):'Codex 正在核对对白问题';
+ }
+ return '';
+}
+
+function projectPreviewPlaying(){const video=view.querySelector('#project-preview video');return !!video&&!video.paused&&!video.ended}
+function setProjectHTML(html){
+ const oldPanel=view.querySelector('#project-preview'),oldVideo=oldPanel?.querySelector('video');
+ const oldReview=oldPanel?.querySelector('#av-review'),look=oldPanel?.querySelector('.first-look');
+ const playing=oldVideo&&!oldVideo.paused&&!oldVideo.ended;
+ if(!oldVideo||(!playing&&!oldReview?.open&&!look?.querySelector('details')?.open&&!avPlayback)){stopAvPlayback();view.innerHTML=html;previewDeferred=false;return}
+ const staging=document.createElement('div');staging.innerHTML=html;
+ const newPanel=staging.querySelector('#project-preview'),newVideo=newPanel?.querySelector('video');
+ if(!newPanel){stopAvPlayback();oldVideo.pause();view.innerHTML=html;previewDeferred=false;return}
+ const same=!!newVideo&&oldVideo.getAttribute('src')===newVideo.getAttribute('src');
+ if(!same&&!playing){stopAvPlayback();view.innerHTML=html;previewDeferred=false;return}
+ if(same){
+  const freshReview=newPanel.querySelector('#av-review'),newLook=newPanel.querySelector('.first-look');
+  if(look&&newLook&&look.dataset.asset===newLook.dataset.asset&&look.dataset.epoch===String(navigationEpoch)){
+   newLook.replaceWith(look);
+  }
+  if(freshReview&&oldReview&&freshReview.dataset.binding===oldReview.dataset.binding&&oldReview.dataset.epoch===String(navigationEpoch)){
+   freshReview.replaceWith(oldReview);
+  }else stopAvPlayback();
+  for(const node of Array.from(oldPanel.childNodes))if(node!==oldVideo)node.remove();
+  let after=false;
+  for(const node of Array.from(newPanel.childNodes)){
+   if(node===newVideo){after=true;continue}
+   oldPanel.insertBefore(node,after?null:oldVideo);
+  }
+  previewDeferred=false;
+ }else{
+  previewDeferred=true;
+  if(!oldPanel.querySelector('#preview-deferred')){
+   const notice=document.createElement('p');notice.id='preview-deferred';notice.className='issue';
+   notice.textContent='整片预览已有更新，当前视频播放结束或暂停后自动刷新。';oldPanel.appendChild(notice);
+  }
+ }
+ for(const node of Array.from(view.childNodes))if(node!==oldPanel)node.remove();
+ let after=false;
+ for(const node of Array.from(staging.childNodes)){
+  if(node===newPanel){after=true;continue}
+  view.insertBefore(node,after?null:oldPanel);
+ }
+}
+
+function firstLook(p,preview){
+ const r=p.release_review;
+ if(!preview||historicalPreview(preview,p)||!r?.screening||r.asset_id!==preview.id)return '';
+ const s=r.screening;
+ const head='<strong>独立试看</strong> <span class="muted">AI 首次看无声抽帧 · 不含剧本与旧评分</span>';
+ if(s.state!=='observed')return '<div class="release-notice">'+head+'<p>'+e(s.reason)+'</p></div>';
+ const choice=s.continue_watching===false?String(s.leave_at)+' 秒想划走':s.continue_watching?'愿意继续看':'观看意愿待核';
+ const rows=s.dimensions.map(item=>`<li>
+  <strong>${e(item.label)}${item.blocker?' · 首看疑点待复核':''}</strong>
+  <span>${item.score==null?'待核':e(item.score)+'/10　'+e(item.at)+' 秒'}</span>
+  <p>${e(item.evidence)}</p>
+  ${item.at==null?'':avRangeButton(Math.max(0,item.at-1),item.at+1,'回看')}</li>`).join('');
+ return `<div class="release-notice first-look" data-asset="${e(preview.id)}">${head}
+  <p><b>${e(choice)}</b> · ${e(s.reason)}</p>
+  <p>看懂了什么 · ${e(s.understanding)}</p>
+  <p>结尾感受 · ${e(s.ending)}</p>
+  <p>优先核对 · ${e(s.priority)}</p>
+  <details class="preview-issues"><summary>查看八项主观判断和画面证据</summary>
+  <span role="status" class="av-feedback">点击回看可播放该时间点前后各一秒。</span><ol>${rows}</ol>
+  <p class="muted">未覆盖的动作、节奏、声音和口型仍需实片核验。无综合分，不作为验收结论。</p>
+  </details></div>`;
+}
+
+function releaseNotice(p,preview){
+ const r=p.release_review;
+ if(!preview||historicalPreview(preview,p)||!r||r.asset_id!==preview.id)return '';
+ const details=[['failed','未通过'],['pending','待核']].map(([key,lead])=>{
+  const items=r[key]||[];
+  return items.length?'<p>'+lead+' · '+e(items.slice(0,8).join('、'))+(items.length>8?' 等 '+items.length+' 项':'')+'</p>':'';
+ }).join('');
+ return `<div class="release-notice ${r.state==='failed'?'review-failed':''}" role="status">
+  <strong>${e(r.cut_label)} · ${e(r.label)}</strong>${details}</div>`;
+}
+
+function projectPreviewHTML(p){
+ const previews=p.assets.filter(a=>a.kind==='preview');
+ const preview=previews.find(a=>!historicalPreview(a,p))||previews[0];
+ return `<section class="panel" id="project-preview">
+  <div class="panel-title">
+  <div>
+  <p class="eyebrow">PREVIEW</p>
+  <h2>整片预览</h2>
+  </div>
+  <span class="muted">生成和审查状态分别记录</span>
+  </div>
+  ${releaseNotice(p,preview)}
+  ${preview?`<video class="film" controls src="${assetURL(preview)}"></video>
+  ${previewNotificationStatus(p,preview)?`<p class="muted">${e(previewNotificationStatus(p,preview))}</p>`:''}
+  ${firstLook(p,preview)}
+  ${avPanel(p,preview)}<details class="preview-issues" id="preview-cuts" data-asset="${e(preview.id)}">
+  <summary>逐个检查镜头切换</summary>
+  <div class="cut-items">
+  <p class="muted">展开后读取预览剪辑清单。</p>
+  </div></details>
+  ${previewTimingStatus(p,preview)?`<p class="issue">${e(previewTimingStatus(p,preview))}</p>`:''}
+  ${previewVideoReviewStatus(p,preview)?`<p class="issue">${e(previewVideoReviewStatus(p,preview))}</p>`:''}
+  ${previewAudioReviewStatus(p,preview)?`<p class="issue">${e(previewAudioReviewStatus(p,preview))}</p>`:''}<p class="muted">${e(preview.path)} · ${preview.review==='uninspected'?'待检查':e(preview.review)}
+  ${historicalPreview(preview,p)?' · 历史版本（当前预览待更新）':''}</p>
+  ${previewIssues(p,preview)}
+  ${previews.length>1?`<details class="preview-issues">
+  <summary>历史整片版本（${previews.length-1}）</summary>
+  ${previews.filter(a=>a.id!==preview.id).map(a=>`<p><a href="${assetURL(a)}" target="_blank">${e(a.path)}</a> · ${e(date(a.created))} · 待检查</p>`).join('')}</details>`:''}`:'<div class="film-empty">▷　制作完成后，在这里查看整片</div>'}</section>`;
+}

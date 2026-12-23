@@ -1,0 +1,28 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["understanding", "continue_watching", "leave_at", "reason", "ending", "priority", "dimensions"],
+  "properties": {
+    "understanding": {"type": "string"},
+    "continue_watching": {"type": ["boolean", "null"]},
+    "leave_at": {"type": ["number", "null"]},
+    "reason": {"type": "string"},
+    "ending": {"type": "string"},
+    "priority": {"type": "string"},
+    "dimensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "score", "at", "evidence", "blocker"],
+        "properties": {
+          "key": {"type": "string", "enum": ["opening", "story", "acting", "camera", "action", "continuity", "payoff", "art"]},
+          "score": {"type": ["integer", "null"]},
+          "at": {"type": ["number", "null"]},
+          "evidence": {"type": "string"},
+          "blocker": {"type": "boolean"}
+        }
+      }
+    }
+  }
+}

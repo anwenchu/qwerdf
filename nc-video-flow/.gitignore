@@ -1,0 +1,20 @@
+
+# Local credentials
+.env
+.env.*
+!.env.example
+.envrc
+
+# Local projects, generated media, temporary verification data and runtime state
+/projects/
+/work/
+__pycache__/
+*.py[cod]
+.video-flow-ipc/
+.video-flow-user-ipc/
+.video-flow-service.lock
+.video-flow.sqlite3*
+.video-flow-settings.json
+.video-flow-registry/
+.video-flow-permits/
+.video-flow-submit-permit

@@ -1,0 +1,17 @@
+{
+  "type":"object", "additionalProperties":false,
+  "required":["observations","uncertainties","checks"],
+  "properties":{
+    "observations":{"type":"array","items":{"type":"string"}},
+    "uncertainties":{"type":"array","items":{"type":"string"}},
+    "checks":{"type":"array","items":{
+      "type":"object","additionalProperties":false,"required":["name","status","critical","evidence"],
+      "properties":{
+        "name":{"type":"string","enum":["shot_match","anatomy_objects","reference_match","scene_state"]},
+        "status":{"type":"string","enum":["ok","issue","unknown"]},
+        "critical":{"type":"boolean"},
+        "evidence":{"type":"string"}
+      }
+    }}
+  }
+}
