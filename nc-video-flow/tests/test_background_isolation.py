@@ -121,7 +121,7 @@ class BackgroundIsolationTests(unittest.TestCase):
             self.assertTrue(any(e['id']=='broken' for e in store.get(pid)['events']))
             self.assertIn('本地续作记录损坏待核对',(path/'项目状态.md').read_text())
 
-    def test_budget_sync_wait_does_not_block_unrelated_continuation(self):
+    def test_legacy_wakeup_is_skipped_even_after_old_sync_completes(self):
         with tempfile.TemporaryDirectory() as root:
             store=Store(root);project=store.create('预算等待隔离',5,'9:16',1);pid=project['id'];path=store.path_for(pid)
             script=store.save_draft(pid,'剧本');store.confirm_script(pid,script,'confirm')
@@ -134,9 +134,9 @@ class BackgroundIsolationTests(unittest.TestCase):
             self.assertEqual(store.event_by_id(pid,'wait-budget')['state'],'pending')
             store.update_job(pid,claim['job_id'],'cancelled')
             with store.connect(path,True) as db:db.execute("UPDATE events SET state='completed' WHERE id='budget'")
-            self.assertEqual(worker.claim_next_continuation(store,pid)['event_id'],'wait-budget')
+            self.assertIsNone(worker.claim_next_continuation(store,pid))
 
-    def test_finished_codex_continues_other_segments_during_budget_sync(self):
+    def test_finished_codex_continues_other_segments_despite_retired_wait(self):
         with tempfile.TemporaryDirectory() as root:
             store=Store(root);project=store.create('预算等待继续制作',5,'9:16',1);pid=project['id'];path=store.path_for(pid)
             script=store.save_draft(pid,'剧本');store.confirm_script(pid,script,'confirm')
@@ -235,31 +235,32 @@ class BackgroundIsolationTests(unittest.TestCase):
             store = Store(root)
             project = store.create('同步错误', 10, '9:16', 1)
             pid = project['id']
-            store.set_budget(pid, 2)
-            with patch.object(synchronize, 'sync_budget', side_effect=ValueError('引擎暂不可用')):
-                synchronize.sync_budgets(store, pid)
+            script=store.save_draft(pid,'剧本')
+            store.confirm_script(pid,script,'confirm')
+            with store.connect(store.path_for(pid),True) as db:
+                store.event(db,'script_sync_pending',{'script_id':script},'pending')
+            with patch.object(synchronize, 'prepare', side_effect=ValueError('引擎暂不可用')):
+                synchronize.sync_scripts(store, pid)
                 first = store.get(pid)
-                synchronize.sync_budgets(store, pid)
+                synchronize.sync_scripts(store, pid)
                 second = store.get(pid)
             self.assertEqual(first['version'], second['version'])
-            event = store.events(pid, 'budget_sync_pending', 'pending')[0]
+            event = store.events(pid, 'script_sync_pending', 'pending')[0]
             self.assertEqual(event['error'], '引擎暂不可用')
-            with patch.object(synchronize, 'sync_budget'):
-                synchronize.sync_budgets(store, pid)
-            self.assertEqual(store.events(pid, 'budget_sync_pending', 'pending'), [])
+            with patch.object(synchronize, 'prepare'):
+                synchronize.sync_scripts(store, pid)
+            self.assertEqual(store.events(pid, 'script_sync_pending', 'pending'), [])
 
     def test_sync_monitor_continues_other_operations_and_projects(self):
         store = Mock()
-        kinds = {'script_sync_pending','budget_sync_pending','video_settings_sync_pending'}
+        kinds = {'script_sync_pending','video_settings_sync_pending'}
         store.list.return_value = [dict(id=i,_pending=kinds) for i in ('first','second')]
         stop = Mock()
         stop.wait.side_effect = [False, True]
         with patch.object(synchronize, 'sync_scripts', side_effect=[ValueError('损坏'), None]) as scripts, \
-             patch.object(synchronize, 'sync_budgets') as budgets, \
              patch.object(synchronize, 'sync_video') as video:
             synchronize.monitor(store, stop)
         self.assertEqual(scripts.call_count, 2)
-        self.assertEqual(budgets.call_count, 2)
         self.assertEqual(video.call_count, 2)
 
     def test_same_video_settings_error_does_not_refresh_project_repeatedly(self):

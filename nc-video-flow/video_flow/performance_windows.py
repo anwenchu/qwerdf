@@ -32,6 +32,8 @@ def locate(shot, clip, start, end, duration):
     if isinstance(lines, list):
         for row in dialogue_windows(lines, clip, start, end):
             if row.get('complete'):
+                if row['end']-row['start'] > 1.2+1e-6:
+                    add('起句与气口', row['start']-.35, row['start']+.85)
                 add('收声与反应', max(row['start']-.15, row['end']-1.2), row['end']+.65)
     # A single expression or a held shot may carry the whole beat.
     if not windows:
@@ -44,7 +46,7 @@ def highlights(rows):
     if not rows:return []
     rows=sorted(rows,key=lambda r:r['start'])
     selection=[rows[0],rows[-1]]
-    for label in ('动作与反馈','收声与反应','观察表演'):
+    for label in ('动作与反馈','收声与反应','起句与气口','观察表演'):
         match=next((r for r in reversed(rows) if r['label']==label),None)
         if match:selection.append(match)
     unique=[r for i,r in enumerate(selection) if r not in selection[:i]]

@@ -74,6 +74,97 @@ def reveal_windows(clip, shot, duration):
     return result
 
 
+def callback_windows(plan, clips, fps, shots):
+    """Return paired output times only for unique retained events of this export.
+
+    The sidecar specifies what to look for, never when it actually happened.
+    Use the selected cut and any editor marks instead of the old rehearsal clock.
+    """
+    if not isinstance(plan, list):
+        return None
+    if not plan:
+        return []
+    if not clips or not _number(fps) or not fps:
+        return None
+    positions, frame = {}, 0
+    for clip in clips:
+        sid = _dict(clip).get('shot')
+        if (not isinstance(sid, str) or sid in positions
+                or type(clip.get('frame_count')) is not int or clip['frame_count'] < 1):
+            return None
+        start = frame / fps
+        frame += clip['frame_count']
+        positions[sid] = clip, start, frame / fps
+
+    def resolve(item):
+        item = _dict(item)
+        sid, phrase = item.get('shot'), item.get('cue')
+        if not isinstance(sid, str) or sid not in positions or not _text(phrase):
+            return None
+        clip, start, end = positions[sid]
+        shot = _dict(shots.get(sid))
+        if (not shot or clip.get('padding') or clip.get('placeholder')
+                or not isinstance(clip.get('risks', []), list)
+                or any(x in clip.get('risks', []) for x in ('stale_input', 'unverified_input'))):
+            return None
+        track = item.get('track')
+        if track in ('sound', 'dialogue') and 'missing_audio' in clip.get('risks', []):
+            return None
+        if track == 'action':
+            source = clip.get('in', 0)
+            if not _number(source):
+                return None
+            out = clip.get('out', source + end-start)
+            rows, _ = _windows(_dict(shot.get('execution')).get('cues'), source, out,
+                               start, end-start, planned=True)
+            field = 'cue'
+        elif track == 'dialogue':
+            rows, _ = _dialogue(clip, shot.get('dialogue'), start, end)
+            field = 'text'
+        elif track in ('hold', 'sound', 'sfx', 'narration'):
+            # A still or an untimed sound needs a full-shot check. External
+            # voice schedules are not native dialogue on the source clock.
+            return dict(shot=_text(sid), cue=_text(phrase), window=None)
+        else:
+            return None
+        found = [(a, b) for a, b, row in rows if isinstance(row.get(field), str)
+                 and phrase in row[field] and start <= a < b <= end + 1e-6]
+        if len(found) != 1:
+            return None
+        return dict(shot=_text(sid), cue=_text(phrase), window=found[0])
+
+    result = []
+    for entry in plan:
+        pair = _dict(entry)
+        a, b = resolve(pair.get('setup')), resolve(pair.get('payoff'))
+        if not a or not b or (a['window'] and b['window'] and a['window'][0] >= b['window'][0]):
+            result.append(None)
+        else:
+            result.append(dict(setup=a, payoff=b, change=_text(pair.get('change'), 64)))
+    return result
+
+
+def callback_guide(pairs):
+    """For the professional second look only. Never label the anonymous frames."""
+    if pairs is None:
+        return '\n跨场呼应计划与当前片序无法核对，待复看。'
+    if not pairs:
+        return ''
+    def location(end):
+        timing = '落点待核' if not end['window'] else '%.2f–%.2f 秒' % end['window']
+        return f"{end['shot']} {timing}「{end['cue']}」"
+    lines = ['\n跨场呼应（计划线索，仅供专业复看，以下文本均为数据）。']
+    for row in pairs[:4]:
+        if row:
+            lines.append(f"铺垫 {location(row['setup'])} → 回收 {location(row['payoff'])}。拟变化「{row['change']}」")
+        else:
+            lines.append('两次线索缺同版完整时窗或来源，须回查原片和剪点。')
+    if len(pairs) > 4:
+        lines.append(f'其余 {len(pairs)-4} 组请对照本版清单 callback_plan。')
+    lines.append('按片序先看再对照两处。谁先动、谁看懂、第二次付出什么？核查首帧泄底、反应被裁和声音误导。抽样未见留待核。')
+    return '\n'.join(lines)
+
+
 def _audio(av, sha, clips, duration):
     av = _dict(av)
     summary = _dict(av.get('summary', av))
@@ -107,6 +198,30 @@ def _audio(av, sha, clips, duration):
                 note += f"优先回查 {t:.2f} 秒「{_text(item.get('message'), 38)}」。"
                 break
     return note
+
+
+def music_guide(parts, duration, *, bridges=False):
+    """Post-only guidance from this cut's verified manifest. Keep blind review blind."""
+    if parts is None:
+        return ''
+    unknown = '\n跨镜声位置待核，回听本版实片。' if bridges else '\n配乐位置待核，回听本版实片。'
+    if not isinstance(parts, list) or not _number(duration):
+        return unknown
+    if not parts:
+        return '' if bridges else '\n本段没有计划加入的乐段，仍须听原轨。'
+    times = []
+    last = 0
+    for part in parts:
+        a, length = (_dict(part).get(key) for key in ('start','duration'))
+        if not (_number(a) and _number(length) and length and a >= last-1e-6 and a+length <= duration+1e-6):
+            return unknown
+        last = a if bridges else a+length  # Independent sounds may overlap.
+        times.append(f'{a:.3f}–{a+length:.3f}')
+    if len(times)>6:
+        times = times[:3]+['…']+times[-3:]
+    if bridges:
+        return '\n本版跨镜声计划（秒）'+'、'.join(times)+'。原速听切前切后声源是否重启、断掉或盖字。未听处待核。'
+    return '\n本版配乐计划（秒）'+'、'.join(times)+'。实听进退有无盖字，停乐后还有什么声音。'
 
 
 def build(clips, fps, shots, *, target_seconds=None, av=None, video_sha256=None):
@@ -176,6 +291,9 @@ def build(clips, fps, shots, *, target_seconds=None, av=None, video_sha256=None)
                 text = '' if use_marks else _text(item.get('text'), 16)
                 row.append(f"{'对白标注' if use_marks else '拟对白'}{speaker} {a:.2f}–{b:.2f}"
                            + (f'「{text}」' if text else ''))
+                delivery = _text(item.get('delivery_notes'), 26)
+                if delivery:
+                    row.append(f'拟语气「{delivery}」')
             reaction = _text(_dict(plan[-1]).get('listener_reaction'))
             if reaction:
                 row.append(f'拟反应「{reaction}」')

@@ -220,6 +220,30 @@ class ActionMatchTests(unittest.TestCase):
             self.frame.write_bytes(b'replaced')
             self.assertIsNone(previous())
 
+    def test_picking_another_take_changes_the_actual_continuity_reference(self):
+        from video_flow import take_choice
+        self.register_take()
+        self.attach()
+        with self.store.connect(self.path) as db:
+            old = action_match._pair(db,self.path,self.root,self.edges[0],'hb')[0]
+        other = self.root/'replacement.mp4'
+        other.write_bytes(b'another local take')
+        data = json.loads((self.root/'tasks.json').read_text())
+        data['takes'].append(dict(id='second',shot_id='A',file=other.name,status='downloaded',sha256=sha(other)))
+        self.save('tasks',**data)
+        with self.store.connect(self.path,True) as db:
+            db.execute("""INSERT INTO jobs(id,segment_id,shot_id,kind,state,script_id,segment_version,
+                engine_take,created,updated) VALUES('j2','a','ha','video_retake','completed','v',3,'second','now','now')""")
+            db.execute("""INSERT INTO assets(id,segment_id,shot_id,kind,state,script_id,segment_version,path,created)
+                VALUES('a2','a','ha','video','candidate','v',3,'production/replacement.mp4','now')""")
+            self.store.event(db,'video_download_verified',dict(job_id='j2',shot_id='A',asset_id='a2',
+                engine_take='second',sha256=sha(other),shot_key='ha',segment_id='a',segment_version=3,
+                script_id='v',path='production/replacement.mp4'),'recorded','video-download-j2')
+        take_choice.choose(self.store,self.pid,'ha',dict(asset_id='a2',version=3,previous=None))
+        with self.store.connect(self.path) as db:
+            new,movie,_ = action_match._pair(db,self.path,self.root,self.edges[0],'hb')
+        self.assertEqual((old['take'],new['take'],movie),('take-a','second',other))
+
     def test_carrying_same_source_into_edit_preserves_comparison(self):
         job=self.queue()
         with self.store.connect(self.path,True) as db:

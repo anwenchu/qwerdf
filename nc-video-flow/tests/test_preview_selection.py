@@ -3,7 +3,7 @@ import json
 import subprocess
 import tempfile
 import unittest
-from offline_video_transport import current_permit, isolated_authorization
+from offline_video_transport import isolated_authorization
 from pathlib import Path
 from unittest.mock import patch
 
@@ -153,10 +153,6 @@ class PreviewSelectionTests(unittest.TestCase):
                 take={'id':'local-take','shot_id':'S001','remote_id':'local-only','status':'submitted'}
                 if action=='submit':
                     submitted.update(fake_receipt(prod))
-                    manifest=current_permit(prod)['authorization']
-                    (prod/'charges.json').write_text(json.dumps({'entries':[dict(id=take['id'],kind='video',
-                        managed_job_id=submitted['managed_job_id'],request_sha256=submitted['request_sha256'],
-                        reserved_usd=manifest['max_amount'],auto_retake=False,state='reserved')]}))
                 take.update(submitted)
                 if action=='poll':take['status']='remote_succeeded'
                 if action=='download':
@@ -237,6 +233,10 @@ class PreviewSelectionTests(unittest.TestCase):
             clips=[{'shot':'S001','duration':2},{'shot':'S002','duration':2}]
             issues=preview_silent_dialogue_issues(audio,shots,clips,ffmpeg)
             self.assertEqual(issues,['S001：对白规划区间近乎静音，需试听核对'])
+            # A placeholder retains its two seconds. S002 plays in the audible half.
+            partial=[dict(clips[0],placeholder=True),clips[1]]
+            self.assertEqual(preview_silent_dialogue_issues(audio,shots,partial,ffmpeg),[])
+            self.assertEqual(preview_silent_dialogue_issues(audio,shots,[clips[0],dict(clips[1],placeholder=True)],ffmpeg),issues)
             self.assertEqual(preview_silent_dialogue_issues(Path(root)/'missing.wav',shots,clips,ffmpeg),
                              ['对白音量检查未完成，需试听核对'])
             no_window=[{'id':'S001','dialogue':[{'text':'没有时间窗口'}]},

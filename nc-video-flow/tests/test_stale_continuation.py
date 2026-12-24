@@ -66,16 +66,17 @@ class StaleContinuationTests(unittest.TestCase):
         self.assertEqual(sum(result is not None for result in results),1)
         self.assertEqual(len(self.store.events(self.pid,'local_continuation','pending')),1)
 
-    def test_budget_sync_wait_does_not_block_neighbor_storyboard_review(self):
+    def test_retired_wait_does_not_block_neighbor_storyboard_review(self):
         from video_flow.worker import claim_next_continuation
         self.change()
         with self.store.connect(self.path,True) as db:
             self.store.event(db,'budget_sync_pending',{'budget':'1'},'pending','budget-sync')
             self.store.event(db,'local_continuation',{'script_id':self.script,'reason':'预算增加'},'pending','budget-wait')
+        self.store.recover_after_restart()
         event=self.store.schedule_stale_storyboard(self.pid)
         self.assertIsNotNone(event)
         self.assertEqual(claim_next_continuation(self.store,self.pid)['event_id'],event)
-        self.assertEqual(self.store.event_by_id(self.pid,'budget-wait')['state'],'pending')
+        self.assertEqual(self.store.event_by_id(self.pid,'budget-wait')['state'],'superseded')
 
     def test_claim_passes_stale_context_to_codex_start(self):
         from video_flow.worker import start

@@ -1,4 +1,4 @@
-"""Payment classification shared by planning, reservation and final authorization."""
+"""First-shot and retake checks shared by planning, queueing and final authorization."""
 import json
 import re
 from pathlib import Path

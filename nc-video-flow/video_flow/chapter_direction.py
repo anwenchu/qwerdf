@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 from time import monotonic
 
-from . import codex_runtime, screening
+from . import codex_runtime, screening, skill_text
 from .worker import redact
 
 
@@ -28,10 +28,10 @@ def _prompt(chapters, i, shared):
     data = dict(shared=shared, chapter=chapter['chapter'], title=chapter['chapter_title'], text=chapter['text'],
                 previous=chapters[i-1]['text'][-800:] if i else None,
                 following=chapters[i+1]['text'][:800] if i+1 < len(chapters) else None)
-    return _BRIEF + json.dumps(data, ensure_ascii=False)
+    return _BRIEF + skill_text.brief('director') + '\n' + json.dumps(data, ensure_ascii=False)
 
 
-def advise(codex, chapters, *, shared='', runtime=None, progress=None, transport=None):
+def advise(codex, chapters, *, shared='', runtime=None, runtime_for=None, progress=None, transport=None):
     """One read-only attempt per chapter, sharing a deadline across all waves."""
     if len(chapters) < 2 or os.environ.get('VIDEO_FLOW_SIMULATION') == '1':
         return ''
@@ -49,7 +49,8 @@ def advise(codex, chapters, *, shared='', runtime=None, progress=None, transport
                 remaining = deadline - monotonic()
                 if remaining < 1:
                     return None
-                answer = screening.isolated_turn(codex, root, runtime, schema, prompt,
+                current = runtime_for(chapters[i]['chapter']) if runtime_for else runtime
+                answer = screening.isolated_turn(codex, root, current, schema, prompt,
                                                  timeout=remaining, transport=transport)
                 if (not isinstance(answer, dict) or set(answer) != set(_FIELDS)
                         or any(not isinstance(v, str) or not v.strip() or len(v) > 300 for v in answer.values())):
@@ -64,7 +65,8 @@ def advise(codex, chapters, *, shared='', runtime=None, progress=None, transport
     if progress:
         progress(f'正在并行设计 {assigned} 章分镜，共用人物设定和相邻章节原文。{overflow}')
     try:
-        runtime = runtime or codex_runtime.settings()
+        if not runtime_for:
+            runtime = runtime or codex_runtime.settings()
         with ThreadPoolExecutor(max_workers=3) as pool:
             pending = {pool.submit(plan, i): i for i in range(assigned)}
             for done, future in enumerate(as_completed(pending), 1):

@@ -10,6 +10,8 @@ from .store import LOCAL_PENDING_WHERE, LOCAL_READY_WHERE, Conflict, asset_file_
 # Leave rollbacks and provider results first. A failed observation is diagnostic
 # work, not a prerequisite for reviewing other already available images.
 LOCAL_READY_ORDER = """CASE WHEN kind!='local_continuation' THEN 0
+    WHEN CASE WHEN json_valid(payload) THEN json_extract(payload,'$.action') END='parallel_merge' THEN 0
+    WHEN CASE WHEN json_valid(payload) THEN json_extract(payload,'$.from_parallel_merge') END IS NOT NULL THEN 0
     WHEN CASE WHEN json_valid(payload) THEN json_extract(payload,'$.reason') END='图片观察失败' THEN 2
     ELSE 1 END,rowid"""
 
@@ -22,7 +24,7 @@ def _split(db, payload, held):
     """Separate mixed batches by their durable targets, keeping evidence with its segment."""
     active, deferred = dict(payload), dict(payload)
     moved = remaining = False
-    for field in ('segment_ids','observation_ids','asset_ids','job_ids','budget_wait_ids','price_event_ids'):
+    for field in ('segment_ids','observation_ids','asset_ids','job_ids'):
         ids = payload.get(field)
         if not isinstance(ids, list) or not ids:
             continue
@@ -59,14 +61,7 @@ def _parts(db, event, held):
                 or data.get('preview_asset_id') or reason.startswith('预览') or reason == '旧视频可替换预览占位'
                 or data.get('action') == 'review_edit' or scheduler.preview_action(data)):
             return None, None
-        if data.get('price_event_id') and not data.get('price_event_ids'):
-            data['price_event_ids'] = [data['price_event_id']]
-        active, deferred = _split(db, data, held)
-        if deferred and data.get('price_event_id'):
-            for part in (active, deferred):
-                if part is not None:
-                    part.pop('price_event_id', None)
-        return active, deferred
+        return _split(db, data, held)
     except (ValueError, TypeError, AttributeError):
         return {}, None  # Keep the normal corrupt-event diagnostic path.
 
@@ -80,7 +75,28 @@ def next_event(db, *, ready=True, continuations_only=False):
     if held and not db.execute("SELECT 1 FROM segments WHERE paused=0 AND stage NOT IN ('剪辑','完成') LIMIT 1").fetchone():
         return None
     rows = db.execute(f"SELECT * FROM events WHERE {where} ORDER BY {LOCAL_READY_ORDER}", (time.time(),) if ready else ())
-    return next((row for row in rows if not held or _parts(db, row, held)[0] is not None), None)
+    eligible = (row for row in rows if not held or _parts(db,row,held)[0] is not None)
+    event = next(eligible,None)
+    if ready and event and event['kind']=='local_continuation':
+        try:
+            data = json.loads(event['payload'])
+        except ValueError:
+            return event  # The claim path records the damaged continuation.
+        if isinstance(data,dict) and data.get('action')=='parallel_merge' and data.get('stage')=='首帧':
+            # A frame may be waiting for a visual observation. Review the actual
+            # callbacks before the coordinator checks the final selected frames.
+            ids = set(data['segment_ids']) - held
+            for row in eligible:
+                if row['kind']!='local_continuation':continue
+                try: callback = json.loads(row['payload'])
+                except ValueError:continue
+                if (isinstance(callback,dict) and callback.get('reason')=='首帧观察已完成'
+                        and ids.intersection(callback.get('segment_ids',()))):
+                    return row
+            for row in db.execute("SELECT payload FROM events WHERE kind='visual_request' AND state='running'"):
+                if json.loads(row['payload']).get('request',{}).get('segment_id') in ids:
+                    return None
+    return event
 
 
 def claim_allowed(db, job, contract=None):
@@ -88,16 +104,24 @@ def claim_allowed(db, job, contract=None):
     held = _paused(db)
     if contract and 'paused_segments' in contract and set(contract['paused_segments']) != held:
         return False
-    if not held:
-        return True
-    if job['segment_id'] in held or not db.execute('SELECT 1 FROM segments WHERE paused=0 LIMIT 1').fetchone():
+    if held and (job['segment_id'] in held or not db.execute('SELECT 1 FROM segments WHERE paused=0 LIMIT 1').fetchone()):
         return False
     key = job['request_key'] or ''
     if not key.startswith('local:'):
         return True
     event = db.execute('SELECT kind,payload FROM events WHERE id=?',(key[6:].split(':retry:',1)[0],)).fetchone()
     if not event:
-        return False
+        return not held
+    if event['kind']=='local_continuation':
+        try:origin=json.loads(event['payload'])
+        except (TypeError,ValueError):return False
+        if not isinstance(origin,dict):return False
+        if origin.get('action')=='frame_patch':
+            from .frame_patch import active as active_patch
+            patch=active_patch(db,origin.get('segment_id'))
+            if not patch or patch['id']!=origin.get('frame_patch_id'):return False
+    if not held:
+        return True
     active, deferred = _parts(db, event, held)
     return active is not None and deferred is None
 
@@ -111,8 +135,10 @@ def claim(store, db, path, project_id):
         return None
     if db.execute("SELECT 1 FROM events WHERE kind='script_sync_pending' AND state='pending'").fetchone():
         return None
-    if db.execute("SELECT 1 FROM jobs WHERE kind='codex' AND state IN ('queued','running','unknown')").fetchone():
-        return None
+    from . import parallel
+    claimed = parallel.claim_pending(store,db,path,p)
+    if claimed is not False:
+        return claimed
     outdated=db.execute("""UPDATE events SET state='superseded',updated=? WHERE kind='video_result' AND state='pending'
         AND EXISTS (SELECT 1 FROM jobs old JOIN jobs newer ON newer.rowid>old.rowid AND newer.shot_id=old.shot_id
             AND newer.segment_version=old.segment_version AND newer.script_id=old.script_id
@@ -120,6 +146,7 @@ def claim(store, db, path, project_id):
             WHERE old.id=CASE WHEN json_valid(events.payload) THEN json_extract(events.payload,'$.job_id') ELSE NULL END
             AND NOT EXISTS (SELECT 1 FROM segments WHERE id=old.segment_id AND paused=1))""",(now(),)).rowcount
     if outdated:store.touch(db)
+    parallel.adoption_handoff(store,db,path,p)
     event = next_event(db)
     if not event:
         return None
@@ -152,9 +179,21 @@ def claim(store, db, path, project_id):
                     db.execute('UPDATE events SET payload=?,updated=? WHERE id=?',
                                (json.dumps(payload,ensure_ascii=False),now(),event['id']))
                     store.touch(db)
+            if payload.get('action')=='frame_patch':
+                from . import frame_patch
+                try:
+                    frame_patch.validate_scope(db,path,payload)
+                except (OSError,ValueError,TypeError,KeyError,RuntimeError) as exc:
+                    patch=frame_patch.active(db,payload.get('segment_id'))
+                    if patch and patch['id']==payload.get('frame_patch_id'):
+                        frame_patch.failure(store,db,patch,str(exc))
+                    return _supersede(store,db,event)
             for check in (_media, _storyboard, _segments, _dispatch, _visual, _preview):
                 if not check(store,db,path,p,event,payload):
                     return None
+            claimed = parallel.try_split(store,db,path,p,event,payload)
+            if claimed is not False:
+                return claimed
             action=scheduler.preview_action(payload)
             if action:
                 return _claim_preview(store,db,p,event,action)
@@ -358,15 +397,6 @@ def _segments(store,db,path,p,event,payload):
 
 
 def _dispatch(store,db,path,p,event,payload):
-    budget_release=payload.get('reason')=='预算预留已释放'
-    if budget_release:
-        job_ids=payload.get('job_ids') or []
-        actionable=any(db.execute("""SELECT 1 FROM jobs j JOIN segments s ON s.id=j.segment_id
-            WHERE j.id=? AND j.kind='video_retake' AND j.state='queued'
-            AND j.segment_version=s.version AND j.script_id=s.script_id""",(job_id,)).fetchone() for job_id in job_ids)
-        if not actionable:
-            return _supersede(store,db,event)
-        if db.execute("SELECT 1 FROM events WHERE kind='budget_sync_pending' AND state='pending'").fetchone():return None
     if payload.get('reason')=='视频提交前检查未通过':
         job_id=payload.get('failed_job_id')
         task=db.execute('SELECT state FROM jobs WHERE id=?',(job_id,)).fetchone()
@@ -427,11 +457,12 @@ def _replaced(db, event_id, info):
 def observation_state(db, path, root, observation_id, info):
     """Recheck both queue eligibility and immutable inputs, including at launch."""
     from .visual_observation import observation_inputs_current
+    from .frame_patch import observation_allowed
     if info.get('scope')=='reference':
         if not db.execute('SELECT 1 FROM project WHERE script_id=?',(info.get('script_id'),)).fetchone():
             return 'superseded'
     elif not db.execute("""SELECT 1 FROM segments WHERE id=? AND version=? AND script_id=? AND stage='首帧'""",
-                        (info.get('segment_id'),info.get('version'),info.get('script_id'))).fetchone():
+                        (info.get('segment_id'),info.get('version'),info.get('script_id'))).fetchone() and not observation_allowed(db,info):
         return 'superseded'
     if _replaced(db,info.get('request_id') or observation_id,info):
         return 'superseded'
@@ -514,6 +545,10 @@ def _visual(store,db,path,p,event,payload):
         if not row:continue
         info=json.loads(row['payload'])
         if (info.get('scope')=='reference')!=(reason=='参考图观察已完成'):continue
+        if info.get('frame_patch_id') and info['frame_patch_id']!=payload.get('frame_patch_id'):continue
+        if payload.get('action')=='frame_patch' and (
+                info.get('segment_id')!=payload.get('segment_id') or info.get('shot_id')!=payload.get('shot_id')):
+            continue
         state=observation_state(db,path,root,oid,info)
         if state=='current':
             current[oid]=info
@@ -557,15 +592,12 @@ def _preview(store,db,path,p,event,payload):
         old=db.execute("SELECT * FROM jobs WHERE id=? AND kind IN ('video','video_retake') AND state='completed'",(payload.get('job_id'),)).fetchone()
         if not old or not store.old_video_can_improve_preview(db,path,p,old):
             return _supersede(store,db,event)
-    independent = (payload.get('failed_job_id') or payload.get('price_event_id') or payload.get('price_event_ids')
+    independent = (payload.get('action')=='frame_patch' or payload.get('failed_job_id')
                    or payload.get('reason') in (
-                       '首帧观察已完成','参考图观察已完成','图片观察失败','分镜需复审','首帧衔接需修复','预算预留已释放',
+                       '首帧观察已完成','参考图观察已完成','图片观察失败','分镜需复审','首帧衔接需修复',
                        '复核已下载视频','Codex 异常退出','预览文件不可用','预览时间轴需核对','视频审查需复核',
                        '预览对白需核对','预览实片需审剪','素材文件需核对','素材恢复冲突','首帧候选无法观察','参考图候选无法观察',
                        '图片导入冲突需核对','续作事件数据损坏','旧视频可替换预览占位'))
     if not independent and p['state']=='预览完成' and not store.has_segment_work(db):
         return _supersede(store,db,event)
-    if payload.get('reason') in ('预算增加','预算预留释放后重新核对') and db.execute(
-            "SELECT 1 FROM events WHERE kind='budget_sync_pending' AND state='pending'").fetchone():
-        return False
     return True

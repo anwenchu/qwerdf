@@ -31,7 +31,7 @@ def capture(root, relative, job_id):
         if sidecar.get('preview') is not True or not isinstance(sidecar.get('clips'), list):
             raise ValueError('预览清单缺少镜头')
         record.update({key: sidecar.get(key) for key in
-                       ('fps', 'frame_count', 'timeline_duration', 'preview_job_id', 'manifest_version', 'cut_mode', 'cut_decisions_sha256')})
+                       ('fps', 'frame_count', 'timeline_duration', 'preview_job_id', 'manifest_version', 'cut_mode', 'cut_decisions_sha256', 'cut_version')})
         allowed = ('shot', 'take', 'source_path', 'source_sha256', 'in', 'out', 'duration', 'frame_count',
                    'padding', 'placeholder', 'placeholder_kind', 'issues', 'risks', 'review')
         record['clips'] = [{k: row.get(k) for k in allowed} for row in sidecar['clips']]
@@ -45,6 +45,11 @@ def capture(root, relative, job_id):
         for clip, actual, raw_clip in zip(record['clips'], parsed, sidecar['clips']):
             if 'input_fingerprint' in raw_clip:
                 clip['input_fingerprint'] = raw_clip['input_fingerprint']
+            for field in ('audio_in', 'title'):
+                if field in raw_clip:
+                    clip[field] = raw_clip[field]
+            if 'picture_frames' in raw_clip:
+                clip['picture_frames'] = raw_clip['picture_frames']
             if (not isinstance(clip['placeholder'], bool)
                     or not all(isinstance(clip[key], list) for key in ('risks','issues','padding'))):
                 raise ValueError('剪辑清单未完整记录占位和风险')
@@ -56,6 +61,8 @@ def capture(root, relative, job_id):
         if (type(record['frame_count']) is not int
                 or not math.isclose(record['timeline_duration'], parsed[-1]['end'], abs_tol=1e-6)):
             raise ValueError('预览总帧数与分镜清单不符')
+        if sidecar.get('score_status') in ('none','muted','outside','external','mixed'):
+            record['score_status'] = sidecar['score_status']
         record['verified'] = True
     except (OSError, ValueError, OverflowError, TypeError, KeyError, AttributeError, RecursionError):
         record['note'] = '缺少与本次剪辑任务和实际输出匹配的完整清单'
@@ -83,7 +90,7 @@ def cut_problem(db, project, manifest, path):
         config = read_json(root / 'project.json')
         if frame_rate(manifest.get('fps')) != frame_rate(config.get('fps')):
             return '剪辑清单与项目帧率不符'
-        validate_cut(db, project, config, read_json(root / 'shots.json'), manifest['clips'], rendered=True)
+        validate_cut(db, project, config, read_json(root / 'shots.json'), manifest['clips'], rendered=True, version=manifest.get('cut_version', 1))
     except ValueError as exc:
         return str(exc)
     except (OSError, KeyError, TypeError, RecursionError, OverflowError):
@@ -166,6 +173,8 @@ def attach_bindings(db, assets):
             data = json.loads(row['payload'])
             if (data['asset_id'],data['script_id'],data['path']) == (key,asset['script_id'],asset['path']):
                 asset['delivery'] = {k:data.get(k) for k in ('output_sha256','manifest_sha256','job_id','verified')}
+                if data.get('verified') and 'score_status' in data:
+                    asset['delivery']['score_status'] = data['score_status']
         except (KeyError, ValueError, TypeError, RecursionError):
             continue
 

@@ -6,10 +6,10 @@ from .store import Conflict
 
 
 def encode(plan):
-    if (not isinstance(plan,dict) or type(plan.get('version')) is not int or plan['version']!=1
+    if (not isinstance(plan,dict) or type(plan.get('version')) is not int or plan['version'] not in (1,2)
             or not isinstance(plan.get('clips'),list) or not plan['clips']
             or any(not isinstance(c,dict) for c in plan['clips'])):
-        raise ValueError('选剪清单需要 version 1 和完整的 clips 数组')
+        raise ValueError('选剪清单需要 version 1 或 2 和完整的 clips 数组')
     raw=json.dumps(plan,ensure_ascii=False,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
     if len(raw)>1024*1024:raise ValueError('选剪清单超过 1 MiB')
     return raw
@@ -35,7 +35,7 @@ def bind(store,db,job,plan):
         from .engine import project_engine_dir
         root = project_engine_dir(dict(project, path=store.path_for(project['id'])))
         try:
-            validate_cut(db, project, read_json(root / 'project.json'), read_json(root / 'shots.json'), plan['clips'])
+            validate_cut(db, project, read_json(root / 'project.json'), read_json(root / 'shots.json'), plan['clips'], version=plan['version'])
         except (OSError, ValueError) as exc:
             raise Conflict('选剪未登记，' + str(exc)) from exc
     store.event(db,'source_edit',dict(job_id=job,decisions=plan,sha256=signature(plan),
@@ -69,8 +69,8 @@ def _frame(seconds,fps):
     return round(pos)
 
 
-def validate_cut(db, project, config, board, clips=None, *, rendered=False):
-    """Validate the story timeline, then check each cut against its own planned frame count."""
+def validate_cut(db, project, config, board, clips=None, *, rendered=False, version=1):
+    """V1 is locked to paper windows. A native V2 cut redistributes real frames."""
     from .api_timing import kept_frames, validate_board
     validate_board(db, project, config, None, board)
     fps = frame_rate(config.get('fps'))
@@ -78,9 +78,11 @@ def validate_cut(db, project, config, board, clips=None, *, rendered=False):
     if (rendered or clips is not None) and (not isinstance(clips, list) or len(clips) != len(shots) or any(
             not isinstance(clip, dict) or clip.get('shot') != shot['id'] for shot,clip in zip(shots,clips))):
         raise ValueError('剪辑须按看板顺序覆盖每段的全部镜头')
+    flexible = version == 2 and clips is not None
+    if flexible and config.get('audio_mode') != 'native':
+        raise ValueError('按实拍调时只适用于原声项目')
+    total = 0
     for index, shot in enumerate(shots):
-        # The renderer floors each individual window, not their sum. A retimed
-        # source decision may shift a window, never borrow frames from another shot.
         seconds = shot['seconds']
         frames = kept_frames(shot, fps)
         if clips is None:
@@ -91,11 +93,17 @@ def validate_cut(db, project, config, board, clips=None, *, rendered=False):
         start, end = clip.get('in'), clip.get('out')
         if not rendered:
             start, end = _frame(start, fps) / fps, _frame(end, fps) / fps
+        if flexible and all(type(t) in (int, float) for t in (start, end)):
+            frames = _frame(end-start, fps)
+            total += frames
         if (any(type(t) not in (int, float) for t in (start, end))
                 or not 0 <= start < end <= seconds + 1e-6
                 or abs(end - start - frames / fps) > 1e-6
                 or (rendered and (type(clip.get('frame_count')) is not int or clip['frame_count'] != frames))):
             raise ValueError(f"{shot['id']} 应从 {seconds} 秒原片内剪入 {frames} 帧，不能用其他镜头补时")
+
+    if flexible and total != round(config['target_seconds'] * fps):
+        raise ValueError('按实拍调时须保留全片目标时长')
 
 
 def windows(clips,fps=None):
@@ -116,7 +124,8 @@ def windows(clips,fps=None):
 def verify(inputs,manifest):
     expected=inputs.get('cut_decisions_sha256')
     if expected or manifest.get('cut_mode')=='source_decisions' or manifest.get('cut_decisions_sha256'):
-        if (not expected or manifest.get('cut_mode')!='source_decisions'
+        if (not expected or (manifest.get('cut_version') or 1) != inputs.get('cut_version', 1)
+                or manifest.get('cut_mode')!='source_decisions'
                 or expected!=manifest.get('cut_decisions_sha256')):
             raise ValueError('剪辑未采用本次指定的选剪清单，未发布')
         clips=manifest.get('clips')

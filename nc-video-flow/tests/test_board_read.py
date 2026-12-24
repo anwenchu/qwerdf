@@ -24,7 +24,7 @@ class BoardReadTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.store = Store(root)
-        project = self.store.create('测试', 10, '9:16', '1')
+        project = self.store.create('测试', 10, '9:16', model='grok-imagine-video-1.5-lite',resolution='720p')
         self.pid, self.path = project['id'], Path(project['path'])
         self.script = self.store.save_draft(self.pid, '第一版')
         self.store.confirm_script(self.pid, self.script, 'initial')
@@ -57,7 +57,8 @@ class BoardReadTests(unittest.TestCase):
                        VALUES ('old',?,?,'video','failed',?,?,'t','t','original','accepted')""",
                        (self.seg, self.shot, self.script, version))
         body = {'model':'grok-imagine-video-1.5-lite','resolution':'720p','duration':5,'image':{'url':'redacted'}}
-        price = {'amount':'0.11'}
+        from video_flow.payment import request_spec
+        spec = request_spec(body)
         def confirm(plan_id):
             return retry(self.store,self.pid,'old','manual-key',expected_plan=plan_id)
         request = object.__new__(Handler)
@@ -65,47 +66,42 @@ class BoardReadTests(unittest.TestCase):
         request.headers = {'Origin':'http://127.0.0.1:12345'}
         request.command,request.path = 'POST',f'/api/projects/{self.pid}/jobs/old/retry'
         request.body = lambda:{'request_key':'manual-key'}
-        with patch('video_flow.executor._managed_plan', return_value=(body,price)) as planner:
+        with patch('video_flow.executor._managed_plan', return_value=(body,spec)) as planner:
             token = retry_plan(self.store,self.pid,'old')['plan_id']
-            for proposed in ((body,{'amount':'0.22'}),({**body,'duration':6},price)):
-                planner.return_value = proposed
+            for proposed in (dict(body,prompt='已更改'),dict(body,duration=6),dict(body,image=None)):
+                planner.return_value = proposed,request_spec(proposed)
                 with self.assertRaisesRegex(Conflict,'刷新后重新确认'):
                     confirm(token)
-            planner.return_value = (body,price)
+            planner.return_value = (body,spec)
             with patch.dict(os.environ,{'VIDEO_FLOW_ENABLE_AUTOMATION':'1','VIDEO_FLOW_SIMULATION':'0'}), \
                  patch('video_flow.server.compatibility.require_compatible'), \
                  self.assertRaisesRegex(Conflict,'缺少重试确认'):
                 request.dispatch()
-            with patch('video_flow.pricing.quote', return_value={'amount':'0.22'}), self.assertRaisesRegex(Conflict,'刷新后重新确认'):
-                confirm(token)
-            planner.return_value = (body,{'amount':'1.01'})
-            expensive = retry_plan(self.store,self.pid,'old')['plan_id']
-            with patch('video_flow.pricing.quote',return_value={'amount':'1.01'}), self.assertRaisesRegex(Conflict,'视频重做预算不足'):
-                confirm(expensive)
-            planner.return_value = (body,price)
             self.assertEqual(len(self.store.get(self.pid)['jobs']),1)
-            with patch('video_flow.pricing.quote', return_value=price):
-                new = confirm(token)
-            planner.side_effect = AssertionError('重放不应重新报价')
+            new = confirm(token)
+            planner.side_effect = AssertionError('重放不应重新规划')
             self.assertEqual(confirm(''),new)
             self.assertEqual(confirm('old-plan'),new)
         project = self.store.get(self.pid)
         self.assertEqual(len(project['jobs']),2)
-        self.assertEqual(project['jobs'][0]['cost'],'0.11')
+        detail=json.loads(project['jobs'][0]['detail'])
+        self.assertEqual(detail['spec'],spec)
+        self.assertEqual(detail['retry_confirmation']['plan_id'],token)
+        self.assertNotIn('pricing',detail)
         script = self.path/'skills/nc-drama/scripts/video.py'
         script.parent.mkdir(parents=True)
         script.touch()
         job = self.store.begin_video_submission(self.pid,new,require_storyboard=False)
         with patch('video_flow.executor.ENGINE',self.path), \
-             patch('video_flow.executor._managed_plan',return_value=(body,{'amount':'0.12'})), \
-             patch('video_flow.payment.authorize',side_effect=AssertionError('变价不允许签发付款许可')):
+             patch('video_flow.executor._managed_plan',return_value=(dict(body,duration=6),dict(spec,duration=6))), \
+             patch('video_flow.payment.authorize',side_effect=AssertionError('规格已变化，不能签发许可')):
             _submit_claimed(self.store,self.pid,new,project,self.path,job)
         result = self.store.get(self.pid)['jobs'][0]
         self.assertEqual((result['state'],result['acceptance']),('failed','not_accepted'))
         self.assertIn('刷新后重新确认',result['detail'])
 
     def test_terminal_blocks_rollback_without_changing_any_rows(self):
-        single_run.configure(self.store, self.pid, '1')
+        single_run.configure(self.store, self.pid)
         self.video()
         self.store.set_stage(self.pid, self.seg, '剪辑', 3, require_engine=True)
         with self.store.connect(self.path, True) as db:
@@ -133,17 +129,18 @@ class BoardReadTests(unittest.TestCase):
         self.store.rollback(self.pid, self.seg, '分镜', 3, confirm=True)
         self.assertEqual(self.store.get(self.pid)['segments'][0]['stage'], '分镜')
 
-    def test_single_run_payable_is_not_historical_reservation(self):
-        single_run.configure(self.store, self.pid, '1')
+    def test_single_run_rejection_retains_used_submission_slot(self):
+        single_run.configure(self.store, self.pid)
         with self.store.connect(self.path, True) as db:
             db.execute("INSERT INTO jobs(id,kind,state,created,updated) VALUES('j','video','unknown','t','t')")
-            single_run.reserve(self.store, db, {'kind':'video','id':'j'}, dict(single_run.policy(db),amount='0.26'))
-        self.assertEqual(self.store.get(self.pid)['single_run']['payable'], '0.26')
+            single_run.reserve(self.store, db, {'kind':'video','id':'j'}, dict(single_run.policy(db),image_count=1))
+        self.assertEqual(self.store.get(self.pid)['single_run']['used_submissions'], 1)
         with self.store.connect(self.path, True) as db:
-            db.execute("UPDATE jobs SET cost='0',state='failed',acceptance='not_accepted' WHERE id='j'")
+            db.execute("UPDATE jobs SET state='failed',acceptance='not_accepted' WHERE id='j'")
         run = self.store.get(self.pid)['single_run']
-        self.assertEqual((run['payable'], run['reserved'], run['used_submissions']), ('0','0.26',1))
-        self.assertIn('原预留 $0.26｜当前应付 $0', (self.path / '项目状态.md').read_text())
+        self.assertEqual((run['job_id'],run['used_submissions']),('j',1))
+        self.assertTrue({'payable','reserved','limit'}.isdisjoint(run))
+        self.assertIn('提交机会已用 1/1', (self.path / '项目状态.md').read_text())
 
     def test_advance_carries_source_but_rollback_and_late_arrivals_do_not(self):
         file = self.video()

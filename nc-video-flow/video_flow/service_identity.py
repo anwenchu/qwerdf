@@ -22,22 +22,13 @@ def single_run_status(db):
     reservation = db.execute("SELECT payload FROM events WHERE id=? AND kind='single_run_reservation'",
                              (RESERVATION,)).fetchone()
     terminal = db.execute("SELECT payload FROM events WHERE id='single-run-terminal' AND kind='run_outcome'").fetchone()
-    info = {'run_id': config['run_id'], 'limit': config['limit'], 'max_submissions': config['max_submissions'],
-            'used_submissions': int(reservation is not None), 'reserved': '0', 'payable': '0', 'terminal': None}
+    info = {'run_id': config['run_id'], 'max_submissions': config['max_submissions'],
+            'used_submissions': int(reservation is not None), 'terminal': None}
     if reservation:
-        # A rejected request can settle to zero without restoring the submission.
-        # Keep the original quote, and never infer a release from a missing job.
-        info['payable'] = None
         try:
-            data = json.loads(reservation['payload'])
-            info['reserved'] = data['pricing']['amount']
-            info['job_id'] = data['job_id']
-            if isinstance(info['job_id'], str):
-                job = db.execute("SELECT cost FROM jobs WHERE id=? AND kind='video'", (info['job_id'],)).fetchone()
-                if job:
-                    info['payable'] = job['cost']
+            info['job_id'] = json.loads(reservation['payload'])['job_id']
         except (ValueError, KeyError, TypeError):
-            info['reserved'] = None
+            info['job_id'] = None
     if terminal:
         from .worker import redact, redaction_environment
         try:

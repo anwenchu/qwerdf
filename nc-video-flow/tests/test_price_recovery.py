@@ -1,129 +1,86 @@
+"""Legacy pricing state is history only and cannot authorize new work."""
 import json
-import os
 import tempfile
 import unittest
-from offline_video_transport import confirmed_reservations
-from unittest.mock import Mock, patch
 
-from video_flow.pricing import monitor_waiting_prices
-from video_flow.store import Store
+from test_store import to_video
+from video_flow.store import Conflict, Store
 
 
-class PriceRecoveryTests(unittest.TestCase):
-    def setup_project(self,root):
-        s=Store(root);p=s.create('价格恢复',10,'9:16',1);pid=p['id']
-        script=s.save_draft(pid,'剧本');s.confirm_script(pid,script,'handoff')
-        job=s.claim_event(pid,'handoff')['job_id'];s.update_job(pid,job,'cancelled')
-        seg=s.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
-        shot=s.add_shot(pid,seg,{'position':1,'title':'镜','engine_id':'S001'})
-        data={'kind':'video_retake','segment_id':seg,'shot_id':shot,'model':'grok-imagine-video-1.5-lite',
-              'resolution':'480p','duration':5,'image_count':1,'issue_key':'test','request_key':'original-request'}
-        return s,pid,seg,data
+class LegacyWaitTests(unittest.TestCase):
+    def setUp(self):
+        root=tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        s=self.store=Store(root.name)
+        self.pid=pid=s.create('旧项目',10,'9:16')['id']
+        self.script=s.save_draft(pid,'剧本')
+        s.confirm_script(pid,self.script,'handoff')
+        self.seg=s.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
+        self.shot=s.add_shot(pid,self.seg,{'position':1,'title':'镜','engine_id':'S001'})
+        self.path=s.path_for(pid)
 
-    def monitor_once(self,store):
-        stop=Mock();stop.wait.side_effect=[False,True]
-        with patch.dict(os.environ,{'VIDEO_FLOW_ENABLE_AUTOMATION':'1'}),patch('video_flow.pricing.quote',return_value={'amount':'0.11'}):
-            monitor_waiting_prices(store,stop)
+    def test_restart_retires_pending_waits_without_creating_work_or_erasing_history(self):
+        s,p=self.store,self.pid
+        with s.connect(self.path,True) as db:
+            db.execute("UPDATE project SET budget='7.5',paused=1")
+            db.execute("UPDATE segments SET status='blocked',issue='视频价格待核实，其他工作可继续'")
+            db.execute("UPDATE events SET state='claimed' WHERE id='handoff'")
+            payload={'script_id':self.script,'shot_id':self.shot,'request':{'retry_of':'prior','amount':'1.00'}}
+            for kind,state in [('price_waiting','pending'),('budget_blocked','delivery_rejected'),
+                               ('budget_waiting','retry_ready'),('budget_sync_pending','pending')]:
+                s.event(db,kind,payload,state,kind)
+            s.event(db,'budget_waiting',payload,'completed','history')
+            s.event(db,'local_continuation',dict(payload,reason='视频价格已恢复'),'pending','resume')
+        s.recover_after_restart()
+        s.recover_after_restart()
+        for event in ('budget_waiting','price_waiting','budget_blocked','budget_sync_pending','resume'):
+            self.assertEqual(s.event_by_id(p,event)['state'],'superseded')
+        self.assertEqual(s.event_by_id(p,'history')['state'],'completed')
+        self.assertEqual(json.loads(s.event_by_id(p,'history')['payload']),payload)
+        with s.connect(self.path) as db:
+            self.assertEqual(db.execute('SELECT budget FROM project').fetchone()[0],'7.5')
+        board=s.get(p)
+        self.assertTrue(board['paused'])
+        self.assertFalse(board['segments'][0]['issue'])
+        self.assertFalse(board['jobs'])
+        self.assertFalse(s.events(p,'local_continuation','pending'))
+        self.assertFalse(s.events(p,'video_dispatch'))
 
-    def test_price_recovery_queues_local_codex_once_without_video(self):
-        with tempfile.TemporaryDirectory() as root:
-            s,pid,seg,data=self.setup_project(root)
-            s.note_price_wait(pid,data);s.note_price_wait(pid,data)
-            self.assertEqual(len(s.events(pid,'price_waiting','pending')),1)
-            self.assertEqual(s.get(pid)['segments'][0]['status'],'blocked')
-            self.monitor_once(s);self.monitor_once(s)
-            self.assertEqual(len(s.events(pid,'price_waiting','completed')),1)
-            self.assertEqual(len(s.events(pid,'local_continuation','pending')),1)
-            price=s.events(pid,'price_waiting','completed')[0]
-            self.assertEqual(json.loads(price['payload'])['issue_key'],'test')
-            self.assertEqual(json.loads(price['payload'])['request_key'],'original-request')
-            self.assertEqual(json.loads(s.events(pid,'local_continuation','pending')[0]['payload'])['price_event_id'],price['id'])
-            self.assertEqual(s.get(pid)['segments'][0]['status'],'pending')
-            self.assertFalse(any(j['kind'] in ('video','video_retake') for j in s.get(pid)['jobs']))
+    def test_restart_preserves_real_block_and_prior_video(self):
+        s,p=self.store,self.pid
+        (self.path/'assets'/'old.mp4').write_bytes(b'fixture')
+        asset=s.add_asset(p,dict(kind='video',path='assets/old.mp4',shot_id=self.shot,segment_id=self.seg,
+                                 segment_version=1,script_id=self.script))
+        with s.connect(self.path,True) as db:
+            db.execute("UPDATE segments SET status='blocked',issue='首帧复审未通过'")
+            s.event(db,'price_waiting',{'shot_id':self.shot},'pending')
+        s.recover_after_restart()
+        board=s.get(p)
+        self.assertEqual(board['segments'][0]['status'],'blocked')
+        self.assertEqual(board['segments'][0]['issue'],'首帧复审未通过')
+        self.assertEqual(board['assets'][0]['id'],asset)
+        with self.assertRaisesRegex(Conflict,'已有视频任务或素材'):
+            s.start_job(p,dict(kind='video',segment_id=self.seg,shot_id=self.shot,request_key='duplicate'))
 
-    def test_paused_or_stale_work_is_not_resumed(self):
-        with tempfile.TemporaryDirectory() as root:
-            s,pid,seg,data=self.setup_project(root);s.note_price_wait(pid,data)
-            s.set_paused(pid,True);self.monitor_once(s)
-            self.assertEqual(len(s.events(pid,'price_waiting','pending')),1)
-            s.set_paused(pid,False)
-            # A user rollback changes the segment version before prices recover.
-            s.rollback(pid,seg,'剧本',1)
-            self.monitor_once(s)
-            self.assertEqual(len(s.events(pid,'price_waiting','superseded')),1)
-            self.assertFalse(any(j['kind'] in ('video','video_retake') for j in s.get(pid)['jobs']))
+    def test_old_price_only_confirmation_is_not_a_fresh_submission_permit(self):
+        s,p=self.store,self.pid
+        version=to_video(s,p,self.seg)
+        intent=dict(source='board',previous_job=None,retry_of='asset:old',amount='1.00',issue_key='hands',
+                    shot_id=self.shot,script_id=self.script,segment_version=version,plan_id='a'*64)
+        detail=json.dumps({'pricing':{'amount':'1.00'},'retry_confirmation':intent})
+        with s.connect(self.path,True) as db:
+            db.execute("""INSERT INTO jobs(id,kind,state,segment_id,shot_id,script_id,segment_version,issue_key,
+                          automatic,cost,detail,created,updated) VALUES
+                          ('old','video_retake','queued',?,?,?,?,'hands',0,'1.00',?,'t','t')""",
+                       (self.seg,self.shot,self.script,version,detail))
+        with self.assertRaisesRegex(Conflict,'重新确认'):
+            s.begin_video_submission(p,'old',require_storyboard=False)
+        self.assertFalse(s.events(p,'video_submitting'))
+        self.assertEqual(s.job_status(p,'old')['state'],'queued')
 
-    def test_old_unpriceable_wait_cannot_block_current_version(self):
-        with tempfile.TemporaryDirectory() as root:
-            s,pid,seg,data=self.setup_project(root)
-            s.note_price_wait(pid,{**data,'duration':4,'request_key':'old'})
-            s.rollback(pid,seg,'剧本',1)
-            s.note_price_wait(pid,{**data,'request_key':'current'})
-            def quoted(_model,_resolution,duration,_images):
-                if str(duration)=='4':raise ValueError('旧规格价格无法查询')
-                return {'amount':'0.11'}
-            stop=Mock();stop.wait.side_effect=[False,True]
-            with patch.dict(os.environ,{'VIDEO_FLOW_ENABLE_AUTOMATION':'1'}),patch('video_flow.pricing.quote',side_effect=quoted) as quote:
-                monitor_waiting_prices(s,stop)
-            self.assertEqual(len(s.events(pid,'price_waiting','superseded')),1)
-            self.assertEqual(len(s.events(pid,'price_waiting','completed')),1)
-            self.assertEqual(s.get(pid)['segments'][0]['status'],'pending')
-            self.assertEqual(quote.call_count,1)
-            self.assertFalse(any(j['kind'] in ('video','video_retake') for j in s.get(pid)['jobs']))
-
-    def test_one_unavailable_model_is_checked_once_per_scan_and_does_not_block_other(self):
-        with tempfile.TemporaryDirectory() as root:
-            s,pid,seg,data=self.setup_project(root)
-            second=s.add_shot(pid,seg,{'position':2,'title':'镜二','engine_id':'S002'})
-            third=s.add_shot(pid,seg,{'position':3,'title':'镜三','engine_id':'S003'})
-            s.note_price_wait(pid,{**data,'request_key':'one'})
-            s.note_price_wait(pid,{**data,'shot_id':second,'request_key':'two'})
-            s.note_price_wait(pid,{**data,'shot_id':third,'model':'grok-imagine-video-1.5','request_key':'three'})
-            def quote(model,*_args):
-                if model.endswith('-lite'):raise ValueError('价格待核实：无法读取或识别官方价格')
-                return {'amount':'0.4'}
-            stop=Mock();stop.wait.side_effect=[False,True]
-            with patch.dict(os.environ,{'VIDEO_FLOW_ENABLE_AUTOMATION':'1'}),patch('video_flow.pricing.quote',side_effect=quote) as check:
-                monitor_waiting_prices(s,stop)
-            self.assertEqual(check.call_count,2)
-            self.assertEqual(len(s.events(pid,'price_waiting','pending')),2)
-            self.assertEqual(len(s.events(pid,'price_waiting','completed')),1)
-
-    def test_waiting_only_for_price_does_not_loop_codex_or_wake_bot(self):
-        with tempfile.TemporaryDirectory() as root:
-            s=Store(root);p=s.create('仅等待价格',10,'9:16',1);pid=p['id']
-            script=s.save_draft(pid,'剧本');s.confirm_script(pid,script,'handoff')
-            codex=s.claim_event(pid,'handoff')['job_id']
-            seg=s.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
-            shot=s.add_shot(pid,seg,{'position':1,'title':'镜','engine_id':'S001'})
-            s.note_price_wait(pid,{'kind':'video_retake','segment_id':seg,'shot_id':shot,
-                                   'model':'grok-imagine-video-1.5-lite','resolution':'480p','duration':5})
-            s.update_job(pid,codex,'completed')
-            self.assertFalse(s.events(pid,'local_continuation','pending'))
-            self.assertFalse(s.events(pid,'coordination_required','pending'))
-            self.monitor_once(s)
-            self.assertEqual(len(s.events(pid,'local_continuation','pending')),1)
-
-    @confirmed_reservations
-    def test_already_created_request_is_not_rescheduled_when_price_recovers(self):
-        with tempfile.TemporaryDirectory() as root:
-            s,pid,seg,data=self.setup_project(root);s.note_price_wait(pid,data)
-            # Another caller has already created this exact request before the monitor runs.
-            with patch('video_flow.pricing.quote',return_value={'amount':'0.11'}):
-                job=s.start_job(pid,data)
-            self.monitor_once(s)
-            self.assertEqual(len(s.events(pid,'price_waiting','completed')),1)
-            self.assertFalse(s.events(pid,'local_continuation','pending'))
-            self.assertEqual([j['id'] for j in s.get(pid)['jobs'] if j['kind']=='video_retake'],[job])
-
-    def test_multiple_recovered_prices_share_one_continuation_with_contexts(self):
-        with tempfile.TemporaryDirectory() as root:
-            s,pid,seg,data=self.setup_project(root)
-            other=s.add_shot(pid,seg,{'position':2,'title':'第二镜','engine_id':'S002'})
-            s.note_price_wait(pid,data)
-            s.note_price_wait(pid,{**data,'shot_id':other,'request_key':'second','issue_key':'other'})
-            self.monitor_once(s)
-            self.assertEqual(len(s.events(pid,'price_waiting','completed')),2)
-            continuations=s.events(pid,'local_continuation','pending');self.assertEqual(len(continuations),1)
-            context=json.loads(continuations[0]['payload'])
-            self.assertEqual(set(context['price_event_ids']),{e['id'] for e in s.events(pid,'price_waiting','completed')})
+    def test_stale_wait_id_cannot_bypass_new_confirmation(self):
+        s,p=self.store,self.pid
+        with self.assertRaisesRegex(Conflict,'重新确认'):
+            s.start_job(p,dict(kind='video',segment_id=self.seg,shot_id=self.shot,request_key='resumed',
+                               retry_wait_id='old-wait'))
+        self.assertFalse(s.get(p)['jobs'])

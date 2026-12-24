@@ -12,6 +12,54 @@ from .production_script import manifest, verify
 from .store import Conflict
 
 
+def partial_scope(db, path, project):
+    """Only a contiguous run of fully registered segments may use a shorter shot list."""
+    from .parallel import enabled
+    from .parallel_context import basis
+    if not enabled(db):
+        return None
+    rows = db.execute("""SELECT s.id,s.paused,s.status,count(h.id) AS n FROM segments s
+                         LEFT JOIN shots h ON s.id=h.segment_id GROUP BY s.id ORDER BY s.position""").fetchall()
+    missing = [r for r in rows if not r['n']]
+    if not missing:
+        return None
+    if any(not r['paused'] and r['status'] != 'blocked' for r in missing):
+        raise Conflict('请先补齐所有活动段的真实分镜，再登记制作计划')
+    indexes = [i for i, r in enumerate(rows) if r['n']]
+    if not indexes or indexes[-1] - indexes[0] + 1 != len(indexes):
+        raise Conflict('现有镜头未形成连续段组，不能跨过缺镜段伪造交接')
+    shots = db.execute("""SELECT h.engine_id FROM shots h JOIN segments s ON s.id=h.segment_id
+                          ORDER BY s.position,h.position,h.id""").fetchall()
+    return {'basis': basis(db, path, project), 'deferred': [r['id'] for r in missing],
+            'included': [rows[i]['id'] for i in indexes], 'shots': [r[0] for r in shots]}
+
+
+def validate_coverage(db, path, project, config, scopes, board, *, preflight=False):
+    """Final assembly keeps the full-board check. Preflight must match the actual registered scope."""
+    from .api_timing import validate_board
+    from .av_media import digest, read_json
+    from .parallel import enabled
+    partial = partial_scope(db, path, project)
+    if partial and any('chapter' in s for s in scopes):
+        raise Conflict('跨章角色与交接须全片核对，请先完整登记各章分镜')
+    validate_board(db, project, config, scopes, board, deferred=partial['deferred'] if partial else ())
+    parallel = enabled(db)
+    if parallel:
+        from .parallel_context import require_cast
+        require_cast(db,board,config.get('characters',[]))
+    if preflight:
+        row = db.execute("""SELECT payload FROM events WHERE kind='production_plan' AND state='completed'
+                            AND json_extract(payload,'$.script_id')=? ORDER BY rowid DESC LIMIT 1""",
+                         (project['script_id'],)).fetchone()
+        saved = json.loads(row[0]) if row else {}
+        if parallel or saved.get('partial_scope'):
+            root = project_engine_dir(dict(project, path=path))
+            plan = read_json(root / 'workflow.json').get('plan')
+            if (not plan or saved.get('partial_scope') != partial or digest(plan) != saved.get('plan_sha256')):
+                raise Conflict('制作计划已变化或未登记，请按实际分镜重新统一计划与审查')
+    return partial
+
+
 def apply(store,project_id,script_id,plan,expected_board_sha256,request_key):
     if not isinstance(plan,dict) or not plan:raise ValueError('需要实际制作计划')
     if not isinstance(expected_board_sha256,str) or len(expected_board_sha256)!=64:raise ValueError('需要当前分镜 SHA256')
@@ -47,8 +95,9 @@ def apply(store,project_id,script_id,plan,expected_board_sha256,request_key):
                 coverage={'source_sha256':mapping['source_sha256'],'script_sha256':mapping['sha256'],
                           'manifest':manifest(db,project,mapping)}
                 if project['api_seconds']:
-                    from .api_timing import validate_board
-                    validate_board(db, project, config, coverage['manifest'], json.loads(board.read_bytes()))
+                    partial = validate_coverage(db, path, project, config, coverage['manifest'], json.loads(board.read_bytes()))
+                    if partial:
+                        coverage['partial_scope'] = partial
                 if mapping.get('chapters'):
                     from .chapters import shared_cast
                     coverage['shared_cast'] = shared_cast(db,coverage['manifest'],config,
@@ -58,7 +107,8 @@ def apply(store,project_id,script_id,plan,expected_board_sha256,request_key):
             try:workflow_before=hashlib.sha256(workflow.read_bytes()).hexdigest()
             except FileNotFoundError:workflow_before='missing'
             if previous:
-                if any(old.get(key)!=value for key,value in coverage.items()):
+                if (old.get('partial_scope') != coverage.get('partial_scope')
+                        or any(old.get(key)!=value for key,value in coverage.items())):
                     raise Conflict('制作计划的原文、段落或节拍归属已变化，请重新核对')
                 if old.get('workflow_before_sha256')!=workflow_before:
                     raise Conflict('引擎制作计划已变化，需重新核对后再处理')
@@ -95,12 +145,21 @@ def apply(store,project_id,script_id,plan,expected_board_sha256,request_key):
             raise Conflict('制作计划结果不明，请先核对原记录') from exc
         result=subprocess.CompletedProcess(process.args,process.returncode,stdout,stderr)
         with store.connect(path,True) as db:
-            if result.returncode:
-                detail=(result.stderr.strip().splitlines() or ['引擎检查未通过'])[-1][:500]
+            detail = (result.stderr.strip().splitlines() or ['引擎检查未通过'])[-1][:500] if result.returncode else ''
+            if not detail and coverage.get('partial_scope'):
+                try:
+                    current = db.execute('SELECT * FROM project').fetchone()
+                    if (current['paused'] or current['script_id'] != script_id
+                            or partial_scope(db, path, current) != coverage['partial_scope']
+                            or board.is_symlink() or hashlib.sha256(board.read_bytes()).hexdigest() != expected_board_sha256):
+                        detail = '登记期间段落范围或分镜已变化'
+                except (Conflict, OSError) as exc:
+                    detail = str(exc)
+            if detail:
                 db.execute("UPDATE events SET state='conflict',error=? WHERE id=?",(detail,eid));store.touch(db)
             else:
                 db.execute("UPDATE events SET state='completed' WHERE id=?",(eid,));store.touch(db)
-        if result.returncode:raise Conflict('制作计划未完成：'+detail+'；先核对原记录')
+        if detail:raise Conflict('制作计划未完成：'+detail+'；先核对原记录')
         return {'id':eid,'state':'completed'}
 
 
@@ -139,6 +198,10 @@ def recover(store, projects=None):
                         if workflow.is_symlink() or board.is_symlink() or workflow.read_bytes()!=raw:continue
                         if hashlib.sha256(board.read_bytes()).hexdigest()!=payload['expected_board_sha256']:continue
                         if source(db,path,payload['script_id'])[0]!=root:continue
+                        if payload.get('partial_scope'):
+                            current = db.execute('SELECT * FROM project').fetchone()
+                            if partial_scope(db, path, current) != payload['partial_scope']:
+                                continue
                         changed=db.execute("UPDATE events SET state='completed',error='',updated=datetime('now') WHERE id=? AND state='pending'",(row['id'],)).rowcount
                         if changed:
                             store.touch(db)

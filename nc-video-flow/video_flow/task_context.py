@@ -4,7 +4,7 @@ import os
 import subprocess
 from dataclasses import dataclass, field
 
-from .production_prompt import build, task_scope, FRAME_RESOLUTIONS
+from .production_prompt import build, task_scope, scene_craft, FRAME_RESOLUTIONS
 
 
 class VisualInputsChanged(Exception):
@@ -48,19 +48,36 @@ def prepare_task(store, project, job, production, engine):
     kind = event['kind'] if event else ''
     details = json.loads(event['payload']) if event else {}
     reason = details.get('reason', '')
+    if details.get('action')=='frame_patch':
+        from .frame_patch_task import prepare
+        try:
+            task = prepare(store,project,job,details,task)
+            task.prompt += f'\n技能目录 {engine}/skills/。' + scene_craft('首帧')
+            return task
+        except (ValueError,OSError,RuntimeError,KeyError,TypeError,IndexError,subprocess.SubprocessError) as exc:
+            task.cleanup()
+            raise VisualAttachmentUnavailable() from exc
+    from . import parallel_prompt
+    if (job.get('request_key') or '').startswith('local:parallel-'):
+        task.prompt = parallel_prompt.worker(store,project,job,production,details,engine=engine)
+        return task
     if kind == 'local_continuation' and details.get('action') == 'finish_frame_reviews':
         return _finish_frame_reviews(store, project, job, engine, details)
     if kind == 'local_continuation' and details.get('action') == 'frame_cut_repair':
         return _cut_repair(store, project, job, production, engine, details)
     stage, focus = task_scope(project, kind, details)
+    if details.get('action')=='parallel_merge':
+        stage = '分镜'
+        focus.sort(key=lambda item: not (item.get('target') and item['stage']=='分镜'))
     if kind == 'local_continuation' and details.get('reuse_only'):
         if reason != '首帧观察已完成' or not details.get('observation_ids'):
             raise VisualAttachmentUnavailable()
         task.prompt = _bound_review(project, job, production, engine)
     else:
         task.prompt = build(project, job, production, engine, stage=stage, focus=focus)
-        from .chapters import prepare
-        prepare(task,project,job)
+        if details.get('action')!='parallel_merge':
+            from .chapters import prepare
+            prepare(task,project,job)
     try:
         if kind == 'rollback_requested':
             task.prompt += _rollback(details)
@@ -98,7 +115,28 @@ def prepare_task(store, project, job, production, engine):
             from .action_match import attach
             repair=details.get('failed_job_id') if reason=='视频提交前检查未通过' else None
             limited = any(s.get('paused') for s in project.get('segments', []))
-            attach(store, project, task, focus if limited or details.get('action')=='continue_ready' or repair else [], repair=repair)
+            scope = focus if limited or details.get('action')=='continue_ready' or repair else []
+            attach(store, project, task, scope, repair=repair)
+            if not repair and kind in ('','script_confirmed','local_continuation','video_result'):
+                from .shot_schedule import brief
+                callback=kind=='video_result'
+                if not callback:
+                    brief(store, project, task, scope)
+                if (any(m.get('match') or m.get('design') for m in task.manifest)
+                        and (not callback or any(m.get('video_job_id')==details.get('job_id') for m in task.manifest))):
+                    pid,jid=project['id'],job['id']
+                    if callback:
+                        task.prompt+=('\n本轮只审回片，不提交视频。先给本次回片镜登记带 --video-sample-job 的真实逐镜待核记录。'
+                                      '以下修复申请只限接续本次回片的紧邻未拍镜。需实见本次出点和该镜首帧对照，'
+                                      '已拍原片有明确阻断时保留阻断。申请交给服务另开任务，不能自行改图。')
+                    task.prompt+=f"""
+已拍镜的失败记录留给剪辑，不重拍，也不重复审查。普通制作任务应继续核对未拍镜。先看前镜的实际剪出点及剩余可用动作，再看后镜起幅。换机位允许省略中间动作。若明确看到后镜的人物站位、让出的空间或动作方向相反，检查能否只调整未拍镜起幅，保住原定剧情、台词和人物身份。不能接上时禁止首拍。
+视频阶段若本轮实际附图确认某个未拍目标镜的首帧与前镜原片或相邻设计冲突，先复核真实镜序、预剪、原始参考、同一道具相邻多镜和已有候选，不能只因画面不同就推定哪张有错。只修能定位到具体镜头的首帧缺陷。单纯缺片、音画未核实、已拍镜问题一律不得触发修图。
+先登记本轮视频逐镜 review，--stage 视频 --verdict uninspected --shot <有问题的未拍看板镜头ID> --job-id {jid}，记录对照与修正依据。然后以该镜执行 repair-stage {pid} <段落ID> --job {jid} --project-script-id {job['script_id']} --script-id <本段剧本ID> --version <本段版本> --stage 首帧 --shot <同一看板镜头ID> --review-id <本轮视频逐镜审查ID> --reason <具体可见差异及只改本镜的修正方案至少12字>。不可整段回退。若成功，立即结束进度并用 done 交回服务，stage 填视频，evidence_ids 填该逐镜审查ID。此类修复由后续单镜任务处理，本轮严禁自行制图、推进、重发或重拍。"""
+        if (kind in ('','script_confirmed','local_continuation') and not details.get('reuse_only')
+                and details.get('action') in (None,'parallel_merge','continue_ready')
+                and reason not in ('首帧观察已完成','参考图观察已完成','图片观察失败')):
+            task.prompt += parallel_prompt.coordinator(project,details)
         if os.environ.get('VIDEO_FLOW_SIMULATION') == '1':
             from .simulation_prompts import guidance
             task.prompt += guidance(project, kind, reason, task.images)
@@ -136,6 +174,7 @@ def _cut_repair(store, project, job, production, engine, details):
         sid = details['segment_id']
         task.prompt = f'''本轮仅诊断并修复 {details['engine_shot']} 的首帧衔接。项目 {project['path']}，引擎目录 {production}。
 读取 {engine}/skills/ 下 nc-drama 自动模式、nc-drama-director、nc-drama-art、nc-drama-review。
+{scene_craft('首帧').strip()}
 用 python3 -m video_flow.cli progress {pid}、context {pid} {sid} 和 frame-evidence {pid} {sid} 核对实际驳回原因、前后镜和当前版本。
 项目暂停、自动制作关闭、来源冲突、hold 或版本已变即停止。只通过项目服务写入，禁止输出密钥或直改制作文件。
 第 1 张是被驳回的当前图，后续各张是同镜历史候选。按附图顺序的编号为 {', '.join(ids)}。
@@ -165,13 +204,13 @@ def _finish_frame_reviews(store, project, job, engine, details):
                 or segment['script_id']!=script or p['script_id']!=details['script_id']
                 or store.frame_visual_evidence_problem(db,path,p,segment)):
             raise VisualInputsChanged()
-    return Task(prompt=f'''原任务在逐镜审查已落库后断线。本轮只完成 {sid} 的整段首帧衔接审查与阶段推进。
+    return Task(prompt=f'''原任务在逐镜审查已落库后断线。本轮只核实 {sid} 的首帧推进条件并推进。
 读取 {engine}/skills/nc-drama/references/automatic-mode.md 与 nc-drama-review。用 python3 -m video_flow.cli progress {pid}、
 context {pid} {sid} 和 frame-evidence {pid} {sid} 核对自动开关、暂停、剧本、版本、三者对应的审查记录和当前绑定。
 自动关闭、暂停、来源冲突、引擎 hold、版本改变时停止。未附图片，不声称本轮亲见。保留已登记的逐镜判定。
-结合逐镜证据、分镜、道具动作和相邻切点核实连续性。具体疑点或证据不足如实交接，不能为推进而补签。
-缺少整段结论时登记 review {pid} {sid} --stage 首帧 --version {version} --script-id {script} --job-id {jid} --verdict <结论> --evidence <依据>。
-整段有效通过后只做 advance {pid} {sid} --stage 视频 --version {version} --job-id {jid}，以 advance 编号和推进后版本交接 done。
+复用有效凭据。只有已登记的整段问题或变动接点才核实关联动作。具体疑点或证据不足如实交接，不能为推进而补签。
+仅有未解决的整段问题或过期整段记录时登记 review {pid} {sid} --stage 首帧 --version {version} --script-id {script} --job-id {jid} --verdict <结论> --evidence <依据>。
+逐镜附图有效通过且无整段阻断后只做 advance {pid} {sid} --stage 视频 --version {version} --job-id {jid}，以 advance 编号和推进后版本交接 done。
 不能改素材、重新观察、重新生成、重做逐镜审查或提交视频。下一阶段由服务另行派单。''')
 
 
@@ -179,7 +218,8 @@ def _bound_review(project, job, production, engine):
     """Recover a rejected receipt with fresh eyes, without asking for new art."""
     pid, jid = project['id'], job['id']
     return f'''本轮只复审当前已绑定的原图。项目 {project['path']}，引擎目录 {production}，正式稿 {job['script_id']}。
-读取 {engine}/skills/ 下 nc-drama 及自动模式、nc-drama-art 和 nc-drama-review 的规则。遵守原有完整审查标准，不能补签。
+读取 {engine}/skills/ 下 nc-drama 及自动模式、nc-drama-art 和 nc-drama-review 的规则。只核影响剧情和明显穿帮的问题，不能补签。
+{scene_craft('首帧').strip()}
 用 python3 -m video_flow.cli progress {pid} 和 context {pid} <段落ID> 核实版本、相邻接切、原有审查与任务。
 暂停、自动制作关闭、来源冲突、版本变化或引擎 workflow.json 有 hold 时停止。只能通过本机项目服务登记审查和进度，不输出密钥。
 先用 job {pid} --kind review --segment <段落ID> --segment-version <版本> --script-id <段落稿> --request-key progress:{jid}:review 登记本轮进度，
@@ -190,7 +230,7 @@ def _bound_review(project, job, production, engine):
 {FRAME_RESOLUTIONS}
 只处理附图镜头，保留其他镜头的有效证据。关键疑点须保留待检查，真实阻断如实记录，不能强行通过。
 检查 frame-evidence {pid} <段落ID>。若仍有其他待审附图，结束本轮并让队列继续，已完成的本镜用新审查 ID 交接。
-仅当逐镜凭据完整、整段及相邻接切实审无阻断时才做整段 review 并 advance，均带 --job-id {jid}，不在本轮提交视频。'''
+逐镜凭据完整、接切无阻断且没有既存整段记录时直接 advance。已有整段问题只对该问题复核并登记。均带 --job-id {jid}，不在本轮提交视频。'''
 
 
 def _rollback(details):
@@ -218,6 +258,9 @@ def _video(store, project, production, job_id, details, task):
                '。读取当前状态，进行实际能力范围内的 review；无法看听时标为待检查并继续允许的预览，不要虚构结论或重复提交。')
     if details.get('result')=='completed' and (os.environ.get('VIDEO_FLOW_SIMULATION')!='1' or
             os.environ.get('VIDEO_FLOW_SIMULATION_VIDEO_SAMPLES')=='1'):
+        prompt += ('\n回片核查完成后以 done 和真实审查记录交接。下一镜起势需核对时由普通制作任务接手，'
+                   '有本轮专门的附图修复申请指引时按指引交接。done 只表示本轮核查结束，'
+                   '无法判定的声音和动作仍记待核。若已拍原片本身有明确阻断，保留原片和阻断，不重拍。')
         directory=None
         try:
             from .video_frames import snapshot as video_snapshot
@@ -257,7 +300,7 @@ def _video(store, project, production, job_id, details, task):
     if failed and failed['state']=='failed' and failed.get('acceptance')=='not_accepted' and '首帧' in (failed.get('detail') or ''):
         prompt += ('\n该视频请求因首帧核对失败而明确未提交。先核对当前首帧绑定和文件，仍有阻断时用 repair-stage 回退到首帧阶段后修复；'
                    '已有图片经实际检查仍适用时优先按复用流程重新绑定，无需重生。若同段还有已提交或状态不明的视频，'
-                   '遵守回退时的二次确认，不能自行伪造确认；先推进其他段落。修复并复审后按现有任务和预算规则继续。')
+                   '遵守回退时的二次确认，不能自行伪造确认；先推进其他段落。修复并复审后按现有任务和授权规则继续。')
     return prompt
 
 
@@ -305,6 +348,7 @@ def _observation(store, project, production, job_id, details, task, *, retry=Fal
                 task.manifest.append({'path':image,'sha256':item['sha256'],
                     'observation_id':observation_id,'asset_id':item.get('asset_id')})
             attachment_map.append({'observation_id':observation_id,'image':first,
+                'candidate_id':(record.get('candidate') or {}).get('candidate_id'),
                 'references':[{'image':first+i+1,'asset_id':ref.get('asset_id',''),
                                'candidate_id':ref.get('candidate_id','')}
                               for i,ref in enumerate(record['references'])]})
@@ -333,8 +377,8 @@ def _observation(store, project, production, job_id, details, task, *, retry=Fal
                '观察对应特定图片；文件和设定一致不代表该图就是当前绑定的首帧。'
                '对已绑定首帧作判断前，须用 `python3 -m video_flow.cli visual-check '+project_id+' <观察记录ID>` 核对 current_version、inputs_match 均为 true 且 binding_state 为 matched；'
                'different 或 unavailable 时仅可将该观察用于其原候选，不得当作当前绑定首帧的观察。'
-               '若分项观察标记 issue，核对其具体可见依据并记录相应问题；unknown 要保留不能确认的原因。'+FRAME_RESOLUTIONS+
-               '结合本镜剧情、可见范围和实际参考依赖，分别记录影响当前画面质量或接切的关键不确定项，以及不适用或不影响本镜的不确定项；'
+               '只核实际附图的关键疑点，其他观察保留即可。'+FRAME_RESOLUTIONS+
+               '只记录阻碍理解本镜剧情或接切的关键疑点。'
                '例如空镜没有人物参考不等于角色不一致，画外身体部位也不应仅因不可见就判断为畸形。'
                '不能核对关键角色、必要道具或起始状态时仍须待检查；不要仅为消除无关 unknown 重生成。'
                '关键角色一致性或必要服装状态待核实时，先核对剧本、角色设定及已接纳参考图，'
@@ -357,7 +401,16 @@ def _observation(store, project, production, job_id, details, task, *, retry=Fal
                '跨资产复用先创建普通首帧计划并按其 fingerprint 和 flow-plan-id 导入，不要把 --reuse 用于尚未导入的其他资产。'
                '参考图不满足镜头构图、动作或其他要求时不得强行复用。没有可用候选时按照现有美术计划与版本规则修复或重新设计，'
                '再对新候选发起观察并复查。无法确定或没有明确问题时标记 uninspected，继续其他可做工作。'
-               '观察描述不等于视觉审查通过；除明确附入本会话的图片外，不得冒充亲自看过，视频提交须遵守审查、版本和预算规则。')
+               '观察描述不等于视觉审查通过；除明确附入本会话的图片外，不得冒充亲自看过，视频提交须遵守审查、版本和授权规则。')
+    if details['reason']=='参考图观察已完成' and not unavailable and task.requires_review_images:
+        prompt += (
+            '\n本批共享参考图全部实看复核通过、当前版本已接纳且沿用原图时，本轮即完成。'
+            '非关键遮挡或背景差异只记提示。用项目级 art 任务登记，--request-key progress:'+job_id+':reference-review，'
+            '不填段落和镜头。完成时在 detail 逐图写全候选 ID、观察 ID、实际结论和保留提示。'
+            '返回 outcome=done，stage=参考图，segment_id 和 segment_version 均填 null，'
+            'evidence_ids 只列本轮已完成的上述 art 任务 ID，可一条覆盖整批。'
+            '没有新图或镜头首帧不构成阻断。不要为交差重新生成、接纳或绑定，不替代首帧审查。'
+            '漏看、输入变化或关键问题未解决时不能报复核通过。')
     if unavailable:
         prompt += ('\n下列观察的附图读取失败，保留原件、记录待检查，不得通过、重新生成或重发观察：'
                    + ', '.join(unavailable))
@@ -374,7 +427,9 @@ def _continuation(store, project_id, details):
               '这是首轮粗剪。已有原片足以改善时，按原片试算后只提交一份有实质改善、符合用户片长的选剪。'
               '证据不足、关键动作没拍到或没有改进时保留当前片，不重复导出。')
         return (f'\n本轮仅审剪当前预览 {aid}，禁提交或重发任何素材。{rule}'
-                f'若为粗剪且允许选剪，只能用固定 --request-key edit:{aid}:source。先核对本版所有时间轴、视频来源及声音问题。先用 av-review {project_id} {aid} 检查原片与切点。先看画面复述观众理解，再对照实际台词、动作目标、切前切后和结尾反应。'
+                f'若为粗剪且允许选剪，只能用固定 --request-key edit:{aid}:source。用 av-review {project_id} {aid} 定位被切掉的台词或反应。'
+                '原声按 editing.md 用 version 2，在全片时长内重新分配各镜帧数。keep 写实拍落点，lines 写实听源秒，标题用 title。'
+                '专业复看只处理影响观看的问题，不代填首看反馈。能救的先剪好，素材缺失另说明。'
                 '按实际范围用本轮 --job-id 逐段登记剪辑 review，明确秒数、误读、可救部分和缺失动作，只能 fail 或 uninspected。'
                 '产出新选剪前先登记旧版问题。回传本轮新 review ID，若另有新选剪则回传新预览 ID。不能用旧素材 ID 或导出成功判通过。')
     if details.get('reason')=='旧视频可替换预览占位':
@@ -401,7 +456,7 @@ def _continuation(store, project_id, details):
                    '无法确认时保留未知原因，并继续其他可执行段落。')
     if details.get('reason')=='视频提交前检查未通过':
         prompt += ('\n视频在提交前检查失败，尚未发送；任务 ID：'+str(details.get('failed_job_id'))+
-                   '。读取任务状态和具体阻断原因，核对当前版本、首帧、价格及预算；'
+                   '。读取任务状态和具体阻断原因，核对当前版本、首帧和视频规格；'
                    '自行修复可确认的问题。只有原任务仍为 queued 且确认未提交时，才能在修复后对同一任务重新请求提交；'
                    '接动作对照失效时，须用本轮附图重新核对，确认可接才用 submit 项目ID 原任务ID --match-note "本次实见对照"。'
                    '结果不明不得重复提交。无法修复时记录原因，继续其他段落。')
@@ -415,7 +470,7 @@ def _continuation(store, project_id, details):
         prompt += ('\n视频结果已领取，任务 '+str(details.get('video_job_id'))+
                    '。本次只核对本机下载、入库和审片证据，继续可做的本地剪辑。禁止重新发送视频或再次等待该任务。')
     if details.get('advance_id'):
-        prompt += ('\n首帧逐镜与整段已由服务核验并推进，上一次阶段回执为 '+str(details['advance_id'])+
+        prompt += ('\n首帧已由服务核验并推进，上一次阶段回执为 '+str(details['advance_id'])+
                    '。本次只接手下列段落的当前视频阶段，先核对版本和首拍历史，禁止重做任何已有素材。'+
                    json.dumps(details.get('segment_versions',{}),ensure_ascii=False))
     elif details.get('reason')=='仅继续未阻断段落':
@@ -484,7 +539,7 @@ def _continuation(store, project_id, details):
     if details.get('reason')=='视频审查需复核':
         prompt += ('\n预览发现逐镜审查对应的视频文件或候选发生变化，预览素材 ID：'+str(details.get('preview_asset_id'))+
                    '。读取预览问题和当前镜头版本，核对实际候选与原审查；能真实看听时复审，不能看听时记录待检查。'
-                   '按需回退并保留旧素材，优先使用已有文件；视频重做必须由用户确认具体镜头和报价，不要重复提交。'
+                   '按需回退并保留旧素材，优先使用已有文件；视频重做必须由用户确认具体镜头和规格，不要重复提交。'
                    '已有预览可以继续查看，不要伪造审查结论。')
     if details.get('reason')=='预览对白需核对':
         prompt += ('\n预览发现对白规划区间近乎静音、裁切后的对白规划时间需核对、对白时间未覆盖或音量检查未完成，预览素材 ID：'+str(details.get('preview_asset_id'))+
@@ -513,42 +568,5 @@ def _continuation(store, project_id, details):
                    '。先检查该任务日志和实际成果，诊断并修复能自行解决的问题，再继续允许的工作；遵守项目暂停和 hold。')
     prompt += ('\n本次是本机自动续作，'
                '先核对现有任务、已提交视频、版本及阻断原因，只推进未暂停且可执行的其他段落。'
-               '不可重复提交已有或状态不明的视频，也不可伪造审查。检查状态中已恢复的 price_waiting 事件：'
-               '只有当前版本仍需处理且尚无对应请求的项目才考虑继续，保留原问题编号和请求编号。')
-    return prompt + _budget(store, project_id, details)
-
-
-def _budget(store, project_id, details):
-    prompt = ''
-    if details.get('reason')=='预算预留已释放':
-        prompt += ('\n预算预留已释放，待核对的现有视频任务 ID：'+
-                   ', '.join(str(x) for x in details.get('job_ids',[]))+
-                   '。先读取实时状态和版本；仅对仍处于 queued 的原任务，确认仍需制作后通过 submit 提交该任务 ID，'
-                   '不得新建重复任务。预算、价格、暂停或版本不允许时保留原因，不要强行提交。')
-    if details.get('reason')=='预算预留释放后重新核对':
-        for wait_id in details.get('budget_wait_ids',[]):
-            waiting=store.event_by_id(project_id,wait_id)
-            if waiting and waiting['kind']=='budget_waiting':
-                request=json.loads(waiting['payload']).get('request') or {}
-                if request.get('retry_of'):
-                    if waiting['state']=='retry_ready' and request.get('plan_id') and request.get('amount'):
-                        prompt += (f'\n用户已确认的重试仅可用 CLI resume-retry {project_id} {wait_id} 恢复。'
-                                   '服务会核对原请求和报价。若要求重新确认，保留原因并继续其他工作。'
-                                   '禁止自行新建替代重试或修改参数。')
-                    elif waiting['state'] not in ('completed','superseded'):
-                        prompt += '\n手动重试缺少有效确认，请留待用户在看板重新核价确认，不得自行重试。'
-                    continue
-                prompt += ('\n预算等待的原始上下文：'+waiting['payload']+
-                           '。先核对当前段落版本、现有任务、官方价格和预算。重做不得由助手发起。核对原 issue_key 和 request_key，'
-                           '先检查是否已有任务，不能重复提交。上下文缺失或编号显示为“已隐藏”时先核对原记录，'
-                           '不能把占位文字当编号或编造问题编号。')
-    price_ids=list(details.get('price_event_ids') or [])
-    if details.get('price_event_id') and details['price_event_id'] not in price_ids:price_ids.append(details['price_event_id'])
-    for price_id in price_ids:
-        price_event=store.event_by_id(project_id,price_id)
-        if price_event and price_event['kind']=='price_waiting':
-            prompt += ('\n价格恢复前保存的重做上下文：'+price_event['payload']+
-                       '。先核对该镜头当前版本和现有任务，恢复原 issue_key 与 request_key；'
-                       '若已有对应任务，不要重复创建或提交。实际重做须由用户确认具体镜头和当前报价，禁止自动发起；'
-                       '若缺少原问题编号，先从审查记录核实，不得为绕过次数限制自行另造编号。')
+               '不可重复提交已有或状态不明的视频，也不可伪造审查。')
     return prompt

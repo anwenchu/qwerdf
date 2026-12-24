@@ -44,6 +44,20 @@ const report={
 
 @unittest.skipUnless(shutil.which('node'), 'Node.js is needed to execute dashboard code')
 class FrontendAvTests(unittest.TestCase):
+    def test_music_summary_describes_only_the_bound_export(self):
+        self.execute(r'''
+const label=(status,verified=true)=>context.scoreLabel({delivery:{score_status:status,verified}});
+assert.strictEqual(context.scoreLabel(null),'');
+assert.strictEqual(label('mixed',false),'');
+assert.strictEqual(label('<script>'),'');
+assert.strictEqual(label(undefined),'');
+assert(label('mixed').includes('已混入'));
+assert(label('none').includes('未加入'));
+assert(label('muted').includes('为零'));
+assert(label('outside').includes('所选片段'));
+assert(label('external').includes('外部混音'));
+''')
+
     def execute(self, body):
         done=subprocess.run(['node','-e',BOOTSTRAP+body],input=dashboard_source(),capture_output=True,text=True,timeout=10)
         self.assertEqual(done.returncode,0,done.stderr)
@@ -185,6 +199,14 @@ for(const text of ['切点与衔接','镜头与对白','部分核实','含占位
  '计划时段，实际发声待核实','素材 T2','原素材 1 秒 至 5.5 秒','回看范围待核实'])assert(html.includes(text),text);
 assert(html.includes('data-av-start="6.125" data-av-end="7.75"'));
 assert(html.includes('data-av-start="4.25" data-av-end="6.25"'));
+assert(!html.includes('▶ 切前'));
+const split=context.avReviewHTML({...report,cuts:[{...report.cuts[0],placeholder:false}]});
+assert(split.includes('▶ 切前')&&split.includes('data-av-start="4.25" data-av-end="5.25"'));
+assert(split.includes('▶ 切后')&&split.includes('data-av-start="5.25" data-av-end="6.25"'));
+for(const time of [null,NaN,4.25,6.25,7]){
+ const bad=context.avReviewHTML({...report,cuts:[{...report.cuts[0],placeholder:false,time}]});
+ assert(!bad.includes('▶ 切前')&&!bad.includes('▶ 切后'));
+}
 assert(!html.includes('data-av-start="8"')&&!html.includes('<script>')&&!html.includes('审查通过'));
 const marked=context.avReviewHTML({...report,clips:[{...report.clips[0],dialogue:[
  {start:8,end:9,timing_source:'marked'}, {start:9,end:10,timing_source:'marked'}]}]});

@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import test_payment_intent as fixtures
 from test_store import to_video
-from video_flow import payment, retake, synchronize, video_dispatch
+from video_flow import payment, retake, video_dispatch
 from video_flow.store import Conflict
 
 
@@ -15,7 +15,7 @@ class RetakePolicyTests(unittest.TestCase):
         fixture = fixtures.IntentTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
-        self.store, self.pid, path, self.engine, (self.job,) = fixtures.setup(fixture.root, cap='1')
+        self.store, self.pid, path, self.engine, (self.job,) = fixtures.setup(fixture.root)
         self.clip = path/'assets'/'old.mp4'
         self.clip.write_bytes(b'text fixture')
         source = {k:self.job[k] for k in ('shot_id','segment_id','segment_version','script_id')}
@@ -132,18 +132,32 @@ class RetakePolicyTests(unittest.TestCase):
         self._tamper('verify_final')
         self.assertEqual(len(self.store.events(self.pid,'video_authorization')),1)
 
-    def test_old_confirmed_wait_resumes_only_for_its_original_source_and_price(self):
-        s,p = self.store,self.pid
-        s.set_budget(p,'0')
-        with self.assertRaisesRegex(Conflict,'预算不足'):
-            self.confirm(self.plan())
-        wait = s.events(p,'budget_waiting','pending')[0]
-        with s.connect(s.path_for(p),True) as db:
-            db.execute("UPDATE events SET payload=json_set(payload,'$.request.issue_key',?) WHERE id=?",
-                       ('user-'+self.job['shot_id']+'-v3',wait['id']))
-        s.set_budget(p,'1')
-        synchronize.sync_budgets(s,p)
-        response=fixtures.action(s,p,'events/'+wait['id']+'/resume-retry',{},worker=True)
-        self.assertEqual(response[0],202)
-        self.assertEqual(s.event_by_id(p,wait['id'])['state'],'completed')
+    def test_confirmation_binds_current_spec_without_price(self):
+        plan = self.plan()
+        self.assertEqual(plan['spec'],{k:plan[k] for k in ('model','resolution','duration','image_count')})
+        self.assertTrue({'pricing','price','amount'}.isdisjoint(plan))
+        self.confirm(plan)
+        with self.store.connect(self.store.path_for(self.pid)) as db:
+            row=db.execute("SELECT detail FROM jobs WHERE kind='video_retake' AND state='queued'").fetchone()
+        detail=json.loads(row['detail'])
+        self.assertEqual(detail['spec'],plan['spec'])
+        self.assertEqual(detail['retry_confirmation']['spec'],plan['spec'])
+        self.assertNotIn('amount',detail['retry_confirmation'])
+        self.assertEqual(self.offline['provider_stub_calls'],0)
+
+    def test_tampered_confirmation_fails_before_provider_request(self):
+        self.confirm(self.plan())
+        with self.store.connect(self.store.path_for(self.pid),True) as db:
+            db.execute("UPDATE jobs SET detail=json_set(detail,'$.spec.duration',99) WHERE kind='video_retake'")
+            job=db.execute("SELECT * FROM jobs WHERE kind='video_retake'").fetchone()
+            with self.assertRaisesRegex(Conflict,'规格'):
+                retake.verify(db,job)
+        self.assertEqual(self.offline['provider_stub_calls'],0)
+
+    def test_missing_source_evidence_is_rejected_on_dequeue(self):
+        self.confirm(self.plan())
+        with self.store.connect(self.store.path_for(self.pid),True) as db:
+            db.execute("UPDATE jobs SET detail=json_remove(detail,'$.retry_confirmation.asset') WHERE kind='video_retake'")
+        self.assertIsNone(video_dispatch.claim(self.store,self.pid))
+        self.assertFalse(self.store.events(self.pid,'video_authorization'))
         self.assertEqual(self.offline['provider_stub_calls'],0)

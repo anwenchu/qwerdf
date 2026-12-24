@@ -4,7 +4,7 @@ function referenceCandidatesHTML(p){
  const candidates=p.reference_candidates||[];if(!candidates.length)return '';
  return '<section class="panel"><div class="panel-title"><h2>角色、场景与道具候选</h2></div><p class="muted">候选不代表已接纳或审查通过；旧设定的候选也会保留。</p><div class="media-grid">'+candidates.map(c=>{
   const url=`/api/projects/${encodeURIComponent(p.id)}/reference-candidates/${encodeURIComponent(c.plan_id)}/${encodeURIComponent(c.candidate_id)}/image`;
-  const kind=({character:'角色',location:'场景',prop:'道具'})[c.kind]||'参考图';
+  const kind=({character:'角色',portrait:'近脸定妆',location:'场景',prop:'道具'})[c.kind]||'参考图';
   const state=referenceCandidateState(p,c);
   return `<div class="asset"><a href="${e(url)}" target="_blank" rel="noopener"><img loading="lazy" src="${e(url)}" alt="参考图候选" style="max-width:100%;max-height:300px;object-fit:contain"></a><p>${e(kind)} · ${e(c.engine_asset_id)} · ${e(c.candidate_id)}</p><p class="muted">${c.script_id===p.script_id?'当前剧本，设定需核对':'历史剧本'} · ${e(state)}</p></div>`;
  }).join('')+'</div></section>';
@@ -44,12 +44,15 @@ function boardProgress(p){
   return [row?'段落 '+String(row.position).padStart(2,'0'):'',shot?.engine_id].filter(Boolean).join(' · ');
  };
  const jobs=status.jobs||[],latest=status.latest;
- const names={codex:'Codex',director:'Codex 分镜',script:'Codex 剧本',review:'Codex 审查',art:'Codex 美术',edit:'本机剪辑',video:'Grok 视频',video_retake:'Grok 视频重做'};
+ const names={codex:'Codex',director:'Codex 分镜',script:'Codex 剧本',review:'Codex 审查',art:'Codex 美术',edit:'本机剪辑',video:'视频',video_retake:'视频重做'};
  const current=jobs.filter(j=>['running','submitting','submitted','queued'].includes(j.state));
  const first=current.find(j=>j.segment_id&&j.state!=='queued')||current.find(j=>j.state!=='queued')||current[0];
  const phase={running:'进行中',submitting:'提交中',submitted:'已提交',queued:'排队中'};
  const parts=[];
- if(first)parts.push([scope(first),names[first.kind]||first.kind,phase[first.state]].filter(Boolean).join(' · '));
+ const currentSegments=current.filter(j=>j.kind==='codex'&&j.segment_id);
+ if(currentSegments.length>1){
+  for(const job of currentSegments)parts.push([scope(job),names.codex,phase[job.state]].filter(Boolean).join(' · '));
+ }else if(first)parts.push([scope(first),names[first.kind]||first.kind,phase[first.state]].filter(Boolean).join(' · '));
  // The newest review and newest registered file can be hours apart.
  const review=(p.reviews||[]).find(r=>p.segments.some(s=>s.id===r.segment_id&&s.version===r.segment_version&&s.script_id===r.script_id&&s.stage===r.stage));
  const blocked=p.segments.filter(s=>s.status==='blocked'&&!s.repair_status&&!s.paused);
@@ -107,9 +110,126 @@ function projectSpecs(p){
  return `<div class="project-spec">${e(projectTime(p))} <i></i> ${media}</div>`+
   (count?`<div class="project-spec">${e(count)}</div>`:'');
 }
+function canSetConcurrency(p){
+ return !p.legacy&&!p.single_run&&appConfig?.scope!=='single_run'&&Number.isInteger(p.segment_concurrency);
+}
+
+function showConcurrencySettings(p){
+ if(!canSetConcurrency(p))return;
+ const epoch=navigationEpoch,expected=p.segment_concurrency;
+ showModal(`<h2>调整段落并发数</h2>
+  <p>只修改《${e(p.name)}》。保存后，下一轮调度使用新上限。调低上限时，正在执行的任务会继续完成。</p>
+  ${concurrencyField(expected)}
+  <p>已暂停的段落保持暂停。更改并发数不会重拍已有视频。</p>
+  <div class="modal-actions"><button class="button secondary" data-cancel type="button">取消</button>
+   <button class="button" data-submit>保存设置</button></div>`,async()=>{
+  if(navigationEpoch!==epoch)return;
+  const value=concurrencyValue();
+  if(value===expected)return;
+  await api(`/api/projects/${encodeURIComponent(p.id)}/segment-concurrency`,{segment_concurrency:value,expected});
+  if(navigationEpoch!==epoch)return;
+  toast('并发上限已改为 '+value+' 段，下一轮调度生效');
+  await openProject(p.id);
+ });
+}
+
+function boundaryReviewHTML(edges){
+ if(!edges?.length)return '';
+ const design={blocked:['受阻','bad'],pending:['待复核','warn'],paused:['已暂停','neutral'],waiting:['等待中','neutral']};
+ const action={waiting:['等待素材','neutral'],pending:['待核对','warn'],stale:['需重新核对','warn']};
+ const pending=edges.filter(edge=>edge.state!=='reviewed');
+ const matching=edges.filter(edge=>edge.action_match);
+ const recorded=matching.filter(edge=>edge.action_match.state==='recorded');
+ const total='跨段设计审查（拍前） · 已复核 '+(edges.length-pending.length)+'/'+edges.length+' 处';
+ if(!pending.length&&!matching.length)return `<p class="parallel-review">${total}</p>`;
+ const counts=(items,statuses)=>Object.entries(statuses).map(([state,[label,tone]])=>{
+  const count=items.filter(item=>item.state===state).length;
+  return count?badge(count+' 处'+label,tone):'';
+ }).join('');
+ const link=(id,position)=>`<button type="button" class="text-btn" data-locate-segment="${e(id)}">第 ${e(position)} 段</button>`;
+ const pair=edge=>link(edge.left,edge.left_position)+' → '+link(edge.right,edge.right_position);
+ const order=Object.keys(design);
+ const rows=pending.sort((a,b)=>order.indexOf(a.state)-order.indexOf(b.state)).map(edge=>{
+  const [label,tone]=design[edge.state]||['待核对','warn'];
+  return `<li>设计 · ${pair(edge)} ${badge(label,tone)} ${e(edge.reason)}</li>`;
+ }).join('');
+ const checks=matching.map(edge=>{
+  const match=edge.action_match;
+  const [label,tone]=match.state==='recorded'?['已核对','good']:action[match.state]||['待核对','warn'];
+  return `<li>接动作 · ${pair(edge)} ${badge(label,tone)}
+   <span>${e(match.from_shot)} 末帧 → ${e(match.to_shot)} 首帧</span> ${e(match.reason)}</li>`;
+ }).join('');
+ return `<details class="parallel-review">
+  <summary>${total} ${counts(pending,design)}
+   ${matching.length?`<br>接动作核对（回片后） · 已核对 ${recorded.length}/${matching.length} 处
+    ${counts(matching.map(edge=>edge.action_match),action)}`:''}</summary>
+  <p>拍前核对预剪、分镜与首帧，无需等待原片。${matching.length?'接动作另核前镜剪出前的末帧与本镜首帧，两镜回片后还要审查声画衔接。':''}</p>
+  <ul>${rows}${checks}</ul>
+ </details>`;
+}
+
+function videoScheduleHTML(p){
+ const shots=p.parallel?.video_shots;
+ if(!shots?.length)return '';
+ const positions=new Map(p.segments.map(s=>[s.id,s.position]));
+ const groups=Object.entries(videoShotStates).map(([state,[label,tone]])=>{
+  const group=shots.filter(shot=>shot.state===state);
+  if(!group.length)return '';
+  const links=group.map(shot=>{
+   const position=positions.get(shot.segment_id)??shot.position;
+   const name=shot.engine_id||detailShotName(p.shots.find(s=>s.id===shot.shot_id)||{});
+   const caption=['第 '+position+' 段',name,videoShotLabel(shot),shot.reason].filter(Boolean).join(' · ');
+   const source=shot.previous&&['waiting','match'].includes(state)?'（'+(state==='waiting'?'等 ':'接 ')+shot.previous+'）':'';
+   return `<button type="button" data-open-shot="${e(shot.shot_id)}" data-segment="${e(shot.segment_id)}"
+    aria-label="${e(caption)}" title="${e(caption)}">${e(name+source)}</button>`;
+  }).join('');
+  return `<div class="parallel-list pending">${badge(label+' '+group.length+' 镜',tone)}${links}</div>`;
+ }).join('');
+ return `<section class="parallel-video" aria-label="视频首拍">
+  <b>视频首拍</b> · 独立镜通过预检后可并行首拍。接动作镜等前镜回片后，核对前镜末帧与本镜首帧。
+  <div class="video-shot-list">${groups}</div>
+ </section>`;
+}
+
+function parallelStatusHTML(p){
+ const info=p.parallel;
+ if(!info||!canSetConcurrency(p)||p.state==='讨论')return '';
+ const limit=p.segment_concurrency,activeIds=new Set(info.active),waitingIds=new Set(info.waiting);
+ const active=p.segments.filter(s=>activeIds.has(s.id));
+ const waiting=p.segments.filter(s=>!s.paused&&!activeIds.has(s.id)&&waitingIds.has(s.id));
+ const allPaused=p.segments.length&&p.segments.every(s=>s.paused);
+ const finished=info.phase==='idle'&&p.segments.length&&p.segments.every(s=>s.stage==='完成');
+ const stopped=p.paused?'项目已暂停':allPaused?'全部段落已暂停':p.automation_enabled===false?'自动制作已关闭':'';
+ const labels={preparing:'全片准备中',exclusive:'统一处理全片任务',disabled:limit===1?'按顺序制作':'暂缓并行',
+  idle:finished?'各段制作完成':info.video_shots?.length?'视频阶段':'等待可制作段落',parallel:limit===1?'顺序制作':'并行制作'};
+ const phase=stopped||labels[info.phase]||'段落调度';
+ let note=finished||stopped&&info.phase==='disabled'?'':info.reason;
+ if(active.length>limit)note='已调低上限，现有任务继续执行。';
+ else if(!stopped&&info.phase==='parallel'&&waiting.length&&active.length===limit)
+  note='已达并发上限，空出名额后再调度等待中的段落。';
+ const group=(rows,action)=>rows.map(s=>`<button type="button" data-locate-segment="${e(s.id)}"
+  aria-label="定位第 ${e(s.position)} 段，${e(s.title)}，${action}" title="${e(s.title)}">第 ${e(s.position)} 段 · ${e(s.stage)}</button>`).join('');
+ const more=waiting.length>6?`<label class="parallel-jump">另有 ${waiting.length-6} 段 ${icon('chevron-down',14)}
+  <select aria-label="定位其他等待段落"><option disabled selected value="">选择等待段落</option>
+   ${waiting.slice(6).map(s=>`<option value="${e(s.id)}">第 ${e(s.position)} 段 · ${e(s.stage)} · ${e(s.title)}</option>`).join('')}
+  </select></label>`:'';
+ return `<section class="parallel-progress" aria-label="段落调度">
+  <div class="parallel-head">
+   <b>${icon('layers',16)} ${e(phase)}</b>
+   <span>${active.length} 段进行中 · 上限 ${limit} 段</span>
+   <button type="button" class="text-btn" data-edit-concurrency>调整并发数</button>
+  </div>
+  ${note&&note!==phase?`<p>${e(note)}</p>`:''}
+  ${active.length?`<div class="parallel-list"><span>进行中</span>${group(active,'进行中')}</div>`:''}
+  ${waiting.length?`<div class="parallel-list pending"><span>等待中</span>${group(waiting.slice(0,6),'等待中')}${more}</div>`:''}
+  ${boundaryReviewHTML(info.edges)}
+  ${videoScheduleHTML(p)}
+ </section>`;
+}
+
 function projectHeaderHTML(p,current){
- const reserved=p.jobs.filter(j=>j.kind==='video_retake'&&j.state!=='cancelled').reduce((sum,j)=>sum+Number(j.cost||0),0);
  const readOnly=p.legacy?'disabled title="旧项目尚未完成接入核对"':'';
+ const codex=p.codex_model||appConfig?.default_codex_model;
  return `<div class="wide page-head project-head">
   <div class="project-identity">
    <button class="square" id="back" title="全部项目" aria-label="返回全部项目">${icon('arrow-left',19)}</button>
@@ -119,10 +239,16 @@ function projectHeaderHTML(p,current){
   <div class="project-actions">
    <button id="pause" class="button secondary" ${p.single_run?.terminal?'hidden disabled':readOnly}>${icon(p.paused?'play':'pause',15)}${p.legacy?'待核对':p.paused?'继续项目':'暂停项目'}</button>
    <details class="popover project-options"><summary class="button secondary" aria-label="项目设置">${icon('sliders',16)}<span>项目设置</span>${icon('chevron-down',14)}</summary>
-    <div class="menu"><strong>${e(p.video_model)} · ${e(p.video_resolution)}</strong>
-    ${runBudget(p,reserved)}
-    <button id="video-settings" ${p.single_run?'hidden disabled':''}>${icon('video',16)} 视频设置</button>
-    <button id="budget-edit" ${p.single_run?'hidden disabled':''}>${icon('money',16)} 调整重做预算</button>
+    <div class="menu">
+    <dl class="project-models">
+     <dt>GPT</dt><dd>${e(codex||'默认模型')}${codex&&!p.codex_model_override?' · 默认':''}</dd>
+     <dt>推理 / 速度</dt><dd>${e(p.codex_effort||'按任务自动')} · ${e(speedNames[p.codex_speed]||'标准')}</dd>
+     <dt>视频</dt><dd>${e(videoModelName(p.video_model))} · ${e(p.video_resolution)}</dd>
+    </dl>
+    ${p.events?.some(x=>x.kind==='video_settings_next'&&x.state==='pending')?'<p>正在提交的请求沿用原设置，下次提交使用上方视频规格。</p>':''}
+    ${singleRunStatus(p)}
+    <button id="video-settings" type="button" ${readOnly}>${icon('sliders',16)} GPT 与视频模型</button>
+    ${canSetConcurrency(p)?`<button type="button" data-edit-concurrency>${icon('layers',16)} 段落并发数 <span>${p.segment_concurrency} 段</span></button>`:''}
     <p>${e(p.path)}</p><button id="copy-path">${icon('copy',16)} 复制项目路径</button>
     <p>更新于 ${e(date(p.updated))}</p></div></details>
   </div>
@@ -148,7 +274,7 @@ function pendingScript(p){
 
 function adoptionHint(p){
  if(p.paused)return '采纳后项目仍暂停。准备好后点「继续项目」'+(p.automation_enabled?'。':'，并开启自动制作。');
- return p.automation_enabled?'采纳后自动进入制作，视频首拍单独计费。':'自动制作已关闭。采纳后，可在工作台顶部开启。';
+ return p.automation_enabled?'采纳后自动进入制作，可能提交首拍并计费。':'自动制作已关闭。采纳后，可在工作台顶部开启。';
 }
 
 function scriptNextStep(p){
@@ -174,7 +300,7 @@ function adoptScript(p){
  showModal(`<h2>采纳这版剧本？</h2>
   <p>《${e(p.name)}》 · ${e(date(draft.created))} 保存 · ${e(draft.content.length)} 字符</p>
   <p>${p.script_id?'这版将替换当前定稿。系统会核对改动，保留已有素材，付费重拍仍需逐镜确认。':p.api_seconds?'这版将成为全片定稿。制作时先试读对白、安排动作和剪点，再按分镜确定预剪时长与原片条数。':'这版将成为全片定稿，Codex 会在制作时拆分段落和镜头。'}</p>
-  <p class="${starts?'issue':'muted'}">${adoptionHint(p)}${starts?`<br>${e(p.video_model)} · ${e(p.video_resolution)}。重做预算不限制首拍费用。`:''}</p>
+  <p class="${starts?'issue':'muted'}">${adoptionHint(p)}${starts?`<br>${e(videoModelName(p.video_model))} · ${e(p.video_resolution)}。`:''}</p>
   <div class="modal-actions"><button type="button" class="button secondary" data-cancel>取消</button>
   <button type="button" class="button" data-submit>${starts?'采纳并开始制作':'确认采纳'}</button></div>`,async()=>{
    if(epoch!==navigationEpoch)return;
@@ -227,8 +353,8 @@ function selectProjectTab(tab,navigate=true){
 }
 
 function handoffAlertsHTML(p){
- const rejected=p.events.filter(x=>['script_confirmed','preview_ready','coordination_required','budget_blocked'].includes(x.kind)&&x.state==='delivery_rejected');
- const uncertain=p.events.filter(x=>x.kind!=='script_confirmed'&&['preview_ready','coordination_required','budget_blocked'].includes(x.kind)&&x.state==='delivery_unknown');
+ const rejected=p.events.filter(x=>['script_confirmed','preview_ready','coordination_required'].includes(x.kind)&&x.state==='delivery_rejected');
+ const uncertain=p.events.filter(x=>x.kind!=='script_confirmed'&&['preview_ready','coordination_required'].includes(x.kind)&&x.state==='delivery_unknown');
  return `${p.snapshot_warning?`<div class="issue" style="margin-bottom:20px">${e(p.snapshot_warning)}；请以本页面为准，系统会自动重试更新项目状态文件。</div>`:''}
   ${rejected.map(event=>`<div class="issue" style="margin-bottom:20px">Bot 通知未接收：${e(activityText(event,p))}。${event.error?.includes('交接事件数据无效')?'请检查项目记录。':appConfig?.bot_status!=='configured'?'通知未启用，不会重发。':`检查配置后可重试。 <button class="button secondary" data-retry-handoff="${e(event.id)}">重新排队</button>`}</div>`).join('')}
   ${uncertain.map(event=>`<div class="issue" style="margin-bottom:20px">Bot 通知结果不明：${e(activityText(event,p))}；请先核实，不会自动重发。</div>`).join('')}
@@ -245,7 +371,7 @@ function syncAlertsHTML(p){
 }
 
 function holdAlertsHTML(p){
- return `${p.engine_hold?`<div class="issue" style="margin-bottom:20px">引擎停止标记仍生效：${e(p.engine_hold.reason)}。不会因迁移或预算变化自动解除。</div>`:''}
+ return `${p.engine_hold?`<div class="issue" style="margin-bottom:20px">引擎停止标记仍生效：${e(p.engine_hold.reason)}。不会因迁移自动解除。</div>`:''}
   ${p.source_conflict?`<div class="issue" style="margin-bottom:20px">${e(p.source_conflict)}；不要依据旧看板索引覆盖原文件，请先核对。</div>`:''}
   ${p.hold_reconcile?`<div class="issue" style="margin-bottom:20px">停止核对：${p.hold_reconcile.baseline_recorded?'已记录原停止标记基线':'尚未记录原停止标记基线'}；${p.hold_reconcile.release_verified?(p.paused?'解除记录已核对，项目仍需单独继续':'解除记录已核对'):p.engine_hold?'停止标记仍生效':'解除记录尚未核对'}。${p.paused&&p.engine_hold&&!p.hold_reconcile.baseline_recorded&&!p.source_conflict?'<button class="button secondary" id="hold-baseline">记录停止基线</button>':''}
   ${p.paused&&!p.engine_hold&&p.hold_reconcile.baseline_recorded&&!p.hold_reconcile.release_verified?'<button class="button secondary" id="hold-reconcile">核对解除记录</button>':''}</div>`:''}`;
@@ -258,14 +384,17 @@ function projectWarningsHTML(p){
  return `${!p.legacy&&unknownVideo.length?`<div class="issue" style="margin-bottom:20px">${unknownVideo.length} 个视频任务结果不明${unknownShots?'（'+e(unknownShots)+'）':''}；其中 ${unknownVideo.filter(j=>!j.remote_id).length} 个缺少远端 ID。需先核实，不能重复提交。</div>`:''}
   ${p.engine_dir==='.'&&p.source_review&&Object.keys(p.source_review).length?`<div class="issue" style="margin-bottom:20px">原项目审查记录（有效性待重新核对）：${p.source_review.error?e(p.source_review.error):[['script','剧本'],['director','导演'],['art','美术'],['preflight','生成前']].filter(([key])=>p.source_review[key]).map(([key,label])=>`${label} ${e(({pass:'记录为通过',fail:'记录为未通过',uninspected:'未检查'}[p.source_review[key]]||'未知'))}`).join('；')}。</div>`:''}
   ${!p.legacy&&timelineMismatch(p)?`<div class="issue" style="margin-bottom:20px">${e(timelineMismatch(p))}</div>`:''}
-  ${p.legacy?`<div class="issue" style="margin-bottom:20px">旧项目已只读接入并暂停。保留原始素材和审查；${unknownVideo.length} 个视频任务结果不明（${e(unknownShots)||'镜头待核对'}），不能重复提交。视频重做预算 $${e(p.budget)}。${timelineMismatch(p)?' '+e(timelineMismatch(p)):''}</div>`:''}
+  ${p.legacy?`<div class="issue" style="margin-bottom:20px">旧项目已只读接入并暂停。保留原始素材和审查；${unknownVideo.length} 个视频任务结果不明（${e(unknownShots)||'镜头待核对'}），不能重复提交。${timelineMismatch(p)?' '+e(timelineMismatch(p)):''}</div>`:''}
   ${p.events.some(x=>x.kind==='script_impact_pending'&&x.state==='pending')?'<div class="issue" style="margin-bottom:20px">新版剧本已确认，等待 Codex 核对受影响段落；已有视频继续完成，新的视频提交暂缓。</div>':''}
   ${pending&&!p.single_run?.terminal?`<div class="issue" style="margin-bottom:20px">${e(handoffStatus(p,pending))}</div>`:''}
   ${p.events.filter(x=>x.state==='failed'&&x.launch_attempts>0).map(x=>`<div class="issue" style="margin-bottom:20px">Codex 自动启动未完成：${e(x.error)}。</div>`).join('')}`;
 }
 
+function liveCodexJobs(p){
+ return p.jobs.filter(j=>j.kind==='codex'&&['queued','running','unknown'].includes(j.state));
+}
 function codexJobsHTML(p,current){
- const jobs=p.jobs.filter(j=>j.kind==='codex'&&j.id!==current?.id);
+ const live=liveCodexJobs(p),jobs=p.jobs.filter(j=>j.kind==='codex'&&!live.includes(j));
  const row=j=>{
   const {label,tone,result}=runStatus(p,j);
   const segment=p.segments.find(s=>s.id===j.segment_id);
@@ -275,7 +404,9 @@ function codexJobsHTML(p,current){
    <span class="job-summary">${e(result?.reason||logJobDetail(j)||'查看本轮操作')}</span>${icon('chevron-right',16)}
   </button>`;
  };
- return `${current?`<section class="panel">
+ return `${live.length>1?`<section class="panel">
+  <div class="panel-title"><h2>当前 Codex 任务</h2><span class="muted">${live.length} 项 · 点击查看日志</span></div>
+  ${live.map(row).join('')}</section>`:current?`<section class="panel">
   <div class="panel-title">
   <h2>${current.state==='unknown'?'Codex 状态待核实':current.state==='queued'?'Codex 任务排队中':'Codex 正在处理'}</h2>
   <button id="showlog" class="button secondary">查看运行日志</button>
@@ -324,7 +455,9 @@ function wireProjectActions(p,current){
    await openProject(p.id)
   }catch(err){toast(err.message)}
  }));
- wireProjectCosts(p);
+ document.querySelector('#video-settings').onclick=()=>showVideoSettings(p);
+ view.querySelectorAll('[data-edit-concurrency]').forEach(button=>button.onclick=()=>showConcurrencySettings(p));
+ view.querySelectorAll('[data-locate-segment]').forEach(button=>button.onclick=()=>locateSegment(button.dataset.locateSegment));
  document.querySelector('#showlog')?.addEventListener('click',()=>showCodexLog(p.id,current.id));
  document.querySelectorAll('[data-codex-log]').forEach(b=>b.onclick=()=>showCodexLog(p.id,b.dataset.codexLog));
  document.querySelector('#pause').onclick=async event=>{
@@ -360,6 +493,8 @@ function readBoardState(){
   id:view.dataset.project,mode:view.dataset.mode,opened,
   options:view.querySelector('.project-options')?.open,olderJobs:view.querySelector('.older-jobs')?.open,
   planScroll:view.querySelector('.duration-plan[open] .plan-list')?.scrollTop,
+  boundaryScroll:view.querySelector('.parallel-review[open] ul')?.scrollTop,
+  videoScroll:view.querySelector('.video-shot-list')?.scrollTop,
   boardLeft:view.querySelector('.board')?.scrollLeft,
   film:film?.getAttribute('src'),time:film?.currentTime,
   reviewFolds:Array.from(view.querySelectorAll('.review-tools details[open]'),node=>node.querySelector('summary')?.textContent)
@@ -387,6 +522,13 @@ function restoreBoardState(p,state){
   planList.closest('details').open=true;
   planList.scrollTop=state.planScroll;
  }
+ const boundaries=view.querySelector('.parallel-review ul');
+ if(boundaries&&state.boundaryScroll!=null){
+  boundaries.closest('details').open=true;
+  boundaries.scrollTop=state.boundaryScroll;
+ }
+ const videos=view.querySelector('.video-shot-list');
+ if(videos&&state.videoScroll!=null)videos.scrollTop=state.videoScroll;
  const older=view.querySelector('.older-jobs');
  if(older&&state.olderJobs)older.open=true;
  for(const group of view.querySelectorAll('.chapter-group')){
@@ -413,7 +555,10 @@ function renderProject(saved=readBoardState()){
  const p=project,current=currentCodexJob(p.jobs);
  const messages=[runProgress(p),draftConflictNotice(p),handoffAlertsHTML(p),syncAlertsHTML(p),holdAlertsHTML(p),projectWarningsHTML(p)].join('').trim();
  const progress=boardProgress(p);
- const working=current?`<button type="button" class="live-status" data-codex-log="${e(current?.id)}">
+ const live=liveCodexJobs(p);
+ const working=live.length>1?`<button type="button" class="live-status" data-tab="activity">
+  ${icon('log')} <b>${live.length} 项 Codex 任务</b>
+  <span>查看各自的进度和运行日志</span> ${icon('chevron-right',16)}</button>`:current?`<button type="button" class="live-status" data-codex-log="${e(current?.id)}">
   ${icon('log')} <b>Codex ${current?.state==='running'?'进行中':current?.state==='queued'?'已排队':'状态待核实'}</b>
   <span>${e(logJobDetail(current)||'查看运行记录')}</span> ${icon('chevron-right',16)}</button>`:'';
  const nextScript=scriptNextStep(p);
@@ -428,7 +573,7 @@ function renderProject(saved=readBoardState()){
  setProjectHTML([
   projectHeaderHTML(p,current),
   messages?`<div class="wide alerts">${messages}</div>`:'',
-  `<div data-pane="overview">${nextScript}${overviewHint}${nextScript&&!p.segments.length?'':segmentBoardHTML(p)}</div>`,projectPreviewHTML(p),
+  `<div data-pane="overview">${nextScript}${overviewHint}${parallelStatusHTML(p)}${nextScript&&!p.segments.length?'':segmentBoardHTML(p)}</div>`,projectPreviewHTML(p),
   scriptPane(p),mediaPane(p),
   `<div data-pane="activity" class="wide stack activity">${progress}${codexJobsHTML(p,current)}${recentActivityHTML(p)}</div>`
  ].join(''));

@@ -23,6 +23,16 @@ class SettlementTests(unittest.TestCase):
                           reserved_usd='1.00', auto_retake=False, state='reserved', kind='video')
         self.save()
 
+    def legacy_receipt(self):
+        # A v2 job may still be in flight when upgraded. Keep its ledger checks.
+        with self.t.store.connect(self.t.path,True) as db:
+            old=payment._record(db,self.t.job)
+            old.update(version=2,max_amount='1.00',quote=old.pop('spec'))
+            db.execute("UPDATE events SET payload=? WHERE id=?",
+                       (json.dumps(old),'video-authorization-'+self.t.job))
+            self.take['request_sha256']=self.entry['request_sha256']=payment.digest(old)
+        self.save()
+
     def save(self, takes=None, charges=None):
         self.t.tasks.write_text(json.dumps({'takes': [self.take] if takes is None else takes}))
         (self.t.production/'charges.json').write_text(json.dumps({'entries':[self.entry] if charges is None else charges}))
@@ -49,7 +59,7 @@ class SettlementTests(unittest.TestCase):
     def assert_stopped(self, outcome='failed'):
         t = self.t
         state = t.store.get(t.pid)
-        self.assertEqual((t.status()['state'],t.status()['acceptance'],t.status()['cost']),('failed','not_accepted','0'))
+        self.assertEqual((t.status()['state'],t.status()['acceptance']),('failed','not_accepted'))
         self.assertTrue(state['paused'])
         self.assertEqual(state['single_run']['used_submissions'],1)
         self.assertEqual(state['single_run']['terminal']['outcome'],outcome)
@@ -70,6 +80,7 @@ class SettlementTests(unittest.TestCase):
 
     def test_restart_reconciles_only_unique_correlated_rejection_and_settlement(self):
         t = self.t
+        self.legacy_receipt()
         self.rejected()
         t.store.recover_after_restart()
         with patch.object(executor.subprocess,'run') as run:
@@ -90,7 +101,7 @@ class SettlementTests(unittest.TestCase):
                 self.save(takes,entries)
                 payment.recover(t.store)
                 self.assertEqual(t.status()['state'],'unknown')
-                self.assertGreater(float(t.status()['cost']),0)
+                self.assertEqual(t.store.get(t.pid)['single_run']['used_submissions'],1)
             video_dispatch.recover(t.store)
             stopped = t.store.get(t.pid)['single_run']['terminal']
             self.assertEqual(stopped['outcome'],'unknown')
@@ -105,11 +116,12 @@ class SettlementTests(unittest.TestCase):
 
     def test_live_rejection_cannot_release_unsettled_charge(self):
         t = self.t
+        self.legacy_receipt()
         self.rejected()
         self.save(charges=[dict(self.entry,state='reserved')])
         with self.assertRaises(Conflict):
             t.store.video_receipt(t.pid,t.job,'failed',self.take['id'],detail='拒收')
-        self.assertGreater(float(t.status()['cost']),0)
+        self.assertEqual(t.store.get(t.pid)['single_run']['used_submissions'],1)
         self.save()
         t.store.video_receipt(t.pid,t.job,'failed',self.take['id'],detail='拒收')
         self.assert_stopped()
@@ -125,7 +137,7 @@ class SettlementTests(unittest.TestCase):
             for duplicate in [dict(self.take,id='T2'),dict(self.take,managed_job_id='other',remote_id='other')]:
                 self.save(takes=[self.take,duplicate])
                 executor.poll(t.store,t.pid,t.job)
-            self.save(charges=[])
+            self.save(takes=[])
             executor.poll(t.store,t.pid,t.job)
             self.save()
             file.write_bytes(b'replaced after download')
@@ -249,7 +261,7 @@ class SettlementTests(unittest.TestCase):
         self.assertEqual(result['outcome'],'blocked',result)
         self.assertIn('创作输入',result['reason'])
 
-    def test_stale_source_or_changed_cost_cannot_prove_delivery(self):
+    def test_stale_source_or_changed_spec_cannot_prove_delivery(self):
         t = self.t
         self.accept()
         self.downloaded()
@@ -258,9 +270,9 @@ class SettlementTests(unittest.TestCase):
         with t.store.connect(t.path,True) as db:
             self.assertIsNotNone(payment.delivery_receipt(db,t.job))
             for change in (
-                "UPDATE jobs SET cost='0.99' WHERE kind='video'",
-                "UPDATE events SET payload=json_set(payload,'$.pricing.image_count',0) WHERE kind='single_run_reservation'",
-                "UPDATE events SET payload=json_set(payload,'$.pricing.amount','0.99') WHERE kind='single_run_reservation'",
+                "UPDATE jobs SET remote_id='foreign' WHERE kind='video'",
+                "UPDATE events SET payload=json_set(payload,'$.spec.image_count',0) WHERE kind='single_run_reservation'",
+                "UPDATE events SET payload=json_set(payload,'$.spec.duration',9) WHERE kind='single_run_reservation'",
                 "UPDATE project SET video_resolution='720p'",
                 "UPDATE assets SET state='historical' WHERE kind='video'",
                 "UPDATE segments SET version=version+1",
@@ -279,16 +291,15 @@ class SettlementTests(unittest.TestCase):
 
 
 class SubmissionTraceTests(unittest.TestCase):
-    def test_engine_charge_without_task_is_not_an_unsent_receipt(self):
+    def test_engine_submission_in_progress_is_not_an_unsent_receipt(self):
         t = test_payment.ManagedPaymentTests()
         self.addCleanup(t.doCleanups)
         t.setUp()
         def interrupt(cmd,**kwargs):
             self.assertEqual(cmd[2],'submit')
             permit = current_permit(t.production)
-            record = dict(id='T01',managed_job_id=t.job,request_sha256=payment.digest(permit['authorization']),
-                          reserved_usd='1.00',auto_retake=False,state='reserved',kind='video')
-            (t.production/'charges.json').write_text(json.dumps({'entries':[record]}))
+            record=dict(t.take(permit),status='submitting')
+            t.tasks.write_text(json.dumps({'takes':[record]}))
             return SimpleNamespace(returncode=1,stdout='',stderr='interrupted')
         with patch.object(executor,'_managed_plan',return_value=t.plan()), \
                 patch.object(t.store,'first_frame_problem',return_value=''), \
@@ -296,5 +307,5 @@ class SubmissionTraceTests(unittest.TestCase):
             executor.submit(t.store,t.pid,t.job)
             transport.assert_called_once()
         self.assertEqual(t.status()['state'],'unknown')
-        self.assertGreater(float(t.status()['cost']),0)
+        self.assertEqual(t.store.get(t.pid)['single_run']['used_submissions'],1)
         self.assertEqual(t.store.get(t.pid)['single_run']['terminal']['outcome'],'unknown')

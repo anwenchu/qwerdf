@@ -8,6 +8,10 @@ from . import board_read
 
 def collect(store, db, path):
     p = dict(db.execute('SELECT * FROM project').fetchone())
+    from .settings import apply_next_video
+    apply_next_video(db, p)
+    from .parallel import status
+    p['parallel'] = status(db,path,p)
     from .service_identity import single_run_status
     single = single_run_status(db)
     preview=db.execute("SELECT id,path FROM assets WHERE kind='preview' AND state IN ('candidate','selected') AND script_id=? ORDER BY rowid DESC LIMIT 1",(p['script_id'],)).fetchone()
@@ -42,7 +46,7 @@ def collect(store, db, path):
     store.annotate_stale_video_confirmation(segments,outstanding)
     pending=[dict(x) for x in db.execute("""SELECT id,kind,state,payload,error FROM events WHERE kind IN
         ('script_confirmed','script_impact_pending','script_sync_pending','timeline_sync_pending',
-         'video_settings_sync_pending','budget_sync_pending','price_waiting','budget_blocked','coordination_required',
+         'video_settings_sync_pending','video_settings_next','coordination_required',
          'rollback_requested','video_result','preview_failed','local_continuation','preview_ready')
         AND state IN ('pending','sending','accepted','queued_local','delivery_unknown','delivery_rejected')
         OR (kind IN ('storyboard_write','creative_write','art_bind','art_reference','art_ref_select','art_frame_select','art_import','asset_file_restored') AND state IN ('pending','conflict'))
@@ -67,17 +71,23 @@ def write(path, *, project, single, preview, segments, excerpts, pending, outsta
     latest_preview = preview
     text = [f"# 项目状态：{p['name']}", '', f"- 项目 ID：{p['id']}", f"- 状态：{p['state']}",
             f"- 更新时间：{p['updated']}", f"- 状态版本：{p['version']}", f"- 正式剧本：{p['script_id'] or '尚未确认'}",
-            f"- 重做预算：${p['budget']}", f"- 暂停：{'是' if p['paused'] else '否'}", '',
+            f"- 暂停：{'是' if p['paused'] else '否'}", '',
             '> 此文件由项目服务生成；请通过服务操作，不要直接编辑。', '', '## 段落']
     text.insert(4, f"- 摘要生成时间：{now()}")
     text.insert(5, f"- 全局自动制作（摘要生成时）：{'开启' if os.environ.get('VIDEO_FLOW_ENABLE_AUTOMATION')=='1' else '关闭'}；开始工作前以服务实时状态为准")
     from .settings import effective
     model,resolution=effective(p,path)
-    text.insert(6, f'- 视频：{model} / {resolution}；图片：内置 GPT Image')
+    from .codex_models import default_model
+    text.insert(6, f"- 后续请求 · GPT {p.get('codex_model') or default_model()} · 视频 {model} / {resolution} · 图片使用内置 GPT Image")
+    if p.get('parallel') and not single and not p.get('legacy'):
+        parallel = p['parallel']
+        cuts = [f"{edge['left_position']}→{edge['right_position']}" for edge in parallel['edges']
+                if edge['state'] in ('pending','waiting')]
+        text.insert(7, f"- 段落并发上限 {parallel['limit']} · 进行中 {len(parallel['active'])} · 排队 {len(parallel['waiting'])}")
+        if cuts:
+            text.insert(8,'- 待核对的跨段接点 ' + '、'.join(cuts))
     if single:
-        reserved = ('$'+str(single['reserved'])) if single['reserved'] is not None else '待核实'
-        payable = ('$'+str(single['payable'])) if single['payable'] is not None else '待核实'
-        text.insert(7, f"- 单次执行 {single['run_id']}｜总上限 ${single['limit']}｜原预留 {reserved}｜当前应付 {payable}｜提交机会已用 {single['used_submissions']}/1")
+        text.insert(7, f"- 单次执行 {single['run_id']}｜提交机会已用 {single['used_submissions']}/1")
         if single['terminal']:
             reason=' '.join(single['terminal']['reason'].split())
             text.insert(8, f"- 单次执行已停止（{single['terminal']['outcome']}）｜{reason}")
@@ -119,8 +129,6 @@ def write(path, *, project, single, preview, segments, excerpts, pending, outsta
         if estimate:
             source = '纸面规划' if estimate['source'] == 'plan' else '已写分镜'
             info.append(f"{source} {estimate['count']} 条原片共 {estimate['total_seconds']} 秒")
-            if estimate['estimated_cost'] is not None:
-                info.append(f"首拍估价 ${estimate['estimated_cost']}（每条含一张输入图）")
         if paper_cut:
             info.extend([f"{len(segments)} 个故事段", f"分镜 {paper_cut['shot_count']} 镜", f"预剪 {p['duration']:g} 秒"])
         elif not shot_names:
@@ -205,8 +213,8 @@ def write(path, *, project, single, preview, segments, excerpts, pending, outsta
             text.append('- 图片观察｜状态记录无法读取，需核实｜任务 '+event['id'])
     text += ['', '## 待处理事项']
     labels={'script_confirmed':'剧本交接','script_impact_pending':'剧本影响分析','script_sync_pending':'剧本同步',
-            'timeline_sync_pending':'段落或镜头同步','video_settings_sync_pending':'视频设置同步',
-            'budget_sync_pending':'预算同步','price_waiting':'视频价格核实','budget_blocked':'视频重做预算不足',
+            'timeline_sync_pending':'段落或镜头同步','video_settings_sync_pending':'视频设置同步','video_settings_next':'当前提交结束后切换视频设置',
+
             'coordination_required':'需要协调','rollback_requested':'段落回退待处理','video_result':'视频结果待复核',
             'preview_failed':'预览失败待排查','local_continuation':'Codex 本地续作待处理','preview_ready':'预览通知待交接',
             'storyboard_write':'分镜写入待核对','creative_write':'创作交接写入待核对','art_bind':'首帧绑定待核对','art_reference':'参考图接纳待核对','art_ref_select':'参考图选择待核对','art_frame_select':'首帧候选选择待核对','art_import':'图片导入待核对','asset_file_restored':'素材恢复待核对',
@@ -258,8 +266,7 @@ def write(path, *, project, single, preview, segments, excerpts, pending, outsta
                     ids=info.get('segment_ids',[])
                     if isinstance(ids,list):
                         numbers=[str(s['position']) for s in segments if s['id'] in ids and
-                                 (s['status']!='blocked' or (s['stage']=='视频' and s['issue'] in
-                                  ('视频价格待核实，其他工作可继续','视频重做预算不足，其他工作可继续'))) and
+                                 s['status']!='blocked' and
                                  s['stage'] in ('剧本','分镜','首帧','视频','剪辑')]
                         if numbers:
                             parent=next((j for j in outstanding if j['kind']=='codex' and

@@ -1,10 +1,9 @@
 """Test-only transport. The real engine still sees the production endpoint contract.
 
-Only dummy credentials may enter this process. Map xAI requests to the ephemeral
+Only dummy credentials may enter this process. Map provider requests to the ephemeral
 loopback server before urllib constructs a network connection.
 """
 from contextlib import contextmanager
-from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -30,7 +29,7 @@ def offline_engine(port, base_env):
                 (str(command[1]).endswith('/video.py') and command[2] in ('submit', 'plan'))
                 or command[2] in ('video_flow.poll_remote', 'video_flow.download_remote')):
             env = dict(kwargs['env'])
-            if env.get('XAI_API_KEY') not in (None, 'offline-only'):
+            if any(env.get(k) not in (None, 'offline-only') for k in ('XAI_API_KEY','ARK_API_KEY')):
                 raise AssertionError('unexpected credential before offline launch')
             kwargs['env'] = env
             env['FLOW_TEST_PORT'] = str(port)
@@ -46,12 +45,13 @@ def offline_engine(port, base_env):
         from video_flow.engine import ENGINE
         for name in ('ffmpeg', 'ffprobe'):
             env[name.upper() + '_BIN'] = str(ENGINE / '.venv/bin' / name)
-        if provider:
-            env['XAI_API_KEY'] = 'offline-only'
+        from video_flow.settings import TARGETS
+        for kind,target in TARGETS.items():
+            if provider is True or provider == kind:
+                env[target['api_key_env']] = 'offline-only'
         return env
     from contextlib import ExitStack
     stack = ExitStack()
-    stack.enter_context(patch('video_flow.pricing.VERIFIED_AT', datetime.now(timezone.utc).date().isoformat()))
     stack.enter_context(patch('video_flow.executor.environment', side_effect=environment))
     stack.enter_context(patch('video_flow.executor.subprocess.run', side_effect=fake_transport))
     return stack
@@ -77,7 +77,7 @@ def isolated_authorization(store):
 
 
 def confirmed_reservations(target):
-    """Supply a displayed $0.11 user intent for low-level tests of reservation accounting.
+    """Supply a confirmed spec for low-level queue and submission tests.
 
     These tests do not have a source movie or a planner. The full no-mock
     confirmation path is exercised in test_payment_intent and test_paid_boundaries.
@@ -95,13 +95,13 @@ def confirmed_reservations(target):
     def prepare(db,path,data,segment):
         if data.get('kind')=='video_retake' and not data.get('retry_of'):
             project=dict(db.execute('SELECT * FROM project').fetchone())
-            quote={'amount':'0.11'}
             body={k:data[k] for k in ('model','resolution','duration')}
-            if data.get('image_count'):body['image']={'url':'redacted'}
+            spec=dict(body,image_count=data.get('image_count',0))
+            if spec['image_count']:body['image']={'url':'redacted'}
             previous=retake.previous_job(db,data['shot_id'])
             request=dict(data,script_id=segment['script_id'],segment_version=segment['version'],
-                         retry_of='fixture',confirmation_source='user_cli',pricing=quote,previous_job=previous)
-            request['plan_id']=executor._retry_id(project,'fixture',request,'video_retake',body,quote,previous_job=previous)
+                         retry_of='fixture',confirmation_source='user_cli',spec=spec,previous_job=previous)
+            request['plan_id']=executor._retry_id(project,'fixture',request,'video_retake',body,spec,previous_job=previous)
             return confirm(db,path,request,segment)
         return confirm(db,path,data,segment)
     return patch.object(Store,'start_job',reserve)(patch.object(retake,'confirmation',prepare)(target))
@@ -110,7 +110,7 @@ def confirmed_reservations(target):
 def current_permit_file(root):
     import re
     from video_flow.submission_permit import DIRECTORY
-    paths=[p for p in (root/DIRECTORY).glob('*.json') if re.fullmatch('[0-9a-f]{64}\.json',p.name)]
+    paths=[p for p in (root/DIRECTORY).glob('*.json') if re.fullmatch(r'[0-9a-f]{64}\.json',p.name)]
     if len(paths)!=1:
         raise AssertionError(f'expected one active fixture permit, found {len(paths)}')
     return paths[0]
@@ -128,32 +128,32 @@ def fake_receipt(root):
 
 
 def _run():
-    if os.environ.get('XAI_API_KEY') not in (None, 'offline-only'):
+    if any(os.environ.get(k) not in (None, 'offline-only') for k in ('XAI_API_KEY','ARK_API_KEY')):
         raise AssertionError('unexpected live credentials')
     base = 'http://127.0.0.1:' + str(int(os.environ['FLOW_TEST_PORT']))
+    from video_flow.settings import TARGETS
     original = urllib.request.OpenerDirector.open
 
     def offline(self, req, *args, **kwargs):
         url = req if isinstance(req, str) else req.full_url
-        if url == 'https://api.x.ai/v1/videos/generations':
-            dest = base + '/generate'
-        elif url.startswith('https://api.x.ai/v1/videos/'):
-            dest = base + '/status/' + url.rsplit('/', 1)[-1]
-        elif url == base + '/media.mp4':
-            dest = url
+        if url == base + '/media.mp4':
+            return original(self, req, *args, **kwargs)
+        for kind,target in TARGETS.items():
+            if url == target['submit_url']:
+                dest = base + '/generate'
+                break
+            if url.startswith(target['poll_url'].split('{task_id}')[0]):
+                dest = base + '/status/' + url.rsplit('/', 1)[-1]
+                break
         else:
             raise AssertionError('non-fixture network request')
-        if not isinstance(req, str):
-            if req.get_header('Authorization') != 'Bearer offline-only':
-                raise AssertionError('only the synthetic credential may be used')
-            req = urllib.request.Request(dest, data=req.data, headers={'Content-Type': 'application/json'})
-        else:
-            req = dest
+        if isinstance(req, str) or req.get_header('Authorization') != 'Bearer offline-only':
+            raise AssertionError('only the synthetic credential may be used')
+        req = urllib.request.Request(dest, data=req.data, headers={
+            'Content-Type': 'application/json', 'X-Test-Provider': kind})
         return original(self, req, *args, **kwargs)
 
     urllib.request.OpenerDirector.open = offline
-    from video_flow import pricing
-    pricing.VERIFIED_AT = datetime.now(timezone.utc).date().isoformat()
     sys.argv.pop(0)
     if sys.argv[0] == '-m':
         sys.argv.pop(0)

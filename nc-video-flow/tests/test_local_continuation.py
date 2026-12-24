@@ -3,7 +3,6 @@ import json
 import os
 import tempfile
 import unittest
-from offline_video_transport import confirmed_reservations
 from pathlib import Path
 from unittest.mock import patch
 
@@ -479,12 +478,15 @@ class LocalContinuationTests(unittest.TestCase):
             seg=s.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
             first=s.add_shot(pid,seg,{'position':1,'title':'一','engine_id':'S001'})
             second=s.add_shot(pid,seg,{'position':2,'title':'二','engine_id':'S002'})
-            to_video(s,pid,seg);s.note_budget_block(pid,seg,first)
+            to_video(s,pid,seg)
+            first_job=s.start_job(pid,dict(kind='video',segment_id=seg,shot_id=first,request_key='one'))
+            s.update_job(pid,first_job,'submitted')
             with s.connect(s.path_for(pid),True) as db:
                 s.event(db,'local_continuation',{'project_id':pid,'script_id':script,'reason':'仅继续未阻断段落','segment_ids':[seg]},'pending')
             claim=s.claim_rollback(pid);self.assertIsNotNone(claim)
             s.update_job(pid,claim['job_id'],'cancelled')
-            s.note_budget_block(pid,seg,second)
+            second_job=s.start_job(pid,dict(kind='video',segment_id=seg,shot_id=second,request_key='two'))
+            s.update_job(pid,second_job,'submitted')
             with s.connect(s.path_for(pid)) as db:
                 self.assertFalse(s.can_continue_segment(db,db.execute('SELECT * FROM segments WHERE id=?',(seg,)).fetchone()))
 
@@ -613,71 +615,6 @@ class LocalContinuationTests(unittest.TestCase):
             self.assertEqual([(j['id'],j['state']) for j in jobs if j['kind']=='video'],[(video,'unknown')])
             self.assertEqual(next(x for x in s.get(pid)['segments'] if x['id']==second)['stage'],'分镜')
 
-    def test_budget_waits_are_tracked_per_shot_without_extra_bot_events(self):
-        with tempfile.TemporaryDirectory() as root:
-            s=Store(root);p=s.create('逐镜预算等待',10,'9:16',0);pid=p['id']
-            script=s.save_draft(pid,'剧本');s.confirm_script(pid,script,'start')
-            job=s.claim_event(pid,'start')['job_id'];s.update_job(pid,job,'cancelled')
-            seg=s.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
-            first=s.add_shot(pid,seg,{'position':1,'title':'一','engine_id':'S001'})
-            second=s.add_shot(pid,seg,{'position':2,'title':'二','engine_id':'S002'});to_video(s,pid,seg)
-            s.note_budget_block(pid,seg,first)
-            with s.connect(s.path_for(pid)) as db:self.assertTrue(s.has_segment_work(db))
-            s.note_budget_block(pid,seg,second);s.note_budget_block(pid,seg,second)
-            with s.connect(s.path_for(pid)) as db:self.assertFalse(s.has_segment_work(db))
-            self.assertEqual(len(s.events(pid,'budget_waiting','pending')),2)
-            self.assertEqual(len(s.events(pid,'budget_blocked','pending')),1)
-            self.assertEqual(len([e for _,e in s.pending_handoffs() if e['kind']=='budget_blocked']),1)
-            s.set_budget(pid,1)
-            self.assertFalse(s.events(pid,'budget_waiting','pending'))
-            with s.connect(s.path_for(pid)) as db:self.assertTrue(s.has_segment_work(db))
-
-    @confirmed_reservations
-    def test_released_reservation_reconsiders_uncreated_shot_once(self):
-        import json
-        from unittest.mock import patch
-        with tempfile.TemporaryDirectory() as root:
-            s=Store(root);p=s.create('释放预算',10,'9:16','.11');pid=p['id']
-            script=s.save_draft(pid,'剧本');s.confirm_script(pid,script,'start')
-            job=s.claim_event(pid,'start')['job_id'];s.update_job(pid,job,'cancelled')
-            seg=s.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
-            first=s.add_shot(pid,seg,{'position':1,'title':'一','engine_id':'S001'})
-            second=s.add_shot(pid,seg,{'position':2,'title':'二','engine_id':'S002'});to_video(s,pid,seg)
-            data={'kind':'video_retake','segment_id':seg,'shot_id':first,'request_key':'one','issue_key':'first',
-                  'model':'grok-imagine-video-1.5-lite','resolution':'480p','duration':5,'image_count':1}
-            with patch('video_flow.pricing.quote',return_value={'amount':'0.11'}):
-                reserved=s.start_job(pid,data)
-            from pathlib import Path
-            (Path(p['path'])/'assets'/'existing.mp4').write_bytes(b'fixture')
-            version=s.get(pid)['segments'][0]['version']
-            s.add_asset(pid,{'kind':'video','path':'assets/existing.mp4','segment_id':seg,'shot_id':first,
-                             'segment_version':version,'script_id':script})
-            s.note_budget_block(pid,seg,second,request_context={'issue_key':'hand-issue','request_key':'original-two',
-                                'model':'grok-imagine-video-1.5-lite','resolution':'480p','duration':5,'image_count':1})
-            with s.connect(s.path_for(pid)) as db:self.assertFalse(s.has_segment_work(db))
-            s.update_job(pid,reserved,'cancelled')
-            self.assertFalse(s.events(pid,'budget_waiting','pending'))
-            with s.connect(s.path_for(pid)) as db:self.assertTrue(s.has_segment_work(db))
-            events=s.events(pid,'local_continuation','pending')
-            self.assertEqual(len(events),1)
-            payload=json.loads(events[0]['payload'])
-            self.assertEqual(payload['reason'],'预算预留释放后重新核对')
-            wait=s.event_by_id(pid,payload['budget_wait_ids'][0])
-            request=json.loads(wait['payload'])['request']
-            self.assertEqual((request['issue_key'],request['request_key']),('hand-issue','original-two'))
-            claim=s.claim_rollback(pid);self.assertEqual(claim['event_id'],events[0]['id'])
-            from types import SimpleNamespace
-            from video_flow.worker import start
-            project_dir=Path(p['path']);fake=project_dir/'fake-codex';fake.write_text('fixture')
-            production=project_dir/'production';production.mkdir()
-            with patch.dict(os.environ,{'VIDEO_FLOW_ENABLE_AUTOMATION':'1','VIDEO_FLOW_SIMULATION':'0','VIDEO_FLOW_CODEX':str(fake)}), \
-                 patch('video_flow.engine.prepare',return_value=production), \
-                 patch('video_flow.worker.subprocess.Popen',return_value=SimpleNamespace(pid=12345)), \
-                 patch('video_flow.worker.threading.Thread'):
-                start(s,pid,claim['job_id'])
-            spec=json.loads((project_dir/'drafts'/('codex-'+claim['job_id']+'.spec.json')).read_text())
-            self.assertIn('hand-issue',spec['prompt']);self.assertIn('original-two',spec['prompt'])
-
     def test_old_price_wait_does_not_hide_new_version_work(self):
         with tempfile.TemporaryDirectory() as root:
             s=Store(root);p=s.create('旧价格等待',10,'9:16',1);pid=p['id']
@@ -691,23 +628,12 @@ class LocalContinuationTests(unittest.TestCase):
                 s.event(db,'price_waiting',{'script_id':script,'segment_id':seg,'segment_version':current['version'],
                         'segment_script_id':current['script_id'],'shot_id':second},'pending')
                 db.execute("UPDATE segments SET issue='视频价格待核实，其他工作可继续' WHERE id=?",(seg,))
-                self.assertFalse(s.has_segment_work(db))
-                self.assertTrue(s.has_price_or_budget_wait(db))
+                self.assertTrue(s.has_segment_work(db))
                 db.execute("UPDATE segments SET version=version+1,issue='' WHERE id=?",(seg,))
                 self.assertTrue(s.has_segment_work(db))
-                self.assertFalse(s.has_price_or_budget_wait(db))
             s.update_job(pid,codex,'completed')
             self.assertIsNotNone(s.claim_rollback(pid))
             self.assertEqual(next(j for j in s.get(pid)['jobs'] if j['id']==video)['state'],'submitted')
-
-    def test_waiting_only_for_budget_does_not_spin(self):
-        with tempfile.TemporaryDirectory() as root:
-            s=Store(root);p=s.create('只等预算',10,'9:16',0);pid=p['id']
-            script=s.save_draft(pid,'剧本');s.confirm_script(pid,script,'start');codex=s.claim_event(pid,'start')['job_id']
-            seg=s.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
-            shot=s.add_shot(pid,seg,{'position':1,'title':'镜','engine_id':'S001'});to_video(s,pid,seg)
-            s.note_budget_block(pid,seg,shot);s.update_job(pid,codex,'completed')
-            self.assertFalse(s.events(pid,'local_continuation','pending'))
 
     def test_resume_schedules_local_work_when_codex_finished_while_paused(self):
         with tempfile.TemporaryDirectory() as root:
@@ -755,26 +681,17 @@ class LocalContinuationTests(unittest.TestCase):
             self.assertEqual(s.event_by_id(pid,'start')['state'],'pending')
             self.assertFalse(any(e['kind']=='local_continuation' for e in s.get(pid)['events']))
 
-    def test_budget_increase_resumes_after_sync_and_can_alert_again(self):
-        from unittest.mock import patch
-        from video_flow.synchronize import sync_budgets
+    def test_old_financial_wakeup_is_never_claimed_or_allowed_to_hide_real_work(self):
         with tempfile.TemporaryDirectory() as root:
-            s=Store(root);p=s.create('预算恢复',10,'9:16',1);pid=p['id']
-            script=s.save_draft(pid,'剧本');s.confirm_script(pid,script,'start')
-            first=s.claim_event(pid,'start')['job_id'];s.update_job(pid,first,'cancelled')
-            seg=s.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
-            shot=s.add_shot(pid,seg,{'position':1,'title':'镜','engine_id':'S001'})
-            s.note_budget_block(pid,seg,shot);s.note_budget_block(pid,seg,shot)
-            self.assertEqual(len(s.events(pid,'budget_blocked','pending')),1)
-            s.set_budget(pid,1)
-            self.assertEqual(s.get(pid)['segments'][0]['status'],'blocked')
-            s.set_budget(pid,.5)
-            self.assertEqual(s.get(pid)['segments'][0]['status'],'blocked')
-            s.set_budget(pid,2)
-            self.assertEqual(s.get(pid)['segments'][0]['status'],'pending')
-            self.assertIsNone(s.claim_rollback(pid))
-            with patch('video_flow.synchronize.sync_budget'):sync_budgets(s,pid)
-            self.assertIsNotNone(s.claim_rollback(pid))
-            s.note_budget_block(pid,seg,shot)
-            self.assertEqual(len(s.events(pid,'budget_blocked','pending')),1)
-            self.assertEqual(len(s.events(pid,'budget_blocked','superseded')),1)
+            s=Store(root)
+            p=s.create('旧等待',10,'9:16')['id']
+            script=s.save_draft(p,'剧本')
+            s.confirm_script(p,script,'start')
+            with s.connect(s.path_for(p),True) as db:
+                db.execute("UPDATE events SET state='claimed' WHERE id='start'")
+                for reason in ('预算增加','预算预留释放后重新核对','预算预留已释放','视频价格已恢复'):
+                    s.event(db,'local_continuation',dict(script_id=script,reason=reason),'pending')
+            self.assertIsNone(s.claim_rollback(p))
+            with s.connect(s.path_for(p),True) as db:
+                event=s.event(db,'local_continuation',dict(script_id=script,reason='用户恢复项目'),'pending')
+            self.assertEqual(s.claim_rollback(p)['event_id'],event)

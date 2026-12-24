@@ -6,10 +6,10 @@ import subprocess
 from functools import lru_cache
 from pathlib import Path
 
-from .store import Conflict, amount
+from .store import Conflict
 
-DENIED='视频重做需用户对具体镜头和报价明确确认，请在段落详情选择原片或失败任务'
-CHANGED='重试规格或报价已变化，请刷新后重新确认'
+DENIED='视频重做需用户对具体镜头和规格明确确认，请在段落详情选择原片或失败任务'
+CHANGED='重试规格已变化，请刷新后重新确认'
 BINDING='原片来源无法核实，请先补齐该镜头可读取的 MP4 素材绑定'
 
 
@@ -67,19 +67,9 @@ def asset(db, root, asset_id, shot_id, *, decode=False, fresh=False):
             'sha256':digest}
 
 
-def check_wait(db, shot, version, script):
-    pending=db.execute("""SELECT 1 FROM events WHERE kind='budget_waiting'
-          AND state IN ('pending','retry_ready','reconfirm') AND json_valid(payload)
-          AND json_extract(payload,'$.request.retry_of') IS NOT NULL
-          AND json_extract(payload,'$.shot_id')=? AND json_extract(payload,'$.segment_version')=?
-          AND json_extract(payload,'$.segment_script_id')=? LIMIT 1""",(shot,version,script)).fetchone()
-    if pending:
-        raise Conflict('该镜头已有用户重试待恢复或重新确认，不能换请求编号或问题名称重做')
-
-
 def previous_job(db, shot_id, exclude=None):
     # Even cancelling an unclaimed retry consumes its UI confirmation. A new one
-    # must be quoted again, while the original request key remains idempotent.
+    # must be explicitly confirmed again, while the original request key remains idempotent.
     row=db.execute("""SELECT id FROM jobs WHERE shot_id=? AND id IS NOT ?
                    AND kind IN ('video','video_retake') ORDER BY rowid DESC LIMIT 1""",
                    (shot_id,exclude)).fetchone()
@@ -126,6 +116,20 @@ def target(db, original):
     return intent, shot, segment
 
 
+def _check_spec(db,path,shot_id,spec,request):
+    from .payment import check_shot_spec, spec_values
+    project = db.execute('SELECT * FROM project').fetchone()
+    shot = db.execute('SELECT engine_id FROM shots WHERE id=?', (shot_id,)).fetchone()
+    try:
+        model,resolution,duration,count = spec_values(spec)
+        if not shot or (model,resolution,duration,count) != spec_values(request):
+            raise Conflict(CHANGED)
+        check_shot_spec(project,path,shot['engine_id'],spec)
+        return dict(model=model,resolution=resolution,duration=int(duration),image_count=count)
+    except (TypeError, ValueError, KeyError, ArithmeticError, AttributeError) as exc:
+        raise Conflict(CHANGED) from exc
+
+
 def confirmation(db,path,data,segment):
     """Called only after the service has rebuilt the user's displayed plan."""
     if data['kind']!='video_retake' and not data.get('retry_of'):
@@ -133,24 +137,16 @@ def confirmation(db,path,data,segment):
     if (data.get('automatic') is not False or not data.get('retry_of')
             or data.get('confirmation_source') not in ('board','user_cli')
             or not re.fullmatch('[0-9a-f]{64}',str(data.get('plan_id','')))):
-        check_wait(db,data['shot_id'],segment['version'],segment['script_id'])
         raise Conflict(DENIED)
     if (data['retry_of'].startswith('asset:') and
             (not isinstance(data.get('asset'),dict) or data['asset'].get('id')!=data['retry_of'][6:])):
         raise Conflict(BINDING)
     if 'previous_job' not in data or data['previous_job']!=previous_job(db,data['shot_id']):
         raise Conflict(CHANGED)
-    from .api_timing import dynamic
-    project = db.execute('SELECT * FROM project').fetchone()
-    if dynamic(project):
-        from .payment import check_shot_quote, quoted_spec
-        shot = db.execute('SELECT engine_id FROM shots WHERE id=?', (data['shot_id'],)).fetchone()
-        if not shot or quoted_spec(data['pricing']) != quoted_spec(data):
-            raise Conflict(CHANGED)
-        check_shot_quote(project, path, shot['engine_id'], data['pricing'])
+    spec=_check_spec(db,path,data['shot_id'],data.get('spec'),data)
     record={'previous_job':data['previous_job'],'source':data['confirmation_source'],'retry_of':data['retry_of'],'plan_id':data['plan_id'],
             'shot_id':data['shot_id'],'segment_version':segment['version'],'script_id':segment['script_id'],
-            'amount':str(amount(data['pricing']['amount'])),'issue_key':data.get('issue_key') or None}
+            'spec':spec,'issue_key':data.get('issue_key') or None}
     if data.get('asset'):
         basis=asset(db,path,data['asset']['id'],data['shot_id'])
         if basis!=data['asset'] or data['kind']!='video_retake':
@@ -161,7 +157,6 @@ def confirmation(db,path,data,segment):
 
 def verify(db,job,*,fresh=True):
     """Check persisted user intent at dequeue, authorization and the engine's last read."""
-    check_wait(db,job['shot_id'],job['segment_version'],job['script_id'])
     try:
         detail=json.loads(job['detail'])
         confirmation=detail.get('retry_confirmation') if isinstance(detail,dict) else None
@@ -171,6 +166,7 @@ def verify(db,job,*,fresh=True):
         return None
     if (not isinstance(confirmation,dict) or job['automatic']
             or confirmation.get('source') not in ('board','user_cli')
+            or not isinstance(confirmation.get('retry_of'),str) or not confirmation['retry_of']
             or not re.fullmatch('[0-9a-f]{64}',str(confirmation.get('plan_id','')))
             or any(confirmation.get(k)!=job[k] for k in ('shot_id','segment_version','script_id'))
             or confirmation.get('issue_key')!=(job['issue_key'] or None)):
@@ -178,10 +174,13 @@ def verify(db,job,*,fresh=True):
     if ('previous_job' not in confirmation or
             confirmation['previous_job']!=previous_job(db,job['shot_id'],job['id'])):
         raise Conflict(CHANGED)
-    if job['kind']=='video_retake' and amount(confirmation['amount'])!=amount(job['cost']):
-        raise Conflict(CHANGED)
+    root=Path(db.execute('PRAGMA database_list').fetchone()['file']).parent
+    _check_spec(db,root,job['shot_id'],confirmation.get('spec'),detail.get('spec'))
+    if confirmation['retry_of'].startswith('asset:') and (
+            not isinstance(confirmation.get('asset'),dict)
+            or confirmation['asset'].get('id')!=confirmation['retry_of'][6:]):
+        raise Conflict(BINDING)
     if confirmation.get('asset'):
-        root=Path(db.execute('PRAGMA database_list').fetchone()['file']).parent
         if asset(db,root,confirmation['asset']['id'],job['shot_id'],fresh=fresh)!=confirmation['asset']:
             raise Conflict(CHANGED)
     return confirmation

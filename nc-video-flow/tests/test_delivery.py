@@ -16,7 +16,7 @@ class DeliveryTests(unittest.TestCase):
         case.setUp()
         self.addCleanup(case.doCleanups)
 
-    def preview(self, single=True, **override):
+    def preview(self, single=True, score_status=None, **override):
         case = self.case
         case.begin(single)
         s, pid = case.s, case.pid
@@ -26,7 +26,7 @@ class DeliveryTests(unittest.TestCase):
         video = s.start_job(pid, dict(kind='video', segment_id=segment, shot_id=shot, request_key='video'))
         with s.connect(case.path, True) as db:
             job = db.execute('SELECT * FROM jobs WHERE id=?', (video,)).fetchone()
-            single_run.reserve(s, db, job, dict(single_run.policy(db) or {},amount='0.25'))
+            single_run.reserve(s, db, job, dict(single_run.policy(db) or {},image_count=1))
             db.execute("UPDATE jobs SET state='completed',engine_take='T1',acceptance='accepted',remote_id='R1' WHERE id=?", (video,))
             db.execute("UPDATE events SET state='completed' WHERE kind='script_sync_pending'")
         self.edit = s.start_job(pid, dict(kind='edit', request_key='cut'))
@@ -45,7 +45,8 @@ class DeliveryTests(unittest.TestCase):
         clip.update(override)
         self.sidecar = self.output.with_suffix('.json')
         self.sidecar.write_text(json.dumps(dict(preview=True, manifest_version=2, preview_job_id=self.edit,
-            output_sha256=sha(self.output), fps=25, timeline_duration=10, frame_count=250, clips=[clip])))
+            output_sha256=sha(self.output), fps=25, timeline_duration=10, frame_count=250, clips=[clip],
+            **({'score_status':score_status} if score_status else {}))))
         self.payload = dict(path=str(self.output.relative_to(case.path)), script_id=case.sid, issues='待听审')
         self.aid = s.finish_preview(pid, self.edit, preview=self.payload)
 
@@ -65,6 +66,12 @@ class DeliveryTests(unittest.TestCase):
             self.assertFalse(case.s.events(case.pid, 'local_continuation', 'pending'))
         else:
             self.assertFalse(case.s.events(case.pid, 'run_outcome'))
+
+    def test_mix_state_follows_the_published_cut(self):
+        self.preview(score_status='none')
+        asset=next(a for a in self.case.state()['assets'] if a['id']==self.aid)
+        self.assertTrue(asset['delivery']['verified'])
+        self.assertEqual(asset['delivery']['score_status'],'none')
 
     def test_bound_and_delivered_once(self):
         self.preview()

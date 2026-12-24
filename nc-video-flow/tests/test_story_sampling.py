@@ -11,7 +11,7 @@ class StorySamplingTests(unittest.TestCase):
         shots={'C':dict(dialogue=[dict(at=1.15,until=1.8)])}
         points=edit_review.story_instants(clips,24,shots)
         self.assertEqual(points,sorted(set(points)))
-        self.assertTrue({0,8,119,120,167,168,192,203,211,216,231,239}<=set(points))
+        self.assertTrue({0,8,118,119,120,121,166,167,168,169,192,203,211,216,231,239}<=set(points))
         self.assertLessEqual(len(points),48)
 
     def test_source_trim_and_constant_speed_decisions(self):

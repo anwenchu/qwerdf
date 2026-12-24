@@ -61,7 +61,7 @@ class ChecklistTests(unittest.TestCase):
         self.assertEqual(commands['advance'].stage, '首帧')
         self.assertIn('segment_scripts.get(', director)
         self.assertLess(director.index('production-plan p '), director.index('engine-review p '))
-        self.assertLess(initial.index('两轮'),initial.index('`<命令>'))
+        self.assertLess(initial.index('一次核对'),initial.index('`<命令>'))
         self.assertIn('beat_part',director)
         self.assertIn('at/until',director)
         self.assertIn('handoffs',director)
@@ -69,8 +69,9 @@ class ChecklistTests(unittest.TestCase):
         self.assertIn('audit-prompts',director)
         self.assertIn('shots[].prompt',director)
         self.assertIn('持物手',director)
-        self.assertIn('两轮',director)
+        self.assertIn('只复核有改动的接点',director)
         for text in (initial, director):
+            self.assertNotIn('两轮',text)
             for rule in ('本轮操作清单','暂停','source_conflict','不得把文本通过冒充素材通过','禁止自动重拍','必须等待用户二次确认'):
                 self.assertIn(rule,text)
             self.assertNotIn('art-ref-plan',text)

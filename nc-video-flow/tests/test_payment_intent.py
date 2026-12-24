@@ -6,14 +6,14 @@ from unittest.mock import patch
 from types import SimpleNamespace
 from datetime import datetime, timezone
 import json, os, sys, tempfile, subprocess
-from video_flow import executor,payment,engine,pricing,synchronize,video_dispatch,runtime_settings,single_run,server
+from video_flow import executor,payment,engine,synchronize,video_dispatch,runtime_settings,single_run,server
 from video_flow.store import Store,Conflict
 from test_store import to_video
 from offline_video_transport import owned_service
 import io
 SCRIPTS=engine.ENGINE/'skills/nc-drama/scripts'
 with patch.object(sys,'path',[str(SCRIPTS),*sys.path]):
-    import workflow,budget,grok,video
+    import workflow,grok,video
 from contextlib import redirect_stdout,contextmanager
 from video_flow import ipc,managed_preflight
 model='grok-imagine-video-1.5-lite'
@@ -27,7 +27,7 @@ def setup(root,cap='0',n=1):
     (e/'input.png').write_bytes(b'\x89PNG\r\n\x1a\nfixture')
     shots=[dict(id='S%03d'%i,seconds=5,prompt='A key remains on the table.',first_frame='input.png') for i in range(1,n+1)]
     ids=[store.add_shot(pid,seg,dict(position=i,title='test',engine_id=s['id'])) for i,s in enumerate(shots,1)]
-    p={'ratio':'9:16','audio_mode':'native','auto_flow':dict(version=1,authorized=True,same_issue_limit=2,retake_budget_usd=cap)}
+    p={'ratio':'9:16','audio_mode':'native','auto_flow':dict(version=1,authorized=True,same_issue_limit=2)}
     for name,val in [('project',p),('shots',{'shots':shots}),('tasks',{'takes':[]}),('provider',config)]:
         (e/(name+'.json')).write_text(json.dumps(val))
     (e/'source.md').write_text('fixture');(e/'script.md').write_text('fixture')
@@ -38,6 +38,12 @@ def setup(root,cap='0',n=1):
     version=to_video(store,pid,seg,strict=True)
     jobs=[dict(kind='video',segment_id=seg,shot_id=shot,request_key='initial-%s'%i,segment_version=version,script_id=sid) for i,shot in enumerate(ids)]
     return store,pid,path,e,jobs
+def modified_request(build):
+    def apply(*args):
+        body=build(*args)
+        return dict(body,prompt=body['prompt']+' revised')
+    return apply
+
 def retake(job,key,issue):
     return dict(job,kind='video_retake',request_key=key,automatic=True,issue_key=issue,model=model,resolution='480p',duration=5,image_count=1)
 def action(s,pid,route,data,*,worker):
@@ -51,7 +57,7 @@ def action(s,pid,route,data,*,worker):
 @contextmanager
 def offline_engine(s,pid,*,turn_off=False):
     # Run both halves of the managed submission in-process. No subprocess is permitted.
-    # Skip only creative review gates. All financial gates and the permit consumer are live.
+    # Skip only creative review gates. All request authorization gates and the permit consumer are live.
     observations={'provider_stub_calls':0}
     def provider(*a):
         observations['provider_stub_calls']+=1
@@ -93,8 +99,6 @@ class IntentTests(unittest.TestCase):
             stack.enter_context(patch('video_flow.'+name+'.ROOT',root))
         stack.enter_context(patch.object(sys,'path',[str(SCRIPTS),*sys.path]))
         stack.enter_context(patch('video_flow.worker.redaction_environment',return_value={}))
-        stack.enter_context(patch.object(pricing,'VERIFIED_AT',datetime.now(timezone.utc).date().isoformat()))
-        stack.enter_context(patch.object(pricing,'fetch_official',side_effect=AssertionError('no network')))
         stack.enter_context(patch('socket.socket',side_effect=AssertionError('no network')))
         stack.enter_context(patch('subprocess.Popen',side_effect=AssertionError('no process')))
         stack.enter_context(patch.dict(os.environ,{'VIDEO_FLOW_ENABLE_AUTOMATION':'0','VIDEO_FLOW_SIMULATION':'0'}))
@@ -113,20 +117,16 @@ class IntentTests(unittest.TestCase):
         with owned_service(s),offline_engine(s,pid) as obs:
             route='jobs/'+j+'/retry'
             shown=action(s,pid,route+'-plan',None,worker=False)[1]
-            with self.assertRaisesRegex(Conflict,'预算不足'):
-                action(s,pid,route,dict(request_key='user-1',plan_id=shown['plan_id']),worker=False)
-            wait=s.events(pid,'budget_waiting','pending')[0]
-            s.set_budget(pid,'1');synchronize.sync_budgets(s,pid)
-            with patch.dict(pricing.RATES[model],{'480p':'.04'}):
+            # Changing the prompt invalidates even an unconsumed retry plan.
+            with patch.object(grok,'build_body',side_effect=modified_request(grok.build_body)):
                 with self.assertRaisesRegex(Conflict,'重新确认'):
-                    action(s,pid,'events/'+wait['id']+'/resume-retry',{},worker=True)
+                    action(s,pid,route,dict(request_key='user-1',plan_id=shown['plan_id']),worker=False)
                 for issue in (shown['issue_key'],'renamed'):
                     auto=retake(job,'worker-'+issue,issue)
                     with self.assertRaises((Conflict,PermissionError)):
                         action(s,pid,'jobs',auto,worker=True)
                     with self.assertRaises(Conflict):
                         s.start_job(pid,auto,require_version=True)
-                self.assertEqual(s.event_by_id(pid,wait['id'])['state'],'reconfirm')
                 self.assertFalse(s.events(pid,'video_authorization'))
                 self.assertTrue(action(s,pid,'jobs',other,worker=True)[1]['id'])
                 fresh=action(s,pid,route+'-plan',None,worker=False)[1]
@@ -136,12 +136,10 @@ class IntentTests(unittest.TestCase):
                 self.assertEqual(action(s,pid,route,args,worker=False),result)
                 video_dispatch._run(s,pid,video_dispatch.claim(s,pid))
                 self.assertEqual(obs['provider_stub_calls'],1)
-                self.assertEqual(str(budget.used(e,retakes_only=True)),'0.21')
-                self.assertEqual(s.event_by_id(pid,wait['id'])['state'],'superseded')
                 manifest=json.loads(s.events(pid,'video_authorization')[0]['payload'])
                 self.assertEqual(manifest['confirmation']['source'],'board')
 
-    def test_no_automatic_retake_even_with_budget_and_no_pending_review(self):
+    def test_no_automatic_retake_with_no_pending_review(self):
         s,pid,path,e,(job,)=setup(self.root,cap='1')
         old=self.failed(s,pid,job,e)
         with owned_service(s),offline_engine(s,pid) as obs:
@@ -181,7 +179,6 @@ class IntentTests(unittest.TestCase):
             self.assertEqual(response,action(s,pid,route,req,worker=False))
             video_dispatch._run(s,pid,video_dispatch.claim(s,pid))
             self.assertEqual(obs['provider_stub_calls'],1)
-            self.assertEqual(str(budget.used(e,retakes_only=True)),'0.11')
             auth=json.loads(s.events(pid,'video_authorization')[0]['payload'])
             self.assertEqual(auth['confirmation']['asset']['id'],aid)
             self.assertTrue(auth['retake'])
@@ -193,7 +190,7 @@ class IntentTests(unittest.TestCase):
                 s,pid,path,e,(job,)=setup(root,cap='1')
                 if kind=='single':
                     s=single_run.ScopedStore(root,pid)
-                    single_run.configure(s,pid,'1')
+                    single_run.configure(s,pid)
                 with owned_service(s,pid if kind=='single' else None):
                     if kind=='retry':
                         old=self.failed(s,pid,job,e)
@@ -211,7 +208,6 @@ class IntentTests(unittest.TestCase):
                     self.assertEqual(obs['standalone_preflight'],0)
                     self.assertFalse(s.events(pid,'video_authorization'))
                     self.assertFalse(s.events(pid,'single_run_reservation'))
-                    self.assertEqual(str(budget.used(e)),'0')
 
     def test_original_crash_does_not_block_a_different_shot_or_resend(self):
         s,pid,path,e,(a,b)=setup(self.root,n=2)
@@ -255,10 +251,10 @@ class IntentTests(unittest.TestCase):
                     self.assertIsNone(video_dispatch.claim(s,pid))
                     record=next(j for j in s.get(pid)['jobs'] if j['id']==jid)
                     if issued:
-                        self.assertEqual(record['cost'],'0.11')
+                        self.assertNotIn('cost',record)
                         self.assertEqual(s.event_by_id(pid,'video-dispatch-'+jid)['state'],'unknown')
                     else:
-                        self.assertEqual((record['state'],record['acceptance'],record['cost']),('failed','not_accepted','0'))
+                        self.assertEqual((record['state'],record['acceptance']),('failed','not_accepted'))
                         self.assertIn('用户',record['detail'])
                     self.assertEqual(obs['provider_stub_calls'],0)
 
@@ -291,7 +287,7 @@ class IntentTests(unittest.TestCase):
             file.write_bytes(b'new')
             self.assertIsNone(video_dispatch.claim(s,pid))
             row=next(j for j in s.get(pid)['jobs'] if j['id']==jid)
-            self.assertEqual((row['state'],row['cost']),('failed','0'))
+            self.assertEqual(row['state'],'failed')
             self.assertEqual(obs['provider_stub_calls'],0)
             self.assertFalse(s.events(pid,'video_authorization'))
 
@@ -344,13 +340,12 @@ class IntentTests(unittest.TestCase):
                         self.assertEqual(len(s.events(pid,'video_authorization')),1)
                 self.assertEqual(obs['provider_stub_calls'],0)
                 self.assertEqual(obs['standalone_preflight'],0)
-                self.assertEqual(str(budget.used(e)),'0')
                 record=next(j for j in s.get(pid)['jobs'] if j['id']==jid)
                 self.assertEqual((record['state'],record['acceptance']),('failed','not_accepted'))
 
     def test_regular_service_cannot_create_or_consume_a_scoped_run(self):
         s,pid,path,e,(job,)=setup(self.root)
-        single_run.configure(s,pid,'1')
+        single_run.configure(s,pid)
         regular=Store(self.root)
         with self.assertRaisesRegex(Conflict,'单次'):
             regular.start_job(pid,job,require_version=True)

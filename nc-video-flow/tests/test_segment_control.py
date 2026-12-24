@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from video_flow import segment_control, segment_cut
+from video_flow import segment_control, segment_cut, take_choice
 from video_flow.store import Store, Conflict
 
 
@@ -107,6 +107,75 @@ class SegmentControlTests(unittest.TestCase):
         with patch.object(segment_cut,'_render',side_effect=self.render), \
                 patch.object(segment_cut.delivery,'capture',side_effect=lambda *_: self.manifest):
             return segment_cut.create(self.store,self.pid,ids,version or self.project()['version'])
+
+    def alternate(self):
+        self.clips()
+        shot = self.project()['shots'][0]['id']
+        root = self.path/'production'
+        movie = root/'alternate.mp4'
+        movie.write_bytes(b'second take')
+        tasks = root/'tasks.json'
+        data = json.loads(tasks.read_text())
+        digest = segment_cut.sha(movie)
+        data['takes'].append(dict(id='T4',shot_id='S1',status='downloaded',file=movie.name,sha256=digest))
+        tasks.write_text(json.dumps(data))
+        path = str(movie.relative_to(self.path))
+        with self.store.connect(self.path,True) as db:
+            db.execute("""INSERT INTO jobs(id,segment_id,shot_id,kind,state,script_id,segment_version,
+                created,updated,engine_take) VALUES('J4',?,?,'video_retake','completed',?,1,'2','2','T4')""",
+                (self.ids[0],shot,self.script))
+            db.execute("""INSERT INTO assets(id,segment_id,shot_id,kind,path,script_id,segment_version,
+                state,created) VALUES('A4',?,?,'video',?,?,1,'candidate','2')""",
+                (self.ids[0],shot,path,self.script))
+            self.store.event(db,'video_download_verified',dict(job_id='J4',segment_id=self.ids[0],
+                shot_key=shot,shot_id='S1',script_id=self.script,segment_version=1,asset_id='A4',
+                engine_take='T4',path=path,sha256=digest),'recorded','video-download-J4')
+        return shot
+
+    def pick(self,shot,asset,previous=None,version=1):
+        return take_choice.choose(self.store,self.pid,shot,dict(asset_id=asset,previous=previous,version=version))
+
+    def test_manual_choice_persists_without_retake_or_approval_and_resets(self):
+        shot = self.alternate()
+        self.change(self.ids[0],'pause')
+        before = self.project()
+        self.assertFalse(before['segments'][0]['cut_ready'])
+        self.pick(shot,'A1')
+        p = self.project()
+        self.assertEqual(p['shots'][0]['chosen_asset'],'A1')
+        self.assertEqual(take_choice.preview_picks(p),{'S1':'T1'})
+        self.assertTrue(p['segments'][0]['cut_ready'])
+        self.assertTrue(p['segments'][0]['paused'])
+        self.assertEqual(p['jobs'],before['jobs'])
+        self.assertEqual(p['reviews'],before['reviews'])
+        with self.store.connect(self.path) as db:
+            self.assertEqual(segment_cut._snapshot(db,self.path,self.ids)[1][0]['take'],'T1')
+        with self.assertRaises(Conflict):
+            take_choice.preview_picks(p,[dict(shot='S1',take='T4')])
+        self.assertFalse(self.pick(shot,'A1','A1')['changed'])
+        self.pick(shot,'A4','A1')
+        self.assertEqual(take_choice.preview_picks(self.project()),{'S1':'T4'})
+        self.pick(shot,None,'A4')
+        self.assertFalse(self.project()['segments'][0]['cut_ready'])
+        self.assertEqual(len(self.store.events(self.pid,'take_choice')),3)
+
+    def test_stale_tampered_or_cross_shot_selection_keeps_existing_choice(self):
+        shot = self.alternate()
+        self.pick(shot,'A1')
+        for args in [('A4',None),('A4','A1',2),('A2','A1')]:
+            with self.assertRaises(Conflict):
+                self.pick(shot,*args)
+        (self.path/'production'/'alternate.mp4').write_bytes(b'changed')
+        with self.assertRaises(Conflict):
+            self.pick(shot,'A4','A1')
+        self.assertEqual(take_choice.preview_picks(self.project()),{'S1':'T1'})
+        (self.path/'production'/'T1.mp4').unlink()
+        p = self.project()
+        self.assertFalse(p['segments'][0]['cut_ready'])
+        with self.assertRaises(Conflict):
+            take_choice.preview_picks(p)
+        self.pick(shot,None,'A1')
+        self.assertNotIn('chosen_asset',self.project()['shots'][0])
 
     def test_nonconsecutive_reversed_selection_uses_original_order_including_paused(self):
         self.clips()

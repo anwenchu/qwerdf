@@ -85,11 +85,11 @@ assert.doesNotMatch(dialog.html,/<script>/);
 assert.equal(calls.length,0);
 """)
 
-    def test_dialog_matches_cost_and_only_submits_viewed_version_on_acceptance(self):
+    def test_dialog_flags_auto_submission_and_only_submits_viewed_version_on_acceptance(self):
         self.dashboard(r"""
 ctx.adoptScript(p);
 assert.match(dialog.html,/采纳并开始制作/);
-assert.match(dialog.html,/首拍单独计费/);
+assert.match(dialog.html,/可能提交首拍并计费/);
 assert.match(dialog.html,/720p/);
 assert.match(dialog.html,/data-cancel/);
 assert.equal(calls.length,0);

@@ -29,7 +29,7 @@ class SegmentPaymentTests(_PaymentFixture):
         self.assertEqual(video_dispatch.claim(self.store,self.pid), work)
         self.assertIsNone(video_dispatch.claim(self.store,self.pid))
 
-    def test_new_dispatch_and_retry_quote_require_active_segment(self):
+    def test_new_dispatch_and_retry_plan_require_active_segment(self):
         self.set_paused()
         with self.assertRaises(SegmentPaused):
             video_dispatch.enqueue(self.store,self.pid,self.job)

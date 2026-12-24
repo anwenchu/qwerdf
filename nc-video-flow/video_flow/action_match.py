@@ -8,6 +8,7 @@ from .av_media import digest, read_json, sha
 from .engine import ENGINE, project_engine_dir
 from .store import Conflict
 from . import visual_attachments
+from .take_choice import prefer_matching
 
 
 def dependencies(root):
@@ -16,10 +17,12 @@ def dependencies(root):
     plan = read_json(root/'workflow.json', optional=True).get('plan') or {}
     result = {}
     for edge in plan.get('handoffs') or []:
-        if edge.get('type') != 'continuous':
-            continue
+        # Explicit action continuity also applies to a location/time change
+        # (e.g. cutting at the bottom of a bow). Never infer it from a cut type alone.
         props = str(edge.get('action_props', '')).lstrip()
-        if props.startswith('接动作') or (modern and not props.startswith('独立起势')):
+        explicit = props.startswith(('接动作','接動作'))
+        independent = props.startswith(('独立起势','獨立起勢'))
+        if explicit or (modern and edge.get('type')=='continuous' and not independent):
             if edge['to'] in result:
                 raise ValueError('接动作前镜不唯一')
             result[edge['to']] = edge
@@ -35,7 +38,7 @@ def _media(root, ref, limit):
     return file
 
 
-def _pair(db, path, root, edge, shot_id):
+def _pair(db, path, root, edge, shot_id, *, fresh=True):
     """Bind both sides, including cut points, to current registered assets."""
     ordered = db.execute("""SELECT h.id,h.engine_id,s.version,s.script_id,s.id AS segment
         FROM shots h JOIN segments s ON h.segment_id=s.id ORDER BY s.position,h.position,h.id""").fetchall()
@@ -47,7 +50,7 @@ def _pair(db, path, root, edge, shot_id):
     if [s['id'] for s in shots] != [edge['from'], edge['to']]:
         raise ValueError('前后镜分镜不匹配')
     before, after = shots
-    jobs = db.execute("""SELECT j.id,j.engine_take,j.segment_version,a.path,a.id AS asset FROM jobs j JOIN assets a
+    jobs = db.execute("""SELECT j.id,j.engine_take,j.segment_version,a.path,a.id AS asset,a.state FROM jobs j JOIN assets a
         ON j.shot_id=a.shot_id AND j.segment_id=a.segment_id AND j.script_id=a.script_id
         AND j.segment_version=a.segment_version
         WHERE j.shot_id=? AND j.script_id=? AND j.state='completed' AND j.kind IN ('video','video_retake')
@@ -66,14 +69,19 @@ def _pair(db, path, root, edge, shot_id):
     takes = read_json(root/'tasks.json')['takes']
     pairs = [(j,t) for j in jobs for t in takes if t.get('shot_id')==edge['from']
              and t.get('id')==j['engine_take'] and t.get('status') in ('downloaded','approved')
-             and (not before.get('selected_take') or before['selected_take']==t['id'])
              and (root/t['file']).resolve()==(path/j['path']).resolve()]
+    if any(j['state']=='selected' for j in jobs):
+        pairs=[(j,t) for j,t in pairs if j['state']=='selected']
+    pairs=prefer_matching(pairs,dict(db.execute('SELECT video_model,video_resolution FROM project').fetchone()),
+                          engine_take=before.get('selected_take'))
     if len(pairs)!=1:
         raise ValueError('前镜原片不唯一或与登记不符，请先核对选片')
     job, take = pairs[0]
     movie = _media(root, take['file'], 200)
     frame = _media(root, after['first_frame'], 25)
-    if sha(movie)!=take.get('sha256'):
+    from .retake import _cached_hash, _stamp
+    actual = sha(movie) if fresh else _cached_hash(movie,_stamp(movie))
+    if actual!=take.get('sha256'):
         raise ValueError('前镜原片已变化')
     receipt=db.execute("""SELECT payload FROM events WHERE id=? AND kind='video_download_verified'
                           AND state='recorded'""",('video-download-'+job['id'],)).fetchone()
@@ -88,9 +96,10 @@ def _pair(db, path, root, edge, shot_id):
     if type(out) not in (int,float) or not 0 < out <= 120:
         raise ValueError('前镜剪出时码无效')
     # Advancing the upstream segment to editing preserves its effective asset.
+    from .parallel_context import image_digest
     key = dict(previous=dict(prev,version=job['segment_version']),current=dict(current),plan=digest([edge,before,after]),
                job=job['id'],asset=job['asset'],take=take['id'],out=out,
-               video_sha256=take['sha256'],frame_sha256=sha(frame))
+               video_sha256=take['sha256'],frame_sha256=sha(frame) if fresh else image_digest(root,after['first_frame']))
     return key, movie, frame
 
 

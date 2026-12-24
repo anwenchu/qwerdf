@@ -30,8 +30,13 @@ def validate(root,project,data,job_id,engine_shot):
             not shot or shot['segment_id']!=segment['id'] or shot['engine_id']!=engine_shot):
             raise ValueError('视频任务或段落版本已变化')
         require_active(db,segment['id'])
+        from .parallel import require_payment
+        require_payment(db,db_path.parent,flow,segment['id'],shot['id'])
+        if job['kind']=='video':
+            from . import action_match
+            action_match.check(db,db_path.parent,flow,shot['id'],job_id=job_id)
         if project_engine_dir({**dict(flow),'path':str(db_path.parent)})!=root:raise ValueError('引擎项目不匹配')
-        pending=db.execute("SELECT 1 FROM events WHERE (kind IN ('script_impact_pending','script_sync_pending','video_settings_sync_pending') OR (kind='budget_sync_pending' AND ?='video_retake')) AND state='pending' LIMIT 1",(job['kind'],)).fetchone()
+        pending=db.execute("SELECT 1 FROM events WHERE kind IN ('script_impact_pending','script_sync_pending','video_settings_sync_pending') AND state='pending' LIMIT 1").fetchone()
         if pending or Store.segment_needs_timeline_sync(db,segment['id']) or Store.pending_storyboard_write(db):
             raise ValueError('工作流存在待核对的写入或同步')
         for name in ('storyboard_review_problem','completed_frame_review_problem'):
@@ -47,8 +52,8 @@ def validate(root,project,data,job_id,engine_shot):
         scopes=manifest(db,flow,mapping)
         check_frozen_plan(db,mapping,scopes)
         if flow['api_seconds']:
-            from .api_timing import validate_board
-            validate_board(db, flow, project, scopes, data)
+            from .production_plan import validate_coverage
+            validate_coverage(db,db_path.parent,flow,project,scopes,data,preflight=True)
         if mapping.get('chapters'):
             from art import approved_asset, item_for
             from .av_media import read_json

@@ -2,14 +2,18 @@
 import json
 
 
-def findings(db, segment, version, shot_id=None):
-    """Return defects grouped by immutable observation id, not just the newest record."""
+def findings(db, segment, version, shot_id=None, *, decisions=None):
+    """Only critical findings require answers. Retain already answered minor notes."""
     from .visual_observation import valid_checks
     rows = db.execute("""SELECT id,payload FROM events
         WHERE kind='visual_observation' AND state='completed' AND json_valid(payload)
         AND json_extract(payload,'$.segment_id')=? AND json_extract(payload,'$.script_id')=?
         AND json_extract(payload,'$.version')=? AND (? IS NULL OR json_extract(payload,'$.shot_id')=?)
         ORDER BY rowid""", (segment['id'],segment['script_id'],version,shot_id,shot_id))
+    # Older versions required answers even for explicitly noncritical issues.
+    # Keep those decisions verifiable without requiring them on new reviews.
+    answered = [(d.get('observation_id'), d.get('check')) for d in decisions
+                if isinstance(d, dict)] if isinstance(decisions, list) else []
     results = {}
     for row in rows:
         record = json.loads(row['payload'])
@@ -19,6 +23,8 @@ def findings(db, segment, version, shot_id=None):
         if not valid_checks(checks):
             raise ValueError('首帧分项观察无法核实，请复查原始记录')
         for check in checks:
+            if check.get('critical') is False and (row['id'],check['name']) not in answered:
+                continue
             if check['status'] == 'issue' or (check['status'] == 'unknown' and check.get('critical')):
                 results[row['id'],check['name']] = (record.get('sha256'),check['evidence'])
     return results
@@ -80,4 +86,6 @@ def bound_problem(db, segment, version, shot_id, digest, *, unlinked=False):
         AND json_extract(payload,'$.review_id')=? ORDER BY rowid DESC LIMIT 1""",(review['id'],)).fetchone()
     record = json.loads(link['payload']) if link else {}
     decisions = record.get('visual_resolutions') if record.get('image_sha256')==digest else None
+    if decisions:
+        issues = findings(db,segment,version,shot_id,decisions=decisions)
     return resolution_problem(issues,digest,decisions,'pass')

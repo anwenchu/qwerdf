@@ -69,7 +69,7 @@ class WorkContextTests(unittest.TestCase):
         self.assertEqual(set(current['segment_versions']),set(self.ids))
         self.assertEqual(current['impact_fingerprint'],s.get(p)['impact_fingerprint'])
 
-    def video_segment(self):
+    def video_segment(self, *, before_binding=False):
         s,p,sid=self.store,self.pid,self.ids[2]
         s.add_shot(p,sid,dict(position=2,engine_id='S006',title='反打'))
         with s.connect(s.path_for(p),True) as db:
@@ -88,6 +88,12 @@ class WorkContextTests(unittest.TestCase):
                     'completed','o'+ref)
                 s.event(db,'review_visual_evidence',dict(review_id='r'+ref,job_id='job',observation_id='o'+ref,
                     manifest_sha256='2'*64,image_sha256='1'*64),'recorded','l'+ref)
+                if before_binding and ref=='S003':
+                    keys = dict(engine_asset_id='F003',candidate_id='c003',plan_id='plan3')
+                    db.execute("""UPDATE events SET payload=json_set(json_remove(payload,'$.asset_id'),
+                        '$.candidate',json(?)) WHERE id='oS003'""",(json.dumps(keys),))
+                    s.event(db,'art_bind',dict(keys,version=4,script_id=self.v,segment_id=sid,shot_id=shot['id'],
+                            asset_record_id='aS003',asset_path='S003.png',asset_sha256='1'*64),'completed','bind3')
             db.execute("""INSERT INTO reviews(id,segment_id,stage,verdict,evidence,script_id,segment_version,created)
                           VALUES('all',?,'首帧','pass','整段证据',?,4,'now')""",(sid,self.v))
         s.set_stage(p,sid,'视频',4)
@@ -104,6 +110,44 @@ class WorkContextTests(unittest.TestCase):
                          [('S003','rS003','oS003','aS003'),('S006','rS006','oS006','aS006')])
         self.assertEqual((ctx['reviews'],ctx['visual_index']),([],[]))
         self.assertNotIn('frame_handoff',self.context(self.ids[1]))
+
+    def test_shot_only_handoff_carries_only_real_reviews(self):
+        sid=self.video_segment()
+        with self.store.connect(self.store.path_for(self.pid),True) as db:
+            db.execute("DELETE FROM reviews WHERE id='all'")
+            db.execute("""UPDATE events SET payload=json_set(json_remove(payload,'$.review_ids[0]'),
+                '$.frame_scope','shots') WHERE kind='stage_advanced'""")
+        receipt=self.context(sid)['frame_handoff']
+        self.assertIsNone(receipt['segment_review_id'])
+        self.assertEqual([s['review_id'] for s in receipt['shots']],['rS003','rS006'])
+        with self.store.connect(self.store.path_for(self.pid),True) as db:
+            db.execute("DELETE FROM events WHERE id='lS003'")
+        self.assertIsNone(self.context(sid)['frame_handoff'])
+
+    def test_prebinding_observation_requires_exact_unique_completed_binding(self):
+        sid=self.video_segment(before_binding=True)
+        ctx=self.context(sid)
+        self.assertEqual([s['asset_id'] for s in ctx['frame_handoff']['shots']],['aS003','aS006'])
+        with self.store.connect(self.store.path_for(self.pid),True) as db:
+            segment=db.execute('SELECT * FROM segments WHERE id=?',(sid,)).fetchone()
+            for field in ('candidate_id','plan_id','engine_asset_id','asset_path','asset_sha256','version',
+                          'asset_record_id','segment_id','script_id','shot_id'):
+                with self.subTest(field=field):
+                    db.execute('SAVEPOINT broken')
+                    db.execute("UPDATE events SET payload=json_set(payload,?,'other') WHERE id='bind3'",('$.'+field,))
+                    self.assertIsNone(work_context._frame_handoff(db,ctx,segment))
+                    db.execute('ROLLBACK TO broken')
+            db.execute("UPDATE events SET payload=json_set(payload,'$.asset_id','aS006') WHERE id='oS003'")
+            self.assertIsNone(work_context._frame_handoff(db,ctx,segment))
+            db.execute("UPDATE events SET payload=json_remove(payload,'$.asset_id') WHERE id='oS003'")
+            db.execute("UPDATE events SET state='pending' WHERE id='bind3'")
+            self.assertIsNone(work_context._frame_handoff(db,ctx,segment))
+            db.execute("UPDATE events SET state='completed' WHERE id='bind3'")
+            binding=json.loads(db.execute("SELECT payload FROM events WHERE id='bind3'").fetchone()[0])
+            self.store.event(db,'art_bind',binding,'completed','second-binding')
+            row=db.execute("SELECT rowid FROM events WHERE id='second-binding'").fetchone()
+            obs=json.loads(db.execute("SELECT payload FROM events WHERE id='oS003'").fetchone()[0])
+            self.assertIsNone(work_context._observed_frame_id(db,obs,row[0]+1))
 
     def test_video_frame_handoff_rejects_stale_or_unrelated_evidence(self):
         sid=self.video_segment()

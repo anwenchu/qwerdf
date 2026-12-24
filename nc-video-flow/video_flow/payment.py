@@ -13,26 +13,26 @@ import subprocess
 from decimal import Decimal
 from pathlib import Path
 
-from . import api_timing, pricing
+from . import api_timing, settings
 from .engine import engine_lock, environment, project_engine_dir
 from .segment_control import SegmentPaused, require_active
 from .single_run import RESERVATION, matches_project, policy
 from .store import Conflict, amount, now, uid
 
-TARGET = {
-    'kind': 'grok',
-    'submit_url': 'https://api.x.ai/v1/videos/generations',
-    'poll_url': 'https://api.x.ai/v1/videos/{task_id}',
-    'api_key_env': 'XAI_API_KEY',
-}
+TARGET = settings.TARGETS['grok']
 EVENT = 'video_authorization'
 ACCEPTED = ('submitted', 'running', 'remote_succeeded', 'downloaded', 'approved', 'failed')
 REJECTED_HTTP = (400, 401, 403, 404, 405, 413, 415, 422, 429)
 
 
 def require_target(config):
-    if not isinstance(config, dict) or any(config.get(k) != v for k, v in TARGET.items()):
-        raise Conflict('受管视频仅允许官方 xAI HTTPS 生成和查询接口及指定密钥名')
+    kind = config.get('kind') if isinstance(config, dict) else None
+    target = settings.TARGETS.get(kind) if isinstance(kind, str) else None
+    if not target or any(config.get(k) != v for k, v in target.items()):
+        raise Conflict('受管视频仅允许官方 xAI 或火山方舟接口及对应密钥名')
+    model = config.get('model')
+    if model is not None and (not isinstance(model, str) or settings.MODELS.get(model, (None,))[0] != kind):
+        raise Conflict('视频模型与供应商不匹配')
 
 
 def digest(value):
@@ -44,22 +44,42 @@ def request_evidence(config, body, fingerprint):
     """Called both before the plan is redacted and on the final, unredacted body."""
     require_target(config)
     return {'body_sha256': digest(body), 'provider_sha256': digest(config), 'input_sha256': fingerprint,
-            'aspect_ratio': body.get('aspect_ratio')}
+            'aspect_ratio': body.get('aspect_ratio', body.get('ratio'))}
+
+
+def spec_values(data):
+    model, resolution = settings.validate(data['model'], data['resolution'])
+    duration = Decimal(str(data['duration']))
+    count = data['image_count']
+    if (not duration.is_finite() or not settings.MODELS[model][1] <= duration <= 15
+            or duration != int(duration) or type(count) is not int or count not in (0, 1)):
+        raise Conflict('视频时长或首帧数量不符合模型要求')
+    return model, resolution, duration, count
 
 
 def spec(body):
-    return body['model'], body['resolution'], Decimal(str(body['duration'])), int(bool(body.get('image')))
+    count = int(bool(body.get('image')))
+    if 'content' in body:
+        content = body['content']
+        if (not isinstance(content, list) or len(content) not in (1, 2) or count
+                or content[0].get('type') != 'text' or not content[0].get('text')
+                or (len(content) == 2 and (content[1].get('type') != 'image_url'
+                    or content[1].get('role') != 'first_frame' or not content[1].get('image_url', {}).get('url')))):
+            raise Conflict('视频请求的提示词或首帧无法核对')
+        count = len(content) - 1
+    return spec_values(dict(body, image_count=count))
 
 
-def quoted_spec(quote):
-    return (quote['model'], quote['resolution'], Decimal(str(quote['duration'])),
-            pricing.normalize_image_count(quote['image_count']))
+def request_spec(body):
+    model, resolution, duration, count = spec(body)
+    return dict(model=model, resolution=resolution, duration=int(duration), image_count=count)
 
 
-def check_shot_quote(project, path, engine_id, quote):
-    """Bind the fee to the current source clip, never its edit window or the project cap."""
+def check_shot_spec(project, path, engine_id, request):
+    if spec_values(request)[:2] != (project['video_model'], project['video_resolution']):
+        raise Conflict('视频请求与当前项目规格不一致')
     if not api_timing.dynamic(project):
-        if project['api_seconds'] and quoted_spec(quote)[2] != project['api_seconds']:
+        if project['api_seconds'] and spec_values(request)[2] != project['api_seconds']:
             raise Conflict('视频请求时长与项目单次 API 设置不一致')
         return
     try:
@@ -70,12 +90,12 @@ def check_shot_quote(project, path, engine_id, quote):
         shot = matches[0]
         api_timing.validate_shot(project['api_seconds'], shot, dynamic=True, native=api_timing.native_audio(root))
         expected = (project['video_model'], project['video_resolution'], shot['seconds'], int(bool(shot.get('first_frame'))))
-        if quoted_spec(quote) != expected:
-            raise Conflict(f'{engine_id} 报价与当前原片秒数、首帧输入或视频规格不符，请刷新后重新确认')
+        if spec_values(request) != expected:
+            raise Conflict(f'{engine_id} 请求与当前原片秒数、首帧输入或视频规格不符，请刷新后重新确认')
     except Conflict:
         raise
     except (OSError, ValueError, TypeError, KeyError, ArithmeticError) as exc:
-        raise Conflict(f'{engine_id} 原片时长或报价无法核对') from exc
+        raise Conflict(f'{engine_id} 原片时长或规格无法核对') from exc
 
 
 def _record(db, job_id):
@@ -91,12 +111,12 @@ def _issuer(path, project_id):
     owner = active_identity(path)
     if not owner or (owner.get('scope'), owner.get('only_project')) not in (
             ('workspace', None), ('single_run', project_id)):
-        raise Conflict('当前项目不在有效服务实例的付费授权范围内')
+        raise Conflict('当前项目不在有效服务实例的提交授权范围内')
     return owner
 
 
-def _manifest(db, job_id, engine_id, evidence, quote, issued_at, issuer):
-    job = db.execute('SELECT rowid AS queue_order,* FROM jobs WHERE id=?', (job_id,)).fetchone()
+def _manifest(db, job_id, engine_id, evidence, request, issued_at, issuer):
+    job = db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
     project = db.execute('SELECT * FROM project').fetchone()
     if not job or job['state'] != 'submitting' or job['kind'] not in ('video', 'video_retake'):
         raise Conflict('没有可提交的视频任务')
@@ -104,6 +124,8 @@ def _manifest(db, job_id, engine_id, evidence, quote, issued_at, issuer):
     from .video_policy import check_kind
     check_kind(db,job['shot_id'],job['kind'],job['issue_key'],job_id)
     path=Path(db.execute('PRAGMA database_list').fetchone()['file']).parent
+    from .parallel import require_payment
+    require_payment(db,path,project,job['segment_id'],job['shot_id'])
     if job['kind']=='video':
         from . import action_match
         action_match.check(db,path,project,job['shot_id'],job_id=job_id)
@@ -119,62 +141,50 @@ def _manifest(db, job_id, engine_id, evidence, quote, issued_at, issuer):
     if not all(re.fullmatch('[0-9a-f]{64}', evidence[k])
                for k in ('body_sha256', 'provider_sha256', 'input_sha256')):
         raise Conflict('视频请求缺少输入摘要')
-    check_shot_quote(project, path, engine_id, quote)
-    if (quote['source'] != pricing.SOURCE or not pricing.is_fresh(quote['verified_at'])
-            or quoted_spec(quote)[:2] != (project['video_model'], project['video_resolution'])):
-        raise Conflict('视频报价来源、日期或项目规格无效')
-    price = amount(quote['amount'])
-    if price <= 0:
-        raise Conflict('视频授权金额必须大于零')
-    if confirmation and price != amount(confirmation['amount']):
-        raise Conflict('用户确认的报价与当前收费不一致，请重新确认')
+    check_shot_spec(project, path, engine_id, request)
+    if confirmation and confirmation['spec'] != request:
+        raise Conflict('用户确认的视频规格已变化，请重新确认')
     run = policy(db)
     retake = job['kind'] == 'video_retake'
     if run or retake:
-        if price > amount(job['cost']) or quoted_spec(json.loads(job['detail'])['pricing']) != quoted_spec(quote):
-            raise Conflict('视频请求已变化或超过预留金额')
+        if json.loads(job['detail'])['spec'] != request:
+            raise Conflict('视频规格已变化')
     if run:
         from .run_control import terminal
-        if (terminal(db) or job['script_id'] != project['script_id'] or run.get('duration') != quoted_spec(quote)[2]
+        if (terminal(db) or job['script_id'] != project['script_id'] or run.get('duration') != spec_values(request)[2]
                 or run.get('aspect') != evidence.get('aspect_ratio')
                 or not matches_project(run, project)):
             raise Conflict('单次运行已结束或原授权规格缺失、已变化')
         reservation = db.execute("SELECT payload FROM events WHERE id=? AND kind='single_run_reservation' AND state='reserved'",
                                  (RESERVATION,)).fetchone()
         reserved = json.loads(reservation['payload']) if reservation else {}
-        if (retake or reserved.get('job_id') != job_id or reserved.get('run_id') != run['run_id'] or price > amount(run['limit'])
-                or price > amount(reserved['pricing']['amount']) or quoted_spec(reserved['pricing']) != quoted_spec(quote)):
+        if (retake or reserved.get('job_id') != job_id or reserved.get('run_id') != run['run_id']
+                or reserved.get('spec') != request):
             raise Conflict('视频请求与单次授权不符')
-    if retake:
-        costs = db.execute("""SELECT cost FROM jobs WHERE kind='video_retake' AND state!='cancelled'
-                            AND (state!='queued' OR rowid<=?)""", (job['queue_order'],))
-        if sum((amount(r['cost']) for r in costs), Decimal(0)) > amount(project['budget']):
-            raise Conflict('视频重做预算已变化，不能提交')
     return {
-        'version': 2, 'issued_at': issued_at, 'project_id': project['id'], 'issuer': issuer,
+        'version': 3, 'issued_at': issued_at, 'project_id': project['id'], 'issuer': issuer,
         'confirmation': confirmation, 'source':confirmation['source'] if confirmation else ('single_run' if run else 'initial'),
         'run_id': run['run_id'] if run else project['script_id'], 'job_id': job_id,
         'project_script_id': project['script_id'], 'script_id': job['script_id'],
         'segment_id': job['segment_id'], 'segment_version': job['segment_version'],
         'shot_id': engine_id, 'shot_key': job['shot_id'], 'retake': retake,
-        'issue_key': job['issue_key'] if retake else None, 'target': TARGET,
-        'evidence': evidence, 'quote': quote, 'max_amount': str(price),
-        'single_run_limit': run['limit'] if run else None,
+        'issue_key': job['issue_key'] if retake else None, 'target': settings.TARGETS[settings.MODELS[request['model']][0]],
+        'evidence': evidence, 'spec': request,
     }
 
 
-def authorize(store, project_id, job, evidence, quote):
+def authorize(store, project_id, job, evidence, request):
     """Issue once, or return None if a pause deferred this unsent job."""
     path = store.path_for(project_id)
     issuer = _issuer(path, project_id)
     if issuer.get('pid') != os.getpid() or issuer != getattr(store, 'service_identity', None):
-        raise Conflict('仅持有项目目录锁的工作台服务可以签发付费许可')
+        raise Conflict('仅持有项目目录锁的工作台服务可以签发视频许可')
     from .runtime_settings import issuing
     with issuing(), store.connect(path, True) as db:
         if not store.owns_run(db):
-            raise Conflict('单次项目仅允许原单项目服务签发视频付款许可')
+            raise Conflict('单次项目仅允许原单项目服务签发视频许可')
         try:
-            manifest = _manifest(db, job['id'], job['engine_id'], evidence, quote, now(), issuer)
+            manifest = _manifest(db, job['id'], job['engine_id'], evidence, request, now(), issuer)
         except SegmentPaused:
             # The pause may have committed just after validate_video_handoff.
             # Do not roll back the same-job deferral by raising out of this transaction.
@@ -198,13 +208,11 @@ def verify_final(db_path, permit, config, body, fingerprint):
     if (not isinstance(expected, dict) or expected.get('evidence') != evidence or
             expected.get('job_id') != permit.get('job_id') or expected.get('shot_id') != permit.get('shot_id') or
             expected.get('issue_key') != permit.get('issue_key') or expected.get('retake') is not permit.get('retake') or
-            spec(body) != quoted_spec(expected['quote'])):
+            expected.get('version') != 3 or expected.get('target') != settings.TARGETS[config['kind']] or
+            (config.get('model'),config.get('resolution')) != (body['model'],body['resolution']) or
+            request_spec(body) != expected.get('spec')):
         raise Conflict('最终视频请求与一次性许可不一致')
-    # The same source and price table are used by both processes. A stale
-    # snapshot must be refreshed before authorization, never silently repriced.
-    actual = pricing.quote(*spec(body))
-    if actual != expected['quote'] or amount(actual['amount']) != amount(expected['max_amount']):
-        raise Conflict('最终视频报价已变化，未提交')
+    actual = expected['spec']
     with sqlite3.connect(Path(db_path).resolve().as_uri() + '?mode=ro', uri=True) as db:
         db.row_factory = sqlite3.Row
         db.execute('BEGIN')
@@ -215,7 +223,7 @@ def verify_final(db_path, permit, config, body, fingerprint):
         current = _manifest(db, permit['job_id'], permit['shot_id'], evidence, actual, expected['issued_at'], issuer)
         if digest(saved) != digest(expected) or digest(current) != digest(saved):
             raise Conflict('最终视频请求不符合原始授权')
-    return amount(actual['amount']), digest(saved)
+    return 0, digest(saved)
 
 
 def matching_take(takes, manifest):
@@ -249,7 +257,7 @@ def _check_job(db, job, manifest):
             or manifest['segment_version'] != job['segment_version'] or manifest['script_id'] != job['script_id']
             or manifest['retake'] != (job['kind'] == 'video_retake')
             or manifest['issue_key'] != (job['issue_key'] or None)):
-        raise Conflict('原始付款许可与镜头任务不匹配')
+        raise Conflict('原始视频许可与镜头任务不匹配')
     return project
 
 
@@ -270,7 +278,7 @@ def no_submission_trace(root, manifest, original_takes):
         if current != original_takes:
             return False
         ledger = root/'charges.json'
-        charges = _records(root,'charges.json','entries') if ledger.exists() or ledger.is_symlink() else []
+        charges = _records(root,'charges.json','entries') if manifest.get('version') == 2 and (ledger.exists() or ledger.is_symlink()) else []
         request_hash = digest(manifest)
         return not any(r.get('managed_job_id') == manifest['job_id'] or r.get('request_sha256') == request_hash
                        for r in current + charges)
@@ -302,6 +310,8 @@ def verified_rejection(db, path, job, engine_take):
             or take['http_status'] not in REJECTED_HTTP or take.get('retryable_after_correction') is not True
             or db.execute('SELECT 1 FROM jobs WHERE id!=? AND engine_take=?', (job['id'],engine_take)).fetchone()):
         return False
+    if manifest.get('version') == 3:
+        return True
     charge = _charge(root, manifest, take)
     return charge.get('state') == 'rejected' and amount(charge.get('settled_usd')) == 0
 
@@ -318,7 +328,7 @@ def _reconcile(store, path, job_id, takes):
         if take and take.get('status') == 'submission_rejected':
             if not verified_rejection(db, path, job, take['id']):
                 return
-            store._settle_unaccepted(db,project['id'],job,'已核对供应商明确拒收和零结算，未受理',take['id'])
+            store._settle_unaccepted(db,project['id'],job,'已核对供应商明确拒收，未受理',take['id'])
             store.event(db, 'video_rejection_recovered', {'job_id':job_id, 'engine_take':take['id'],
                                                          'http_status':take['http_status']})
             return True
@@ -400,11 +410,12 @@ def _bound_take(db, root, job_id):
         take = matching_take(takes,manifest)
         if not take or take.get('status') not in ACCEPTED:
             raise Conflict('原授权与最新视频回执不符')
-        charge = _charge(root,manifest,take)
-        if (charge.get('state') not in ('reserved','settled') or charge.get('kind') != 'video'
-                or 'reserved_usd' not in charge or 'auto_retake' not in charge
-                or (charge['state']=='settled' and amount(charge.get('settled_usd')) > amount(manifest['max_amount']))):
-            raise Conflict('引擎受理账目不完整')
+        if manifest.get('version') == 2:  # Original immutable legacy receipt.
+            charge = _charge(root,manifest,take)
+            if (charge.get('state') not in ('reserved','settled') or charge.get('kind') != 'video'
+                    or 'reserved_usd' not in charge or 'auto_retake' not in charge
+                    or (charge['state']=='settled' and amount(charge.get('settled_usd')) > amount(manifest['max_amount']))):
+                raise Conflict('引擎受理账目不完整')
     else:
         # Older imports do not have service permits. They must still match the
         # stored shot/take/remote triple, and may never impersonate a managed job.
@@ -525,19 +536,14 @@ def delivery_receipt(db, job_id):
             return None
         manifest = _record(db,job_id)
         project = _check_job(db,job,manifest)
-        # Preserve the original price even after the public rate table changes.
-        # The price may have dropped between reservation and final authorization.
-        quote, reserved = manifest['quote'], bound['pricing']
-        authorized, held = amount(manifest['max_amount']), amount(reserved['amount'])
-        if (authorized != amount(quote['amount']) or held != amount(job['cost'])
-                or not 0 < authorized <= held <= amount(run['limit'])):
-            return None
-        if (manifest['run_id'] != run['run_id'] or manifest['single_run_limit'] != run['limit']
+        request = manifest.get('spec') or manifest['quote']
+        reserved = bound.get('spec') or bound['pricing']
+        if (manifest['run_id'] != run['run_id']
                 or manifest['project_script_id'] != project['script_id'] or job['script_id'] != project['script_id']
-                or manifest['evidence']['aspect_ratio'] != run['aspect'] or manifest['target'] != TARGET
+                or manifest['evidence']['aspect_ratio'] != run['aspect'] or manifest['target'] != settings.TARGETS[settings.MODELS[run['model']][0]]
                 or not matches_project(run, project)
-                or quoted_spec(quote) != quoted_spec(reserved)
-                or quoted_spec(quote)[:3] != (run['model'],run['resolution'],run['duration'])):
+                or spec_values(request) != spec_values(reserved)
+                or spec_values(request)[:3] != (run['model'],run['resolution'],run['duration'])):
             return None
         proof = json.loads(row['payload'])
         # A normal stage advance carries effective_version; a rollback, replacement

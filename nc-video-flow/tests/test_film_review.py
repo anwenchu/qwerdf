@@ -48,7 +48,7 @@ class FilmReviewTests(unittest.TestCase):
 
     def observe(self,*args,**kwargs):
         self.assertEqual(args,(['a.png'],[0,1.25],5))
-        self.assertEqual(kwargs,dict(digests=['d'*64]))
+        self.assertEqual(kwargs,dict(digests=['d'*64],model=None,effort=None,speed='standard'))
         self.assertEqual(self.view()['screening']['state'],'observing')
         return screening.validate(test_screening.report(),[0,1.25],5)
 

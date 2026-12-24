@@ -26,22 +26,22 @@ class ImportTests(unittest.TestCase):
         self.store=Store(self.root)
     def tearDown(self):self.tmp.cleanup()
     def test_import_is_non_destructive_paused_and_keeps_unknown(self):
-        p=import_legacy(self.store,self.project,20)
-        self.assertTrue(p['legacy']);self.assertTrue(p['paused']);self.assertEqual(p['budget'],'20')
+        p=import_legacy(self.store,self.project)
+        self.assertTrue(p['legacy']);self.assertTrue(p['paused'])
         self.assertEqual([s['engine_id'] for s in p['shots']],['S001','S002'])
         self.assertEqual(len(p['segments']),2);self.assertEqual({j['state'] for j in p['jobs']},{'completed','unknown'})
         self.assertEqual(len(p['assets']),2)
         for name,digest in self.before.items():self.assertEqual(hashlib.sha256((self.project/name).read_bytes()).hexdigest(),digest)
         with self.assertRaises(Conflict):self.store.set_paused(p['id'],False)
-        self.assertEqual(import_legacy(self.store,self.project,20)['id'],p['id'])
+        self.assertEqual(import_legacy(self.store,self.project)['id'],p['id'])
     def test_lock_is_not_removed_if_already_present(self):
         lock=self.project/'.operation.lock';lock.write_text('12345')
-        with self.assertRaises(Conflict):import_legacy(self.store,self.project,20)
+        with self.assertRaises(Conflict):import_legacy(self.store,self.project)
         self.assertEqual(lock.read_text(),'12345');self.assertFalse((self.project/DB_NAME).exists())
 
     def test_original_engine_directory_is_resolved_without_copying(self):
         from video_flow.engine import project_engine_dir
-        p=import_legacy(self.store,self.project,20)
+        p=import_legacy(self.store,self.project)
         self.assertEqual(project_engine_dir(p),self.project.resolve())
         self.assertFalse((self.project/'production').exists())
         for value in ('../outside','/tmp/outside','nested/other'):
@@ -53,7 +53,7 @@ class ImportTests(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import patch
         from video_flow.executor import poll
-        p=import_legacy(self.store,self.project,20); pid=p['id']
+        p=import_legacy(self.store,self.project); pid=p['id']
         job=next(j for j in p['jobs'] if j['engine_take']=='T2')
         tasks=json.loads((self.project/'tasks.json').read_text())
         tasks['takes'][1].update(status='submitted',remote_id='remote2')
@@ -86,7 +86,7 @@ class LegacySyncTests(ImportTests):
     def test_missing_downloaded_video_is_rechecked_when_file_appears_or_disappears(self):
         from video_flow.legacy_sync import sync
         video=self.project/'videos'/'v.mp4';video.unlink()
-        p=import_legacy(self.store,self.project,20);pid=p['id']
+        p=import_legacy(self.store,self.project);pid=p['id']
         job=next(j for j in p['jobs'] if j['engine_take']=='T1')
         self.assertEqual(job['state'],'unknown');self.assertIn('文件缺失',job['detail'])
         sync(self.store,pid)
@@ -102,7 +102,7 @@ class LegacySyncTests(ImportTests):
 
     def test_source_changes_sync_without_touching_source_or_rewriting_history(self):
         from video_flow.legacy_sync import sync
-        p=import_legacy(self.store,self.project,20)
+        p=import_legacy(self.store,self.project)
         sync(self.store,p['id'])
         events=len(self.store.get(p['id'])['events'])
         sync(self.store,p['id'])
@@ -122,7 +122,7 @@ class LegacySyncTests(ImportTests):
         self.assertEqual(len(q['scripts']),2)
     def test_reordered_source_is_not_silently_remapped(self):
         from video_flow.legacy_sync import sync
-        p=import_legacy(self.store,self.project,20)
+        p=import_legacy(self.store,self.project)
         data=json.loads((self.project/'shots.json').read_text());data['shots'].reverse()
         (self.project/'shots.json').write_text(json.dumps(data))
         sync(self.store,p['id']); q=self.store.get(p['id'])
@@ -131,7 +131,7 @@ class LegacySyncTests(ImportTests):
 
     def test_changed_timing_is_reported_instead_of_silently_using_old_ranges(self):
         from video_flow.legacy_sync import sync
-        p=import_legacy(self.store,self.project,20)
+        p=import_legacy(self.store,self.project)
         data=json.loads((self.project/'shots.json').read_text());data['shots'][0]['timeline']['end']=4
         (self.project/'shots.json').write_text(json.dumps(data))
         sync(self.store,p['id']);q=self.store.get(p['id'])
@@ -139,10 +139,25 @@ class LegacySyncTests(ImportTests):
         self.assertEqual(q['segments'][0]['end'],5)
 
 class MigrationTests(ImportTests):
+    def test_migration_preserves_provider_and_existing_takes(self):
+        from video_flow.migrate import migrate
+        from video_flow.settings import provider_config
+        config=provider_config('doubao-seedance-2-0-260128','720p')
+        provider=self.project/'provider.json'
+        provider.write_text(json.dumps(config))
+        project=import_legacy(self.store,self.project)
+        current=migrate(self.store,project['id'],'用户要求旧项目接入')
+        self.assertEqual(json.loads(provider.read_text()),config)
+        self.assertEqual(current['video_model'],config['model'])
+        self.assertEqual(current['video_resolution'],config['resolution'])
+        self.assertEqual([(j['id'],j['state']) for j in project['jobs']],[(j['id'],j['state']) for j in current['jobs']])
+        self.assertTrue(current['paused'])
+        self.assertFalse(self.store.events(project['id'],'video_dispatch'))
+
     def test_old_hold_baseline_is_extended_only_while_original_source_is_intact(self):
         from video_flow.migrate import migrate
         from video_flow.hold_reconcile import capture
-        p=import_legacy(self.store,self.project,20);pid=p['id'];migrate(self.store,pid,'用户要求接入')
+        p=import_legacy(self.store,self.project);pid=p['id'];migrate(self.store,pid,'用户要求接入')
         capture(self.store,pid)
         with self.store.connect(self.project,True) as db:
             row=db.execute("SELECT id,payload FROM events WHERE kind='hold_baseline' ORDER BY rowid DESC LIMIT 1").fetchone()
@@ -156,7 +171,7 @@ class MigrationTests(ImportTests):
     def test_verified_hold_release_reconciliation_preserves_unknown_tasks_and_pause(self):
         from video_flow.migrate import migrate
         from video_flow.hold_reconcile import capture,reconcile
-        p=import_legacy(self.store,self.project,20);pid=p['id'];migrate(self.store,pid,'用户要求接入旧项目')
+        p=import_legacy(self.store,self.project);pid=p['id'];migrate(self.store,pid,'用户要求接入旧项目')
         capture(self.store,pid);capture(self.store,pid)
         self.assertEqual(len(self.store.events(pid,'hold_baseline')),1)
         self.assertTrue(self.store.get(pid)['hold_reconcile']['baseline_recorded'])
@@ -180,7 +195,7 @@ class MigrationTests(ImportTests):
     def test_release_reconciliation_refuses_missing_evidence_and_changed_source(self):
         from video_flow.migrate import migrate
         from video_flow.hold_reconcile import capture,reconcile
-        p=import_legacy(self.store,self.project,20);pid=p['id'];migrate(self.store,pid,'用户要求接入')
+        p=import_legacy(self.store,self.project);pid=p['id'];migrate(self.store,pid,'用户要求接入')
         capture(self.store,pid)
         workflow=json.loads((self.project/'workflow.json').read_text())
         old=workflow.pop('hold');workflow['history']=[{'event':'release','old_hold':old,'user_evidence':''}]
@@ -201,7 +216,7 @@ class MigrationTests(ImportTests):
 
     def test_external_removal_of_preserved_hold_requires_reconciliation(self):
         from video_flow.migrate import migrate
-        p=import_legacy(self.store,self.project,20)
+        p=import_legacy(self.store,self.project)
         migrate(self.store,p['id'],'用户要求接入旧项目')
         workflow=json.loads((self.project/'workflow.json').read_text())
         workflow['hold']=None
@@ -216,7 +231,7 @@ class MigrationTests(ImportTests):
 
     def test_held_migrated_project_reports_source_changes_without_overwriting(self):
         from video_flow.migrate import migrate
-        p=import_legacy(self.store,self.project,20)
+        p=import_legacy(self.store,self.project)
         migrated=migrate(self.store,p['id'],'用户要求接入旧项目')
         self.assertEqual(migrated['source_conflict'],'')
         shots=json.loads((self.project/'shots.json').read_text())
@@ -233,12 +248,15 @@ class MigrationTests(ImportTests):
     def test_migrate_preserves_source_hold_unknown_and_pauses(self):
         from video_flow.migrate import migrate
         from video_flow.engine import prepare
-        p=import_legacy(self.store,self.project,20)
-        result=migrate(self.store,p['id'],'用户要求旧项目接入并设置重做预算 20 美元')
+        p=import_legacy(self.store,self.project)
+        result=migrate(self.store,p['id'],'用户要求旧项目接入')
         self.assertFalse(result['legacy']);self.assertTrue(result['paused']);self.assertEqual(result['engine_dir'],'.')
         self.assertEqual(next(x for x in result['scripts'] if x['id']==result['script_id'])['state'],'imported')
         self.assertEqual(sum(j['state']=='unknown' for j in result['jobs']),1)
-        self.assertEqual(json.loads((self.project/'project.json').read_text())['auto_flow']['retake_budget_usd'],'20')
+        policy=json.loads((self.project/'project.json').read_text())['auto_flow']
+        self.assertEqual(policy['same_issue_limit'],2)
+        self.assertNotIn('retake_budget_usd',policy)
+        self.assertNotIn('budget',json.loads(self.store.events(p['id'],'legacy_migrated')[0]['payload']))
         for name,digest in self.before.items():
             if name!='project.json':self.assertEqual(hashlib.sha256((self.project/name).read_bytes()).hexdigest(),digest)
         self.assertEqual(json.loads((self.project/'workflow.json').read_text())['hold'],{'reason':'unknown'})
@@ -253,15 +271,18 @@ class MigrationTests(ImportTests):
         with self.store.connect(self.project,True) as db:
             db.execute('UPDATE project SET paused=0')
         shot=result['shots'][0]
+        with self.assertRaisesRegex(Conflict,'已有视频任务或素材'):
+            self.store.start_job(p['id'],{'kind':'video','segment_id':shot['segment_id'],'shot_id':shot['id'],
+                                         'request_key':'duplicate'})
         task=self.store.start_job(p['id'],{'kind':'video_retake','segment_id':shot['segment_id'],'shot_id':shot['id'],
-                 'request_key':'hold-test','issue_key':'test','model':'grok-imagine-video-1.5-lite','resolution':'480p','duration':5,'image_count':1})
+                 'request_key':'hold-test','issue_key':'test','model':result['video_model'],'resolution':result['video_resolution'],'duration':5,'image_count':1})
         with self.assertRaisesRegex(Conflict,'停止标记'):self.store.begin_video_submission(p['id'],task,require_storyboard=False)
         self.store.set_paused(p['id'],True)
-        self.assertEqual(migrate(self.store,p['id'],'用户要求旧项目接入并设置重做预算 20 美元')['id'],p['id'])
+        self.assertEqual(migrate(self.store,p['id'],'用户要求旧项目接入')['id'],p['id'])
 
     def test_migrate_refuses_changed_shot_order(self):
         from video_flow.migrate import migrate
-        p=import_legacy(self.store,self.project,20)
+        p=import_legacy(self.store,self.project)
         data=json.loads((self.project/'shots.json').read_text());data['shots'].reverse()
         (self.project/'shots.json').write_text(json.dumps(data))
         with self.assertRaises(Conflict):migrate(self.store,p['id'],'用户要求接入')
@@ -272,7 +293,7 @@ class MigrationTests(ImportTests):
         from unittest.mock import patch
         from video_flow.migrate import migrate
         from video_flow.engine import write_atomic
-        p=import_legacy(self.store,self.project,20)
+        p=import_legacy(self.store,self.project)
         def fail_marker(path,content):
             if Path(path).name=='.flow-script.json':raise OSError('模拟写入故障')
             write_atomic(path,content)

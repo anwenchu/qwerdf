@@ -22,7 +22,7 @@ const symbols={
  alert:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 7v6m0 3h.01',
  sort:'M4 6h12M4 12h9M4 18h6M19 10v10m-3-3 3 3 3-3',
  layers:'m12 3 10 5-10 5L2 8l10-5ZM2 12l10 5 10-5M2 16l10 5 10-5',
- money:'M3 6h18v13H3zM3 10h18m-14 5h4',download:'M12 3v12m-5-5 5 5 5-5M3 15v5h18v-5',
+ download:'M12 3v12m-5-5 5 5 5-5M3 15v5h18v-5',
 };
 function icon(name,size=18){
  return `<svg class="ui-icon" width="${size}" height="${size}" viewBox="0 0 24 24" fill="${name==='play'?'currentColor':'none'}" stroke="currentColor" stroke-width="${name==='pause'?3.8:1.8}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${symbols[name]||symbols.grid}"/></svg>`;
@@ -256,25 +256,43 @@ async function home(){
  }catch(err){if(epoch===navigationEpoch)showLoadFailure('项目库',err)}
 }
 
+function concurrencyField(value){
+ const max=appConfig?.max_segment_concurrency||6,initial=appConfig?.default_segment_concurrency||3;
+ return `<label for="segment-concurrency">段落并发数</label>
+  <select id="segment-concurrency" aria-describedby="concurrency-note">${Array.from({length:max},(_,i)=>{
+   const n=i+1;
+   return `<option value="${n}"${n===(value??initial)?' selected':''}>${n} 段${n===1?' · 顺序制作':n===initial?' · 默认':''}</option>`;
+  }).join('')}</select>
+  <p class="muted model-note" id="concurrency-note">先统一角色、场景和分镜，拍前复核段落衔接。独立镜可并行首拍，接动作镜要等前镜回片核对。</p>`;
+}
+
+function concurrencyValue(){
+ const n=Number(modalBody.querySelector('#segment-concurrency').value);
+ const max=appConfig?.max_segment_concurrency||6;
+ if(!Number.isInteger(n)||n<1||n>max)throw Error(`段落并发数须为 1 至 ${max} 的整数`);
+ return n;
+}
+
 function newProject(){
- const options=(items,selected)=>items.map(m=>`<option ${m===selected?'selected':''}>${e(m)}</option>`).join('');
+ const supportsConcurrency=Number.isInteger(appConfig?.max_segment_concurrency)&&appConfig.scope!=='single_run';
  showModal(`<div class="panel-title"><h2>新建短剧</h2><button type="button" class="square" data-dismiss aria-label="关闭">${icon('close')}</button></div>
   <label for="name">项目名称</label><input id="name" autofocus autocomplete="off" placeholder="给你的故事起个名字" required>
-  <div class="form-grid"><div><label for="duration-mode">原片时长</label><select id="duration-mode" aria-describedby="billing-note">
+  <div class="form-grid"><div><label for="duration-mode">原片时长</label><select id="duration-mode" aria-describedby="duration-note">
    <option value="dynamic" selected>动态 · 逐条估时</option><option value="fixed">固定 · 统一秒数</option></select></div>
    <div><label for="aspect">画幅</label><select id="aspect"><option value="9:16">9:16　竖屏</option><option value="16:9">16:9　横屏</option><option value="1:1">1:1　方形</option></select></div></div>
-  <div id="fixed-duration" hidden><label for="duration">每条原片时长（秒）</label><input id="duration" type="number" value="10" min="1" max="15" step="1" aria-describedby="billing-note" required disabled></div>
-  <label for="video-model">视频模型</label><select id="video-model">${options(appConfig.video_models,appConfig.default_video_model)}</select>
-  <div class="form-grid"><div><label for="video-resolution">视频分辨率</label><select id="video-resolution">${options(appConfig.video_resolutions,appConfig.default_video_resolution)}</select></div>
-   <div><label for="budget">重做预算（美元）</label><input id="budget" type="number" min="0" step="0.01" value="10" aria-describedby="billing-note" required></div></div>
-  <p class="muted" id="billing-note">定稿后先做分镜和纸面预剪。动态模式按对白、动作和剪辑余量逐条确定时长，单条最长 15 秒。图片使用内置 GPT Image。首拍按整条原片单独计费，重做需逐镜确认。</p>
-  <button class="text-btn" type="button" id="model-check">检查账号可用模型</button><span class="muted" id="model-check-result" role="status"></span>
+  <div id="fixed-duration" hidden><label for="duration">每条原片时长（秒）</label><input id="duration" type="number" value="10" min="1" max="15" step="1" aria-describedby="duration-note" required disabled></div>
+  ${supportsConcurrency?concurrencyField():''}
+  ${codexModelField()}
+  ${videoFields('video',appConfig.default_video_model,appConfig.default_video_resolution)}
+  <p class="muted" id="duration-note">定稿后先做分镜和纸面预剪。动态模式按对白、动作和剪辑余量逐条确定时长，单条最长 15 秒。图片使用内置 GPT Image。重做需逐镜确认。</p>
   <div class="modal-actions"><button class="button secondary" data-cancel type="button">取消</button><button class="button" data-submit>创建项目</button></div>`,async()=>{
   const input=id=>document.querySelector('#'+id).value.trim();
   const dynamic=input('duration-mode')==='dynamic';
   if(dynamic&&!appConfig.duration_modes?.includes('dynamic'))throw Error('当前服务不支持动态时长。请更新本地服务并刷新页面，或改用固定时长。');
   const timing=dynamic?{duration_mode:'dynamic',api_seconds:15}:{api_seconds:input('duration')};
-  const p=await api('/api/projects',{name:input('name'),...timing,aspect:input('aspect'),budget:input('budget'),video_model:input('video-model'),video_resolution:input('video-resolution')});
+  const p=await api('/api/projects',{name:input('name'),...timing,aspect:input('aspect'),
+   ...(supportsConcurrency?{segment_concurrency:concurrencyValue()}:{}),
+   ...codexFormValues(),video_model:input('video-model'),video_resolution:input('video-resolution')});
   libraryFilter='';
   await openProject(p.id,'script');
  });
@@ -290,5 +308,6 @@ function newProject(){
   name.setCustomValidity(!value?'请填写项目名称':Array.from(value).length>100?'项目名称最多 100 个字':
    value==='.'||value==='..'||/[\/\\\0]/.test(value)?'名称会用作文件夹名，请避开斜杠、反斜杠和单独的点号。':'');
  };
- wireModelCheck();
+ wireCodexModel();
+ wireVideoModel('video');
 }

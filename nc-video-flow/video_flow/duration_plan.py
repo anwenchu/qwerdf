@@ -2,8 +2,27 @@
 import json
 import math
 
-from . import api_timing, paper_cut, pricing
+from . import api_timing, paper_cut
 from .engine import project_engine_dir
+
+
+def take_list(project, group):
+    """Draft one source per setup. No submission."""
+    from .settings import minimum_seconds
+    minimum = minimum_seconds(project)
+    limit = project['api_seconds']
+    clips = []
+    for n, shot in enumerate(group['shots'], 1):
+        length = shot['seconds']
+        # Reserve a dialogue handle until the performance schedule is written.
+        seconds = max(minimum, math.ceil(length + .75 - 1e-9)) if api_timing.dynamic(project) else limit
+        row = dict(position=n, **{k:v for k,v in shot.items() if k != 'seconds'})
+        if length > limit or seconds > limit:
+            row.update(split_at_pause=True, kept_seconds=length)
+        else:
+            row.update(edit={'in': 0, 'out': length}, seconds=seconds)
+        clips.append(row)
+    return clips
 
 
 def adopt(store, project_id, version, allocation):
@@ -38,9 +57,12 @@ def adopt(store, project_id, version, allocation):
                 or [s['id'] for s in segments] != [g['id'] for g in groups]):
             raise Conflict('时长估算与当前预剪不符')
         paper_cut._check_replace(db, project, segments, version)
+        from .settings import minimum_seconds
         ids = set()
         for segment, group in zip(segments, groups):
             for clip in group['clips']:
+                if type(clip.get('seconds')) is int and clip['seconds'] < minimum_seconds(project):
+                    raise ValueError(f"当前模型原片至少 {minimum_seconds(project)} 秒")
                 if not clip['id'] or clip['id'] in ids:
                     raise ValueError('原片计划编号缺失或重复')
                 ids.add(clip['id'])
@@ -68,12 +90,17 @@ def saved(db, project, segments, paper=None):
 
 
 def planned_lengths(db, project, segment_id, engine_ids):
-    """Carry extra directing handles forward only for an unchanged ordered allocation."""
+    """Use existing allocations first. A new one-to-one shoot can inherit paper windows."""
     segments = db.execute('SELECT * FROM segments ORDER BY position').fetchall()
-    data = saved(db, project, segments)
-    if not data:
+    paper = paper_cut.current(db, project['script_id'])
+    data = saved(db, project, segments, paper)
+    if data:
+        clips = next(group['clips'] for group in data['segments'] if group['id'] == segment_id)
+    elif paper_cut.matches(paper, project, segments):
+        group = next(g for g in paper['segments'] if g['id'] == segment_id)
+        clips = [dict(c, from_paper=True) for c in take_list(project, group)]
+    else:
         return {}
-    clips = next(group['clips'] for group in data['segments'] if group['id'] == segment_id)
     return dict(zip(engine_ids, clips)) if len(engine_ids) == len(clips) else {}
 
 
@@ -105,12 +132,6 @@ def _from_board(db, project, segments):
     return result
 
 
-def _cost(rates, seconds, count):
-    if rates:
-        rate, image = rates
-        return str(rate * seconds + image * count)
-
-
 def summary(db, project, segments):
     if not api_timing.dynamic(project) or not segments:
         return None
@@ -123,19 +144,17 @@ def summary(db, project, segments):
             source = 'plan'
         if not groups:
             return None
-        rates = pricing.local_rates(project['video_model'], project['video_resolution'])
         for group in groups:
             clips = group['clips']
             count, total = len(clips), sum(c['seconds'] for c in clips)
-            group.update(count=count, total_seconds=total, estimated_cost=_cost(rates, total, count),
+            group.update(count=count, total_seconds=total,
                          kept_seconds=math.fsum(map(api_timing.kept_seconds, clips)))
         count = sum(g['count'] for g in groups)
         total = sum(g['total_seconds'] for g in groups)
         previous = data.get('baseline_seconds') if data and source == 'plan' else None
         return dict(source=source, count=count, total_seconds=total, segments=groups,
                     kept_seconds=math.fsum(g['kept_seconds'] for g in groups),
-                    baseline_seconds=previous, baseline_cost=_cost(rates, previous, count) if previous else None,
-                    estimated_cost=_cost(rates, total, count))
+                    baseline_seconds=previous)
     except (OSError, KeyError, ValueError, TypeError, AttributeError):
         # An incomplete edit cannot give a meaningful estimate or block the dashboard.
         return None

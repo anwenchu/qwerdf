@@ -1,13 +1,14 @@
 """Reconcile committed settings with the engine without overwriting unknown edits."""
 import json
-from .engine import prepare, sync_budget, sync_video_settings
+import subprocess
+from .engine import prepare, sync_video_settings
 from .store import now
 
 
 def _result(store, project_id, event_id, error, field, expected):
     path=store.path_for(project_id)
     with store.connect(path, True) as db:
-        row=db.execute('SELECT script_id,budget FROM project').fetchone()
+        row=db.execute('SELECT script_id FROM project').fetchone()
         if row[field] != expected:
             return
         if error:
@@ -28,40 +29,42 @@ def sync_scripts(store, project_id):
     _result(store,project_id,current['id'],None,'script_id',project['script_id'])
 
 
-def sync_budgets(store, project_id):
-    project=store.get(project_id)
-    if project['legacy']: return
-    pending=store.events(project_id,'budget_sync_pending','pending')
-    current=next((e for e in pending if json.loads(e['payload']).get('budget')==project['budget']),None)
-    if not current: return
-    try: sync_budget(project)
-    except (ValueError,OSError) as exc: _result(store,project_id,current['id'],exc,'budget',project['budget']); return
-    _result(store,project_id,current['id'],None,'budget',project['budget'])
-
-
 def sync_video(store, project_id):
-    project=store.get(project_id)
-    if project['legacy']:return
-    pending=store.events(project_id,'video_settings_sync_pending','pending')
-    target={'model':project['video_model'],'resolution':project['video_resolution']}
-    event=next((e for e in pending if json.loads(e['payload'])==target),None)
-    if not event:return
-    error=''
-    try:sync_video_settings(project)
-    except (ValueError,OSError) as exc:error=str(exc)
-    with store.connect(store.path_for(project_id),True) as db:
-        current=db.execute('SELECT video_model,video_resolution FROM project').fetchone()
-        if (current['video_model'],current['video_resolution'])!=(target['model'],target['resolution']):return
-        if error:
-            result=db.execute("UPDATE events SET error=?,updated=? WHERE id=? AND state='pending' AND error!=?",(error,now(),event['id'],error))
-        else:
-            result=db.execute("UPDATE events SET state='completed',error='',updated=? WHERE id=? AND state='pending'",(now(),event['id']))
-        if result.rowcount:store.touch(db)
+    """Serialize the local provider write with edits and claims. The engine lock never waits."""
+    from .settings import pending_video, submitting, validate
+    path = store.path_for(project_id)
+    with store.connect(path, True) as db:
+        event = pending_video(db)
+        if not event:
+            return True
+        project = dict(db.execute('SELECT * FROM project').fetchone(), path=str(path))
+        if project['legacy'] or submitting(db):
+            return False
+        try:
+            data = json.loads(event['payload'])
+            target = validate(data['model'], data['resolution'])
+            if event['kind'] == 'video_settings_next':
+                project['video_model'], project['video_resolution'] = target
+            elif (project['video_model'],project['video_resolution']) != target:
+                raise ValueError('待同步的视频设置与项目不一致')
+            sync_video_settings(project)
+        except (ValueError,OSError,KeyError,TypeError,AttributeError,subprocess.TimeoutExpired) as exc:
+            error = str(exc) if isinstance(exc, ValueError) else '视频供应商配置暂时无法同步'
+            result = db.execute("UPDATE events SET error=?,updated=? WHERE id=? AND error!=?",
+                                (error,now(),event['id'],error))
+            if result.rowcount:
+                store.touch(db)
+            return False
+        if event['kind'] == 'video_settings_next':
+            db.execute('UPDATE project SET video_model=?,video_resolution=?',target)
+        db.execute("UPDATE events SET state='completed',error='',updated=? WHERE id=?", (now(),event['id']))
+        store.touch(db)
+        return True
 
 
 def monitor(store, stop):
-    handlers={'script_sync_pending':sync_scripts,'budget_sync_pending':sync_budgets,
-              'video_settings_sync_pending':sync_video}
+    handlers={'script_sync_pending':sync_scripts,
+              'video_settings_sync_pending':sync_video,'video_settings_next':sync_video}
     while not stop.wait(5):
         try: projects=store.list(pending=tuple(handlers))
         except Exception: continue

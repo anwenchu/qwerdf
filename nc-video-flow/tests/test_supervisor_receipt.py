@@ -182,7 +182,7 @@ class SupervisorReceiptTests(unittest.TestCase):
             store.update_job(pid,running,'completed',detail='已导入并检查本地候选')
             self.assertEqual(next(j for j in store.get(pid)['jobs'] if j['id']==running)['state'],'completed')
 
-    def test_failed_exit_continues_while_budget_continuation_waits(self):
+    def test_failed_exit_continues_but_retired_wakeup_is_not_replayed(self):
         with tempfile.TemporaryDirectory() as root:
             store, project, job = self.make_job(root)
             pid = project['id']
@@ -207,4 +207,5 @@ class SupervisorReceiptTests(unittest.TestCase):
             store.update_job(pid,claim['job_id'],'cancelled')
             with store.connect(store.path_for(pid), True) as db:
                 db.execute("UPDATE events SET state='completed' WHERE kind='budget_sync_pending'")
-            self.assertIsNotNone(store.claim_rollback(pid))
+            self.assertIsNone(store.claim_rollback(pid))
+            self.assertFalse(store.events(pid,'video_dispatch'))

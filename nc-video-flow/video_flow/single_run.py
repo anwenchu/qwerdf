@@ -1,7 +1,7 @@
 """An explicitly scoped, one-submission production run; no automatic retakes."""
 import json
 from .api_timing import dynamic
-from .store import Store, Conflict, amount, uid
+from .store import Store, Conflict, uid
 
 POLICY = 'single-run-policy'
 RESERVATION = 'single-run-reservation'
@@ -29,29 +29,28 @@ def matches_project(run, project):
     return all(run.get(k) == v for k,v in fixed_spec(project).items())
 
 
-def configure(store, project_id, limit):
-    limit = str(amount(limit))
+def configure(store, project_id, limit=None):
     with store.connect(store.path_for(project_id), True) as db:
         project=db.execute('SELECT * FROM project').fetchone()
         spec=fixed_spec(project)
         existing = policy(db)
         if existing:
-            if existing['limit'] != limit:
-                raise Conflict('单次执行上限已固定，不能重新启动以修改预算')
+            if not matches_project(existing,project):
+                raise Conflict('单次执行的授权规格已固定，不能重新启动以修改规格')
             store._configured_runs.add(existing['run_id'])
             return
         if db.execute("SELECT 1 FROM jobs WHERE kind IN ('video','video_retake')").fetchone():
             raise Conflict('单次执行必须在创建视频任务之前配置')
         if project['legacy'] or db.execute("SELECT 1 FROM jobs WHERE state IN ('queued','running','submitting','submitted','unknown')").fetchone():
             raise Conflict('旧项目或已经有在途、结果不明的任务，不能切换单次策略')
-        store.event(db, 'single_run_policy', {'limit':limit, 'max_submissions':1, 'run_id':uid('run-'),
+        store.event(db, 'single_run_policy', {'max_submissions':1, 'run_id':uid('run-'),
                     'script_id':project['script_id'], **spec, 'retakes':False}, 'recorded', POLICY)
         store.touch(db)
         run_id = policy(db)['run_id']
     store._configured_runs.add(run_id)
 
 
-def reserve(store, db, job, quote):
+def reserve(store, db, job, spec):
     config = policy(db)
     if not config:
         return
@@ -60,26 +59,28 @@ def reserve(store, db, job, quote):
         raise Conflict('本项目唯一提交机会已使用，失败或状态不明也不得重发')
     if job['kind'] != 'video':
         raise Conflict('单次执行不允许视频重做')
-    if not isinstance(quote, dict) or not 0 < amount(quote.get('amount')) <= amount(config['limit']):
-        raise Conflict('视频报价缺失或超过本次总费用上限')
+    from .payment import spec_values
     project = db.execute('SELECT * FROM project').fetchone()
+    try:
+        model,resolution,duration,count = spec_values(spec)
+        spec = dict(model=model,resolution=resolution,duration=int(duration),image_count=count)
+    except (TypeError, ValueError, KeyError, ArithmeticError) as exc:
+        raise Conflict('单次执行缺少有效的视频规格') from exc
     if (not matches_project(config, project)
-            or quote.get('model') != config['model'] or quote.get('resolution') != config['resolution']
-            or amount(quote.get('duration')) != config['duration']):
-        raise Conflict('单次执行报价与授权规格不符，未预留费用')
-    store.event(db, 'single_run_reservation', {'job_id':job['id'], 'pricing':quote, 'run_id':config['run_id']},
+            or (model,resolution,duration) != (config['model'],config['resolution'],config['duration'])):
+        raise Conflict('单次执行与授权规格不符，未占用提交机会')
+    store.event(db, 'single_run_reservation', {'job_id':job['id'], 'spec':spec, 'run_id':config['run_id']},
                 'reserved', RESERVATION)
     # Only this positive marker, never a missing permit alone, proves that a
     # modern run stopped before authorization. Issuance changes it atomically.
     store.event(db, 'video_authorization_gate', {'job_id':job['id'], 'run_id':config['run_id']},
                 'unissued', GATE)
-    db.execute('UPDATE jobs SET cost=?,detail=? WHERE id=?',
-               (str(amount(quote['amount'])), json.dumps({'pricing':quote}), job['id']))
+    db.execute('UPDATE jobs SET detail=? WHERE id=?', (json.dumps({'spec':spec}), job['id']))
 
 
 def mark_issued(db, manifest):
     from .store import now
-    if manifest['single_run_limit'] is None:
+    if not policy(db):
         return
     changed = db.execute("""UPDATE events SET state='issued',updated=? WHERE id=?
         AND kind='video_authorization_gate' AND state='unissued'
@@ -107,9 +108,9 @@ def finish_interrupted(store, db, project_id):
         AND NOT EXISTS (SELECT 1 FROM events WHERE kind='video_authorization' OR id=?)""",
         (GATE,RESERVATION,run['run_id'],run['run_id'],job['id'],job['id'],'video-authorization-'+job['id'])).fetchone()
     if gate and not job['remote_id'] and not job['engine_take'] and job['acceptance']=='unknown':
-        store._settle_unaccepted(db,project_id,job,'提交中断，付款许可尚未签发，视频未发送，本轮不重试')
+        store._settle_unaccepted(db,project_id,job,'提交中断，提交许可尚未签发，视频未发送，本轮不重试')
     else:
-        finish_single(store,db,'unknown','提交中断后视频受理情况待核实，保留预留，不会重发',job['id'])
+        finish_single(store,db,'unknown','提交中断后视频受理情况待核实，本轮不会重发',job['id'])
 
 
 class ScopedStore(Store):

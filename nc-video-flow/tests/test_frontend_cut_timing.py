@@ -40,6 +40,11 @@ const paper=ctx.paperShotsHTML({...s,paper_shots:[{action:'亮出证件',cut:'�
 assert.match(paper,/预剪 2.25–4 秒/);
 assert.match(paper,/切听者/);
 assert.doesNotMatch(paper,/<抬头>/);
+const acting=ctx.paperShotsHTML({...s,paper_shots:[{seconds:4,action:'听懂了',cut:'门外',dialogue:[
+ {speaker:'C02',delivery:'offscreen_in_scene',text:'你那屋，昨儿刚换的床单。',delivery_notes:'平声',caption_reveal:{word:'昨儿',after:0.9}}],
+ performance:[{trigger:'听到昨儿',behavior:'<收住>'}],sound:{music:'门边退净',music_cue:{at:0.3,duration:1}}}]});
+for(const note of ['画外','平声','听到昨儿','0.9 秒','门边退净','0.3 秒'])assert.ok(acting.includes(note),note);
+assert.doesNotMatch(acting,/<收住>/);
 assert.equal(ctx.paperShotsHTML(s),'');
 const chapter=ctx.chapterGroup(p,[{...s,chapter:2,start:10}]);
 assert.match(chapter,/本章预剪 2.3 秒/);
@@ -109,11 +114,12 @@ p.duration_plan={...totals,source:'plan',baseline_cost:'15.50',baseline_seconds:
 assert.notEqual(ctx.detailSignature(p,s),before);
 assert.match(ctx.projectSpecs(p),/计划 50 条 · 原片分镜已登记 0 条 · 已有视频 0 条/);
 const board=ctx.segmentBoardHTML(p);
-for(const expected of ['原片计划 · 50 条','规划稿','每条 5–7 秒','计划生成 300 秒','剪入 225 秒','剪辑余量 75 秒','首拍约 $9.50',
- '原方案 500 秒','预计节省 $6.00','D001–D002','原片 7 秒','剪入 4.5 秒','片尾余量 2.5 秒','视频 0/50','&lt;停顿&gt;']){
+for(const expected of ['原片计划 · 50 条','规划稿','每条 5–7 秒','计划生成 300 秒','剪入 225 秒','剪辑余量 75 秒',
+ '原方案 500 秒','D001–D002','原片 7 秒','剪入 4.5 秒','片尾余量 2.5 秒','视频 0/50','&lt;停顿&gt;']){
  assert(board.includes(expected),expected);
 }
 assert.equal(board.match(/<b>R\d{3}<\/b>/g).length,50);
+assert.doesNotMatch(board,/预计节省|首拍约|核价|\$/);
 assert.doesNotMatch(board,/<奔跑>|<停顿>|15 秒\/条|待核对|视频 0\/0/);
 assert.match(ctx.segmentHeaderHTML(p,s),/原片计划 50 条 · 300 秒/);
 assert.match(ctx.shotsHTML(p,s,[],null),/尚未登记/);
@@ -131,7 +137,5 @@ s.media={videos:1};
 assert.match(ctx.projectSpecs(p),/已登记 1 条 · 已有视频 1 条/);
 assert.match(ctx.durationPlanHTML(p),/按已登记分镜 · 1\/2 段/);
 assert.doesNotMatch(ctx.durationPlanHTML(p),/预计节省|原方案/);
-p.duration_plan.estimated_cost=row.estimated_cost=null;
-assert.match(ctx.durationPlanHTML(p),/待核价/);
-assert.doesNotMatch(ctx.durationPlanHTML(p),/\$null|\$0\.00|NaN/);
+assert.doesNotMatch(ctx.durationPlanHTML(p),/核价|\$|NaN/);
 """)

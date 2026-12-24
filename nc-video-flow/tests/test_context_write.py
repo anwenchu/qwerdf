@@ -26,10 +26,10 @@ class ContextWriteTests(unittest.TestCase):
               'note':'设计人物与风格','request_key':'settings-1'};args.update(kwargs)
         return apply(self.store,self.pid,**args)
 
-    def test_preserves_budget_policy_and_enables_character_creative_contract(self):
+    def test_preserves_run_policy_and_enables_character_creative_contract(self):
         original=json.loads(self.config.read_text());result=self.context()
         updated=json.loads(self.config.read_text())
-        for key in ('auto_flow','budget','ratio','width','height','creative_policy'):
+        for key in ('auto_flow','ratio','width','height','creative_policy'):
             self.assertEqual(updated[key],original[key])
         self.assertEqual(updated['characters'][0]['name'],'艾米');self.assertEqual(self.context(),result)
         actor={'id':'C001',**{key:'经过核对的测试决定' for key in ('want','fear','contradiction','relationship','speech_pattern','voice')}}
@@ -51,6 +51,67 @@ class ContextWriteTests(unittest.TestCase):
         for changes in ({'budget':{'authorized':True}},{'auto_flow':{'authorized':True}},
                         {'characters':[{'id':'C1','name':'一'},{'id':'C1','name':'二'}]}):
             with self.assertRaises(ValueError):self.context(changes=changes)
+        self.assertEqual(hashlib.sha256(self.config.read_bytes()).hexdigest(),self.expected)
+
+    def music_case(self):
+        import wave
+        seg=self.store.add_segment(self.pid,{'position':1,'title':'段','start':0,'end':5})
+        self.store.review(self.pid,seg,'分镜','pass','原分镜',version=1,script_id=self.script)
+        (self.path/'prior.mp4').write_bytes(b'fixture')
+        self.store.add_asset(self.pid,dict(kind='preview',path='prior.mp4'))
+        (self.root/'shots.json').write_text('{"shots":[{"id":"A","seconds":5}]}')
+        with wave.open(str(self.root/'music.wav'),'wb') as w:
+            w.setparams((1,2,16000,0,'NONE','NONE'))
+            w.writeframes(bytes(64000))
+        return dict(bgm=dict(file='music.wav',cues=[dict(shot='A',at=1,duration=1)]))
+
+    def check_music(self):
+        project=self.store.get(self.pid)
+        self.assertEqual(project['segments'][0]['version'],1)
+        self.assertEqual(project['reviews'][0]['verdict'],'pass')
+        self.assertEqual(next(a['state'] for a in project['assets'] if a['kind']=='preview'),'historical')
+        self.assertFalse(project['jobs'])
+
+    def test_music_only_updates_the_mix_and_invalidates_old_previews(self):
+        changes=self.music_case()
+        self.context(changes=changes)
+        self.assertEqual(json.loads(self.config.read_text())['bgm'],changes['bgm'])
+        self.check_music()
+
+    def test_paused_music_removal_never_resumes_or_edits_direction(self):
+        changes=self.music_case()
+        result=self.context(changes=changes)
+        args=dict(expected=result['sha256'],request_key='clear-paused',changes={'bgm':None})
+        with self.assertRaises(Conflict):
+            self.context(**args,clear_paused_music=True)
+        self.store.set_paused(self.pid,True)
+        with self.assertRaises(Conflict):
+            self.context(**args)
+        with self.assertRaises(ValueError):
+            self.context(changes=changes,clear_paused_music=True)
+        before=json.loads(self.config.read_text())
+        done=self.context(**args,clear_paused_music=True)
+        self.assertEqual(done,self.context(**args,clear_paused_music=True))
+        self.assertEqual(json.loads(self.config.read_text()),dict(before,bgm=None))
+        self.assertTrue(self.store.get(self.pid)['paused'])
+        self.assertTrue((self.root/'music.wav').is_file())
+        self.check_music()
+
+    def test_music_write_recovery_never_reopens_shots(self):
+        changes=self.music_case()
+        def crash(path,text):write_atomic(path,text);raise OSError('模拟写后中断')
+        with patch('video_flow.context_write.write_atomic',side_effect=crash):
+            with self.assertRaises(OSError):self.context(changes=changes)
+        recover(self.store)
+        self.check_music()
+
+    def test_reject_untimed_or_unbound_track_without_changing_config(self):
+        changes=self.music_case()
+        for changeset in (dict(changes,style='改色'),dict(bgm={'file':'music.wav'}),
+                          dict(bgm=dict(changes['bgm'],file='../other.wav')),
+                          dict(bgm=dict(changes['bgm'],cues=[dict(shot='A',at=5,duration=1)]))):
+            with self.subTest(changeset=changeset), self.assertRaises(ValueError):
+                self.context(changes=changeset)
         self.assertEqual(hashlib.sha256(self.config.read_bytes()).hexdigest(),self.expected)
 
     def test_interrupted_project_write_recovers_by_hash(self):

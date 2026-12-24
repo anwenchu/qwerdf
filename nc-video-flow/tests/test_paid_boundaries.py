@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from offline_video_transport import owned_service, isolated_authorization, confirmed_reservations
 from test_store import to_video
-from video_flow import cli, executor, ipc, payment, pricing, single_run, synchronize, task_context, video_dispatch
+from video_flow import cli, executor, ipc, payment, single_run, synchronize, task_context, video_dispatch
 from video_flow.server import Handler
 from video_flow.store import Conflict, DB_NAME, Store
 
@@ -29,8 +29,6 @@ class PaidBoundaries(unittest.TestCase):
         for name in ('settings','worker','engine','handoff'):
             stack.enter_context(patch('video_flow.' + name + '.ROOT', root))
         stack.enter_context(patch.dict(os.environ,{'VIDEO_FLOW_SIMULATION':'0','VIDEO_FLOW_ENABLE_AUTOMATION':'0'}))
-        stack.enter_context(patch.object(pricing,'VERIFIED_AT',datetime.now(timezone.utc).date().isoformat()))
-        stack.enter_context(patch.object(pricing,'fetch_official',side_effect=AssertionError('offline')))
         stack.enter_context(patch.object(executor.subprocess,'run',side_effect=AssertionError('no transport')))
         self.s = s = Store(root)
         p = s.create('测试',5,'9:16',0,self.model,'480p')
@@ -46,8 +44,8 @@ class PaidBoundaries(unittest.TestCase):
         self.config = dict(payment.TARGET,model=self.model,resolution='480p')
         self.body = dict(model=self.model,resolution='480p',duration=5,aspect_ratio='9:16',prompt='fixture',image={'url':'dummy'})
         self.evidence = payment.request_evidence(self.config,self.body,'a'*64)
-        self.quote = pricing.quote(*payment.spec(self.body))
-        for key,val in [('project',{'auto_flow':dict(version=1,authorized=True,same_issue_limit=2,retake_budget_usd='0')}),
+        self.quote = payment.request_spec(self.body)
+        for key,val in [('project',{'auto_flow':dict(version=1,authorized=True,same_issue_limit=2)}),
                         ('shots',{'shots':[{'id':'S001','seconds':5}]}),('tasks',{'takes':[]}),('provider',self.config)]:
             (self.prod/(key+'.json')).write_text(json.dumps(val))
         version = to_video(s,pid,seg,strict=True)
@@ -114,7 +112,7 @@ class PaidBoundaries(unittest.TestCase):
                                 authorization=manifest),self.config,self.body,'a'*64)
 
     def test_single_run_setting_change_cannot_burn_a_submission(self):
-        single_run.configure(self.s,self.pid,'1')
+        single_run.configure(self.s,self.pid)
         before=self.s.get(self.pid)
         with self.assertRaisesRegex(Conflict,'单次'):
             self.api('video-settings',dict(video_model=self.model,video_resolution='720p'))
@@ -122,21 +120,71 @@ class PaidBoundaries(unittest.TestCase):
         for field in ('version','video_resolution','single_run'):
             self.assertEqual(before[field],after[field])
         self.assertFalse(self.s.events(self.pid,'video_settings_sync_pending'))
+        self.api('model-settings',dict(codex_model='gpt-next'))
+        self.assertEqual(self.s.get(self.pid)['codex_model'],'gpt-next')
+        with self.assertRaisesRegex(Conflict,'单次'):
+            self.api('model-settings',dict(codex_model='gpt-rejected',video_resolution='720p'))
+        self.assertEqual(self.s.get(self.pid)['codex_model'],'gpt-next')
 
-    def test_incompatible_single_run_quote_is_refused_before_reserving(self):
-        single_run.configure(self.s,self.pid,'1')
+    def test_edit_during_submission_preserves_payment_then_uses_new_provider(self):
+        jid=self.start()
+        job=self.s.begin_video_submission(self.pid,jid)
+        new_model='grok-imagine-video-1.5'
+        self.api('model-settings',dict(video_model=new_model,codex_model='gpt-next'))
+        self.assertEqual(self.s.get(self.pid)['video_model'],new_model)
+        self.assertEqual(self.s.get(self.pid)['codex_model'],'gpt-next')
+        self.assertEqual(json.loads((self.prod/'provider.json').read_text()),self.config)
+        with patch.object(self.s,'first_frame_problem',return_value=''):
+            self.assertTrue(self.s.validate_video_handoff(self.pid,jid))
+        original=payment.authorize(self.s,self.pid,job,self.evidence,self.quote)
+        payment.verify_final(self.path/DB_NAME,dict(job_id=jid,shot_id='S001',issue_key=None,retake=False,
+                             authorization=original),self.config,self.body,'a'*64)
+        self.s.video_receipt(self.pid,jid,'submitted','take','remote')
+        self.assertTrue(synchronize.sync_video(self.s,self.pid))
+        self.assertEqual(json.loads((self.prod/'provider.json').read_text())['model'],new_model)
+        self.assertEqual(self.job(jid)['remote_id'],'remote')
+        self.assertEqual(len(self.s.events(self.pid,'video_authorization')),1)
+        self.assertEqual(original['spec']['model'],self.model)
+        self.assertFalse(self.s.events(self.pid,'video_dispatch'))
+
+    def test_busy_engine_defers_queue_then_authorizes_only_new_spec(self):
+        from video_flow.engine import engine_lock
+        jid=self.start()
+        queued=video_dispatch.enqueue(self.s,self.pid,jid)
+        target='grok-imagine-video-1.5'
+        with engine_lock(self.prod):
+            self.api('model-settings',dict(video_model=target,video_resolution='720p'))
+            self.assertIsNone(video_dispatch.claim(self.s,self.pid))
+            self.assertEqual(self.s.event_by_id(self.pid,queued['id'])['state'],'pending')
+            self.assertEqual(self.job(jid)['state'],'queued')
+        self.assertEqual(video_dispatch.claim(self.s,self.pid)['job_id'],jid)
+        config=json.loads((self.prod/'provider.json').read_text())
+        self.assertEqual((config['model'],config['resolution']),(target,'720p'))
+        job=self.s.begin_video_submission(self.pid,jid)
+        with self.assertRaises(Conflict):
+            payment.authorize(self.s,self.pid,job,self.evidence,self.quote)
+        body=dict(self.body,model=config['model'],resolution=config['resolution'])
+        quote=payment.request_spec(body)
+        evidence=payment.request_evidence(config,body,'a'*64)
+        permit=payment.authorize(self.s,self.pid,job,evidence,quote)
+        self.assertEqual(permit['spec'],quote)
+        self.assertNotEqual(permit['spec'],self.quote)
+        self.assertEqual(len(self.s.events(self.pid,'video_authorization')),1)
+
+    def test_incompatible_single_run_spec_is_refused_before_reserving(self):
+        single_run.configure(self.s,self.pid)
         jid=self.start()
         with self.assertRaisesRegex(Conflict,'规格'):
-            self.s.begin_video_submission(self.pid,jid,single_run_quote=dict(self.quote,resolution='720p'))
+            self.s.begin_video_submission(self.pid,jid,single_run_spec=dict(self.quote,resolution='720p'))
         self.assertFalse(self.s.events(self.pid,'single_run_reservation'))
         self.assertEqual(self.job(jid)['state'],'queued')
 
     def interrupted(self):
-        single_run.configure(self.s,self.pid,'1')
+        single_run.configure(self.s,self.pid)
         jid=self.start()
         video_dispatch.enqueue(self.s,self.pid,jid)
         video_dispatch.claim(self.s,self.pid)
-        return self.s.begin_video_submission(self.pid,jid,single_run_quote=self.quote)
+        return self.s.begin_video_submission(self.pid,jid,single_run_spec=self.quote)
 
     def recover(self):
         for _ in range(2):
@@ -153,7 +201,7 @@ class PaidBoundaries(unittest.TestCase):
     def test_restart_before_authorization_is_proven_unsent_and_zero(self):
         job=self.interrupted()
         run=self.recover()
-        self.assertEqual((run['terminal']['outcome'],run['payable']),('failed','0'))
+        self.assertEqual((run['terminal']['outcome'],run['used_submissions']),('failed',1))
         self.assertEqual(self.job(job['id'])['acceptance'],'not_accepted')
         self.assertEqual(self.s.event_by_id(self.pid,'video-dispatch-'+job['id'])['state'],'failed')
 
@@ -161,7 +209,7 @@ class PaidBoundaries(unittest.TestCase):
         job=self.interrupted()
         payment.authorize(self.s,self.pid,job,self.evidence,self.quote)
         run=self.recover()
-        self.assertEqual((run['terminal']['outcome'],run['payable']),('unknown',self.quote['amount']))
+        self.assertEqual((run['terminal']['outcome'],run['used_submissions']),('unknown',1))
 
     def test_lost_authorization_record_alone_is_not_proof_of_no_send(self):
         job=self.interrupted()
@@ -169,13 +217,13 @@ class PaidBoundaries(unittest.TestCase):
         with self.s.connect(self.path,True) as db:
             db.execute("DELETE FROM events WHERE kind='video_authorization'")
         run=self.recover()
-        self.assertEqual((run['terminal']['outcome'],run['payable']),('unknown',self.quote['amount']))
+        self.assertEqual((run['terminal']['outcome'],run['used_submissions']),('unknown',1))
 
     def test_live_interruption_before_issuance_also_clears_payable_and_stops(self):
         job=self.interrupted()
         self.assertTrue(self.s.mark_submitting_unknown(self.pid,job['id']))
         run=self.s.get(self.pid)['single_run']
-        self.assertEqual((run['terminal']['outcome'],run['payable']),('failed','0'))
+        self.assertEqual((run['terminal']['outcome'],run['used_submissions']),('failed',1))
         self.assertFalse(self.s.mark_submitting_unknown(self.pid,job['id']))
 
     def test_restart_cannot_assume_unissued_for_legacy_or_missing_evidence(self):
@@ -183,100 +231,7 @@ class PaidBoundaries(unittest.TestCase):
         with self.s.connect(self.path,True) as db:
             db.execute("DELETE FROM events WHERE kind='video_authorization_gate'")
         run=self.recover()
-        self.assertEqual((run['terminal']['outcome'],run['payable']),('unknown',self.quote['amount']))
-
-    def blocked(self):
-        jid=self.start()
-        self.accept_failure(jid)
-        plan=executor.retry_plan(self.s,self.pid,jid)
-        with self.assertRaisesRegex(Conflict,'预算不足'):
-            self.api('jobs/'+jid+'/retry',dict(request_key='manual',plan_id=plan['plan_id']))
-        wait=self.s.events(self.pid,'budget_waiting','pending')[0]
-        self.s.set_budget(self.pid,1)
-        synchronize.sync_budgets(self.s,self.pid)
-        return jid,plan,wait
-
-    def test_budget_resume_only_uses_persisted_user_plan_and_original_key(self):
-        jid,plan,wait=self.blocked()
-        saved=json.loads(wait['payload'])['request']
-        self.assertEqual((saved['plan_id'],saved['amount'],saved['kind'],saved['confirmation_source']),
-                         (plan['plan_id'],self.quote['amount'],'video_retake','board'))
-        details=next(d for d in (json.loads(r['payload']) for r in self.s.events(self.pid,'local_continuation','pending'))
-                     if wait['id'] in d.get('budget_wait_ids',[]))
-        prompt=task_context._budget(self.s,self.pid,details)
-        self.assertIn('resume-retry',prompt)
-        self.assertNotIn('CLI retry ',prompt)
-        route='events/'+wait['id']+'/resume-retry'
-        self.assertTrue(ipc._production_write_allowed(route))
-        self.assertFalse(ipc._production_write_allowed('jobs/'+jid+'/retry'))
-        with self.assertRaises((ValueError,PermissionError)):
-            self.api(route,{'request_key':'override'})
-        result=self.api(route,{})
-        self.assertEqual(result['id'],self.s.find_retry(self.pid,jid,'manual'))
-        self.planner.side_effect=AssertionError('duplicate must not replan')
-        self.assertEqual(self.api(route,{}),result)
-        self.assertEqual(len(self.s.events(self.pid,'video_dispatch')),1)
-
-    def test_budget_wait_keeps_original_quote_even_on_legacy_cli(self):
-        jid,plan,wait=self.blocked()
-        self.planner.return_value=(self.body,dict(self.quote,amount='0.21'))
-        with patch.object(pricing,'quote',return_value=dict(self.quote,amount='0.21')):
-            with self.assertRaisesRegex(Conflict,'刷新后重新确认'):
-                executor.retry(self.s,self.pid,jid,'manual')
-            with self.assertRaisesRegex(Conflict,'刷新后重新确认'):
-                self.api('events/'+wait['id']+'/resume-retry',{})
-        self.assertEqual(len(self.s.get(self.pid)['jobs']),1)
-        self.assertFalse(self.s.events(self.pid,'video_dispatch'))
-        self.assertEqual(self.s.event_by_id(self.pid,wait['id'])['state'],'reconfirm')
-        self.assertIn('刷新后重新确认',self.s.get(self.pid)['segments'][0]['issue'])
-
-    def test_repeated_budget_changes_never_grant_a_second_request(self):
-        jid,_,wait=self.blocked()
-        self.s.set_budget(self.pid,'0.01')
-        synchronize.sync_budgets(self.s,self.pid)
-        route='events/'+wait['id']+'/resume-retry'
-        with self.assertRaisesRegex(Conflict,'预算不足'):
-            self.api(route,{})
-        self.assertFalse(self.s.events(self.pid,'video_dispatch'))
-        self.s.set_budget(self.pid,'1')
-        synchronize.sync_budgets(self.s,self.pid)
-        ready=self.s.events(self.pid,'budget_waiting','retry_ready')
-        self.assertEqual(len(ready),1)
-        self.assertNotEqual(ready[0]['id'],wait['id'])
-        with self.assertRaises(Conflict):
-            self.api(route,{})
-        restored=self.api('events/'+ready[0]['id']+'/resume-retry',{})
-        self.assertEqual(self.s.find_retry(self.pid,jid,'manual'),restored['id'])
-
-    def test_worker_cli_and_file_queue_reach_only_the_saved_event(self):
-        jid,_,wait=self.blocked()
-        route='events/'+wait['id']+'/resume-retry'
-        key='d'*32
-        queue=self.path/'.video-flow-ipc'
-        queue.mkdir(exist_ok=True)
-        # Bridge the file consumer into the real HTTP handler without sockets or a server.
-        def local(req,timeout):
-            self.assertEqual(req.full_url,'http://127.0.0.1:11555/api/projects/'+self.pid+'/'+route)
-            self.assertEqual(timeout,90)
-            out=io.BytesIO(json.dumps(self.api(route,json.loads(req.data))).encode())
-            out.status=202
-            return out
-        def send(root,pid,path,body,*,port,instance_id,timeout):
-            self.assertEqual((port,instance_id,timeout),(11555,key,100))
-            work=queue/'fixture.work'
-            work.write_text(json.dumps(dict(path=path,project_id=pid,body=body,instance_id=key,
-                                             expires=time.time()+30,port=port)))
-            ipc._process(Path(root),pid,work,port,key)
-            result=json.loads(work.with_suffix('.response').read_text())
-            self.assertEqual(result['status'],202)
-            return result['body']
-        with patch.dict(os.environ,{'VIDEO_FLOW_INSTANCE':key,'VIDEO_FLOW_PROJECT_PATH':str(self.path),
-                                   'VIDEO_FLOW_PROJECT_ID':self.pid}), \
-             patch.object(sys,'argv',['cli','--port','11555','resume-retry',self.pid,wait['id']]), \
-             patch('urllib.request.urlopen',side_effect=local), patch.object(ipc,'client',side_effect=send), \
-             redirect_stdout(io.StringIO()) as output:
-            cli.main()
-        self.assertEqual(json.loads(output.getvalue())['id'],self.s.find_retry(self.pid,jid,'manual'))
+        self.assertEqual((run['terminal']['outcome'],run['used_submissions']),('unknown',1))
 
     def test_agent_cannot_forge_manual_confirmation_through_jobs(self):
         with self.assertRaises((Conflict,PermissionError,ValueError)):
@@ -284,8 +239,6 @@ class PaidBoundaries(unittest.TestCase):
 
     @confirmed_reservations
     def test_manual_plan_and_enqueue_stop_at_engine_issue_limit(self):
-        self.s.set_budget(self.pid,1)
-        synchronize.sync_budgets(self.s,self.pid)
         self.accept_failure(self.start())
         spec=dict(issue_key='hands',model=self.model,resolution='480p',duration=5,image_count=1)
         for key in ('one','two'):
@@ -299,8 +252,6 @@ class PaidBoundaries(unittest.TestCase):
 
     @confirmed_reservations
     def test_imported_engine_attempts_count_once_and_rejections_do_not_count(self):
-        self.s.set_budget(self.pid,1)
-        synchronize.sync_budgets(self.s,self.pid)
         self.accept_failure(self.start())
         spec=dict(issue_key='hands',model=self.model,resolution='480p',duration=5,image_count=1)
         first=self.start('one','video_retake',**spec)
@@ -313,13 +264,3 @@ class PaidBoundaries(unittest.TestCase):
         (self.prod/'tasks.json').write_text(json.dumps({'takes':takes}))
         with self.assertRaisesRegex(Conflict,'两次'):
             executor.retry_plan(self.s,self.pid,first)
-
-    def test_old_wait_without_confirmation_requires_new_user_action(self):
-        jid,_,wait=self.blocked()
-        with self.s.connect(self.path,True) as db:
-            db.execute("UPDATE events SET payload=json_remove(payload,'$.request.plan_id') WHERE id=?",(wait['id'],))
-        with self.assertRaisesRegex(Conflict,'刷新后重新确认'):
-            self.api('events/'+wait['id']+'/resume-retry',{})
-        with self.assertRaisesRegex(Conflict,'刷新后重新确认'):
-            executor.retry(self.s,self.pid,jid,'manual')
-        self.assertFalse(self.s.events(self.pid,'video_dispatch'))

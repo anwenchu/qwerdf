@@ -140,6 +140,8 @@ def _blocker(store, db, path, project, segment, target):
 
 def apply(store, project_id, segment_id, data):
     keys={'job_id','project_script_id','script_id','version','stage','reason'}
+    targeted=isinstance(data,dict) and 'shot_id' in data
+    if targeted:keys.update(('shot_id','review_id'))
     if (not isinstance(data,dict) or set(data)!=keys or type(data['version']) is not int or data['version']<1
             or not all(isinstance(data[k],str) and data[k].strip() for k in keys-{'version'})
             or data['stage'] not in ('分镜','首帧') or not 6<=len(data['reason'].strip())<=500):
@@ -185,6 +187,10 @@ def apply(store, project_id, segment_id, data):
             if db.execute("""SELECT 1 FROM events WHERE kind='rollback_requested' AND state='pending'
                     AND json_extract(payload,'$.segment_id')=?""",(segment_id,)).fetchone():
                 raise Conflict('本段已有用户回退请求，先处理用户意见')
+            from . import frame_patch
+            if targeted:
+                return frame_patch.request(store,db,path,segment,data)
+            frame_patch.require_clear(db,segment_id)
             from .scheduler import _origin
             origin=_origin(db,owner)
             if origin.get('reuse_only'):raise Conflict('原图复审不允许回退分镜')

@@ -117,6 +117,8 @@ def timeline(raw, *, manifest=None):
         if not _number(out) or out<=source:raise ValueError('镜头出点无效')
         clip=dict(shot=shot,start=start,end=end,take=take,source_in=source,source_out=out,
                   placeholder=placeholder,issues=[],manifest_version=2 if v2 else 1)
+        if 'audio_in' in item:
+            clip['audio_in'] = item['audio_in']
         decision=item.get('decision')
         if isinstance(decision,dict) and 'lines' in decision:
             marks=decision['lines']

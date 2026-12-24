@@ -11,6 +11,15 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+_JOB_QUEUE = re.compile(r'\.video-flow-ipc-(j[0-9a-f]{32})')
+
+
+def job_queue(root, job_id):
+    name = '.video-flow-ipc-' + str(job_id)
+    if not _JOB_QUEUE.fullmatch(name):
+        raise ValueError('无效的段落任务编号')
+    return root / name
+
 
 def _write_atomic(path, value):
     fd, temporary = tempfile.mkstemp(prefix='.write-', dir=path.parent)
@@ -30,6 +39,9 @@ def client(project_path, project_id, path, body=None, timeout=30, *, port=None, 
     prefix='/projects/'+project_id
     if path != prefix and not path.startswith(prefix+'/'):
         raise ValueError('请求与本地项目不一致')
+    job_id = os.environ.get('VIDEO_FLOW_JOB_ID')
+    if job_id and not instance_id:
+        raise ValueError('段落任务缺少服务实例，未提交请求')
     user_queue = False
     if not instance_id:
         from .service_identity import active_identity
@@ -41,9 +53,12 @@ def client(project_path, project_id, path, body=None, timeout=30, *, port=None, 
             user_queue = True
     if instance_id and not re.fullmatch(r'[0-9a-f]{32}', instance_id):
         raise ValueError('服务实例编号无效')
-    queue=root/('.video-flow-user-ipc' if user_queue else '.video-flow-ipc')
-    queue.mkdir(mode=0o700,exist_ok=True)
-    if queue.is_symlink() or not queue.resolve().is_relative_to(root):
+    if job_id:
+        queue = job_queue(root, job_id)
+    else:
+        queue=root/('.video-flow-user-ipc' if user_queue else '.video-flow-ipc')
+        queue.mkdir(mode=0o700,exist_ok=True)
+    if queue.is_symlink() or not queue.is_dir() or queue.resolve() != queue:
         raise ValueError('本地交接目录无效')
     # Pre-instance services only claim plain UUID names. A targeted request
     # must remain invisible to those services even if they share the directory.
@@ -74,7 +89,7 @@ def client(project_path, project_id, path, body=None, timeout=30, *, port=None, 
 def _production_write_allowed(route):
     """Managed file queues are writable by the worker, never a user approval channel."""
     if route in {'revise', 'script-impact', 'creative', 'engine-review', 'production-plan',
-                 'production-script', 'paper-cut', 'creative-settings', 'art-definitions', 'art-ref-plan',
+                 'production-script', 'paper-cut', 'boundary-review', 'creative-settings', 'art-definitions', 'art-ref-plan',
                  'art-ref-accept', 'art-ref-select', 'art-import', 'visual-reference', 'segments',
                  'timeline', 'timeline-sync', 'jobs', 'assets'}:
         return True
@@ -85,6 +100,10 @@ def _production_write_allowed(route):
 
 
 def _process(root, project_id, work, port, instance_id=None):
+    job = _JOB_QUEUE.fullmatch(work.parent.name)
+    if job and (work.parent.parent != root or work.parent.is_symlink()):
+        # Even the error response would be a write into an untrusted directory.
+        return
     response=work.with_suffix('.response')
     try:
         if work.is_symlink() or work.stat().st_size>1_048_576:
@@ -103,12 +122,15 @@ def _process(root, project_id, work, port, instance_id=None):
         # Only the supervisor-owned directory is trusted. Request JSON cannot
         # elevate a worker to a user; this sibling is denied by launch_paths.
         user_queue = work.parent == root/'.video-flow-user-ipc' and not work.parent.is_symlink()
+        if job and not instance_id:
+            raise PermissionError('段落任务缺少服务实例')
         if instance_id and not user_queue and body is not None and not _production_write_allowed(path[len(prefix)+1:]):
             raise PermissionError('此操作需由用户在本机直接执行，生产助手无权操作')
         data=None if body is None else json.dumps(body,ensure_ascii=False).encode('utf-8')
         req=urllib.request.Request(f'http://127.0.0.1:{port}/api'+path, data=data, headers={'Content-Type':'application/json'})
         if instance_id:req.add_header('X-Video-Flow-Instance',instance_id)
         if user_queue:req.add_header('X-Video-Flow-User-Ipc','1')
+        if job:req.add_header('X-Video-Flow-Job',job[1])
         try:
             with urllib.request.urlopen(req,timeout=180 if path.endswith('/av-review') else 90 if path.endswith(('/submit','/retry','/resume-retry','/retake','/retry-plan','/retake-plan')) else 45 if path.endswith(('/engine-review','/production-plan','/art-import')) else 20 if path.endswith('/model-availability') else 15) as result:
                 payload={'status':result.status,'body':json.load(result)}
@@ -134,9 +156,13 @@ def _queues(store, pattern='*.request'):
     verified = None
     for root in roots:
         if root.is_symlink() or not root.is_dir():continue
-        for name in ('.video-flow-ipc', '.video-flow-user-ipc'):
-            queue = root / name
-            if queue.is_symlink() or not queue.is_dir() or next(queue.glob(pattern),None) is None:continue
+        queues = [root/'.video-flow-ipc', root/'.video-flow-user-ipc']
+        queues.extend(q for q in root.glob('.video-flow-ipc-j*') if _JOB_QUEUE.fullmatch(q.name))
+        for queue in queues:
+            try:
+                if queue.is_symlink() or not queue.is_dir() or next(queue.glob(pattern),None) is None:continue
+            except OSError:
+                continue
             if verified is None:
                 verified = {Path(p['path']):p for p in store.list()}
             if root in verified and not root.is_symlink() and not queue.is_symlink():

@@ -5,7 +5,6 @@ Only summary counts and comparisons leave the temporary sandboxes.
 """
 from collections import Counter
 from contextlib import closing
-from decimal import Decimal
 import hashlib
 import json
 import os
@@ -130,13 +129,11 @@ def inspect_copy(store,path,pid,baseline):
         p=db.execute('SELECT * FROM project').fetchone()
         counts={table:db.execute('SELECT COUNT(*) FROM '+table).fetchone()[0] for table in TABLES}
         unknown={j['id'] for j in db_jobs if j['kind'] in ('video','video_retake') and j['state']=='unknown'}
-        reserved=sum((Decimal(row['cost']) for row in db_jobs
-                      if row['kind']=='video_retake' and row['state']!='cancelled'),Decimal(0))
-        facts={'budget':p['budget'],'reserved_retake':str(reserved),'paused':bool(p['paused']),
+        facts={'paused':bool(p['paused']),
                'state':p['state'],'version':p['version'],'unknown_video_count':len(unknown),
                'jobs_by_state':dict(Counter(j['kind']+'/'+j['state'] for j in db_jobs)),
                'row_counts':counts,'columns_added':added,'claimed_handoff_open':bool(run_control.current_handoff(db)),
-               'budget_or_quote_wait':bool(store.has_price_or_budget_wait(db)),
+
                'has_segment_work':bool(store.has_segment_work(db)),
                'paid_authorizations':db.execute("SELECT COUNT(*) FROM events WHERE kind='video_authorization'").fetchone()[0]}
     detail=store.get(pid,include_progress=True)
@@ -146,8 +143,8 @@ def inspect_copy(store,path,pid,baseline):
     require(not set(differences)-{'revision'},'light and full status disagree')
     require(unknown=={j['id'] for j in progress['jobs'] if j['kind'] in ('video','video_retake')
                       and j['state']=='unknown'},'unknown video missing on board')
-    require((detail['id'],detail['budget'],detail['paused'],detail['state'],detail['version'])==
-            (pid,p['budget'],p['paused'],p['state'],p['version']),'project projection changed')
+    require((detail['id'],detail['paused'],detail['state'],detail['version'])==
+            (pid,p['paused'],p['state'],p['version']),'project projection changed')
     require(detail['single_run']==progress['single_run'],'scope mismatch')
     run=detail['single_run']
     facts['single_run']={k:run[k] for k in ('limit','used_submissions','reserved','payable')} if run else None
@@ -157,7 +154,7 @@ def inspect_copy(store,path,pid,baseline):
     facts['local_event_ready']=bool(store.next_local_event_id(pid))
     store.snapshot(path)
     doc=(path/'项目状态.md').read_text()
-    require(('暂停：'+('是' if p['paused'] else '否')) in doc and ('重做预算：$'+p['budget']) in doc,
+    require(('暂停：'+('是' if p['paused'] else '否')) in doc,
             'status document does not match database')
     return facts,logical
 

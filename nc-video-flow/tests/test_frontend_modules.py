@@ -144,8 +144,9 @@ ctx.snapshot=p;
 vm.runInContext('project=snapshot;renderProject()',ctx);
 const overview=node('#view').innerHTML;
 for (const text of ['&lt;旧草稿&gt;','已登记镜头图 1/1','已绑定首帧 0/1','已审首帧 0/1','生成前需绑定首帧',
- '重做占用 $0.00','整片预览','段落进度','最近活动'])assert(overview.includes(text),text);
+ '整片预览','段落进度','最近活动'])assert(overview.includes(text),text);
 assert(!overview.includes('<旧草稿>'));
+assert.doesNotMatch(overview,/预算|重做占用|budget-edit/);
 ctx.openSegment('s');
 const detail=node('#view').innerHTML;
 for (const text of ['本段剧本原文','定稿','镜头与状态','图片与视频','尚未绑定首帧'])assert(detail.includes(text),text);

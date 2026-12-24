@@ -63,7 +63,11 @@ function avReviewHTML(data){
  if(!data?.summary||!Array.isArray(data.clips)||!Array.isArray(data.cuts))throw Error('审片报告格式异常');
  const stats=Object.entries({shots:'镜头',cuts:'切点',issues:'问题',unverified:'待核实'}).map(([key,label])=>
   `<span>${label} <b>${e(data.summary[key]??'—')}</b></span>`).join('');
- const cuts=data.cuts.map(c=>`<article class="av-entry"><div class="av-row"><strong>${e(c.from_shot)} → ${e(c.to_shot)} · ${avTime(c.time)}</strong>${avRangeButton(c.seek,c.end,'回看切点')}</div>${avFindings(c)}${avHandoff(c.handoff)}</article>`).join('');
+ const cuts=data.cuts.map(c=>{
+  const sides=!c.placeholder&&[c.seek,c.time,c.end].every(Number.isFinite)&&c.seek>=0&&c.seek<c.time&&c.time<c.end
+   ?avRangeButton(c.seek,c.time,'切前')+avRangeButton(c.time,c.end,'切后'):'';
+  return `<article class="av-entry"><div class="av-row"><strong>${e(c.from_shot)} → ${e(c.to_shot)} · ${avTime(c.time)}</strong>${avRangeButton(c.seek,c.end,'回看切点')}</div>${sides}${avFindings(c)}${avHandoff(c.handoff)}</article>`;
+ }).join('');
  const clips=data.clips.map(c=>{
   const lines=(c.dialogue||[]).map(d=>{
    const inClip=['planned','marked'].includes(d.timing_source)&&[c.start,c.end,d.start,d.end].every(Number.isFinite)&&c.start<=d.start&&d.start<d.end&&d.end<=c.end;
@@ -506,6 +510,19 @@ function releaseNotice(p,preview){
   <strong>${e(r.cut_label)} · ${e(r.label)}</strong>${details}${recheck}</div>`;
 }
 
+function scoreLabel(preview){
+ const delivery=preview?.delivery;
+ if(!delivery?.verified)return '';
+ switch(delivery.score_status){
+  case 'none': return '本版未加入独立配乐';
+  case 'outside': return '所选片段没有配乐入点或延续';
+  case 'muted': return '本版独立配乐音量为零';
+  case 'external': return '本版使用外部混音';
+  case 'mixed': return '本版已混入独立配乐';
+  default: return '';
+ }
+}
+
 function projectPreviewHTML(p){
  const previews=p.assets.filter(a=>a.kind==='preview');
  const preview=previews.find(a=>!historicalPreview(a,p))||previews[0];
@@ -524,6 +541,7 @@ function projectPreviewHTML(p){
   ${preview?`<div class="review-summary">
    ${badge(historical?'历史版本':verifiedLink?review.label:'待视听核验',verifiedLink?stateTone({...p,paused:false}):'warn')}
    <span>${e(summary|| (historical?'当前预览待更新':verifiedLink?review.cut_label:'仅供预览'))}</span>
+   ${scoreLabel(preview)?`<span>${scoreLabel(preview)}</span>`:''}
   </div>`:''}
   <div class="review-tools">${releaseNotice(p,preview)}
   ${preview?`

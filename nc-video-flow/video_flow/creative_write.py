@@ -41,6 +41,8 @@ def _story(project, story, beats):
     from .engine import ENGINE, python_binary
     source = ("import sys,json,film_story\n"
               "p,story,beats=json.load(sys.stdin)\n"
+              "if isinstance(story,dict) and 'callbacks' in story and not hasattr(film_story,'validate_callbacks'):\n"
+              "    raise ValueError('当前共享引擎不支持跨场呼应，请先同步 AutoDrama-Lite')\n"
               "if film_story.enabled(p): film_story.validate_story(story,beats)")
     settings = {key: project.get(key) for key in ('film_review','creative_version','creative_policy')}
     try:

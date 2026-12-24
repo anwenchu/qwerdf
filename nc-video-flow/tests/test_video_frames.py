@@ -93,10 +93,12 @@ class VideoFramesTests(unittest.TestCase):
         prepared=snapshot(self.project,self.prod,'j')
         with patch.dict('os.environ',{'VIDEO_FLOW_ENABLE_AUTOMATION':'1','VIDEO_FLOW_SIMULATION':'0'}), \
              patch('video_flow.engine.prepare',return_value=self.prod),patch('video_flow.engine.environment',return_value={}), \
+             patch('video_flow.codex_runtime.project_options',return_value=dict(model='gpt-preview')), \
              patch('video_flow.video_frames.snapshot',return_value=prepared), \
              patch('video_flow.worker.subprocess.Popen',side_effect=OSError('test')):
             start(StubStore(),'p','codex-job')
         spec=json.loads((self.root/'drafts/codex-codex-job.spec.json').read_text())
+        self.assertEqual(spec['command'][spec['command'].index('--model')+1],'gpt-preview')
         self.assertIn('--image',spec['command'])
         self.assertEqual(spec['visual_attachment_manifest'][0]['video_sha256'],self.sha)
         self.assertIn('不能据此判断动态、对白、口型或整段质量通过',spec['prompt'])
@@ -133,8 +135,17 @@ class VideoFramesTests(unittest.TestCase):
         spec.write_text(json.dumps({'job_id':codex,'visual_attachment_manifest':manifest}))
         receipt.write_text(json.dumps({'job_id':codex,'manifest_sha256':manifest_digest(manifest)}))
         def review():store.review(pid,segment,'视频','uninspected','抽样，声音未检查',shot,version,script,video_sample_job_id=codex)
+        def fingerprint():
+            with store.connect(Path(p['path'])) as db:
+                return store.production_fingerprint(db)
+        store.review(pid,segment,'视频','uninspected','临时预览，等待原片核对',shot,version,script)
+        before=fingerprint()
         review();record=store.get(pid)['reviews'][0]
         self.assertEqual(record['video_sample_evidence']['video_job_id'],video)
+        verified=fingerprint()
+        self.assertNotEqual(before,verified)
+        review()
+        self.assertEqual(verified,fingerprint())
         receipt.write_text(json.dumps({'job_id':codex,'manifest_sha256':'bad'}))
         with self.assertRaisesRegex(Conflict,'来源不可核实'):review()
         other=[{**manifest[0],'video_job_id':'another-video'}]
@@ -143,9 +154,26 @@ class VideoFramesTests(unittest.TestCase):
         with self.assertRaisesRegex(Conflict,'没有唯一对应视频'):review()
         spec.write_text(json.dumps({'job_id':codex,'visual_attachment_manifest':manifest}))
         receipt.write_text(json.dumps({'job_id':codex,'manifest_sha256':manifest_digest(manifest)}))
+        # Rejecting an actual take should not prevent looking at the following
+        # unshot frame. Preserve the verdict on live review and legacy resume.
+        store.review(pid,segment,'视频','fail','已拍动作晚到',shot,version,script,video_sample_job_id=codex)
+        def state():
+            seg=store.get(pid)['segments'][0]
+            return seg['status'],seg['issue']
+        self.assertEqual(state(),('待检查','已拍动作晚到'))
+        with store.connect(Path(p['path']),True) as db:
+            db.execute("UPDATE segments SET status='blocked' WHERE id=?",(segment,))
+        store.set_paused(pid,True)
+        store.set_paused(pid,False)
+        self.assertEqual(state(),('待检查','已拍动作晚到'))
+        self.assertEqual(store.get(pid)['reviews'][0]['verdict'],'fail')
+        store.review(pid,segment,'视频','fail','整段阻断',version=version,script_id=script)
+        store.set_paused(pid,True)
+        store.set_paused(pid,False)
+        self.assertEqual(state()[0],'blocked')
         file.write_bytes(b'changed')
         with self.assertRaisesRegex(Conflict,'文件已变化'):review()
-        self.assertEqual(len(store.events(pid,'review_video_samples')),1)
+        self.assertEqual(len(store.events(pid,'review_video_samples')),3)
 
 
 if __name__=='__main__':unittest.main()

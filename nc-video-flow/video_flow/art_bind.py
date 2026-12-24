@@ -15,7 +15,7 @@ from .store import Conflict, uid
 def digest(data):return hashlib.sha256(data).hexdigest()
 
 
-def _context(db,path,segment_id,shot_id,version,script_id,*,allow_paused=False):
+def _context(db,path,segment_id,shot_id,version,script_id,*,allow_paused=False,engine_asset_id=None,editing=False):
     project=db.execute('SELECT * FROM project').fetchone()
     segment=db.execute('SELECT * FROM segments WHERE id=?',(segment_id,)).fetchone()
     shot=db.execute('SELECT * FROM shots WHERE id=? AND segment_id=?',(shot_id,segment_id)).fetchone()
@@ -24,7 +24,16 @@ def _context(db,path,segment_id,shot_id,version,script_id,*,allow_paused=False):
     if not allow_paused:
         from .segment_control import require_active
         require_active(db, segment_id)
-    if segment['stage']!='首帧':raise Conflict('段落不在首帧阶段')
+    if segment['stage']=='视频':
+        from .frame_patch import require_target
+        patch=require_target(db,path,segment_id,shot_id,version,script_id)
+        if (editing or engine_asset_id is not None) and engine_asset_id!=patch['engine_asset_id']:
+            raise Conflict('定向修复只能使用该镜原有的独占首帧定义')
+        if editing and db.execute("""SELECT 1 FROM events WHERE kind='art_bind' AND state='completed'
+                AND json_extract(payload,'$.frame_patch_id')=?""",(patch['id'],)).fetchone():
+            raise Conflict('本次定向修复已绑定新首帧，不能再次替换')
+        segment=dict(segment,frame_patch=patch)
+    elif segment['stage']!='首帧':raise Conflict('段落不在首帧阶段')
     if not shot or not shot['engine_id']:raise Conflict('镜头尚未绑定引擎镜号')
     from .store import Store
     problem=Store.storyboard_review_problem(db,path,project,segment)
@@ -36,6 +45,17 @@ def _context(db,path,segment_id,shot_id,version,script_id,*,allow_paused=False):
     except (OSError,ValueError,TypeError,AttributeError) as exc:raise Conflict('无法核对引擎停止状态') from exc
     if hold:raise Conflict('引擎停止标记仍生效')
     return project,segment,shot,root
+
+
+def _check_selection(db, patch, plan_id, candidate):
+    row=db.execute("""SELECT payload FROM events WHERE kind='art_frame_select' AND state='completed'
+        AND json_extract(payload,'$.frame_patch_id')=? ORDER BY rowid DESC LIMIT 1""",(patch['id'],)).fetchone()
+    expected=dict(shot_id=patch['shot_id'],engine_asset_id=patch['engine_asset_id'],plan_id=plan_id,
+                  candidate_id=candidate['id'],asset_sha256=candidate['sha256'])
+    saved=json.loads(row[0]) if row else {}
+    if any(saved.get(k)!=v for k,v in expected.items()):
+        raise Conflict('定向修复需要在本次任务内实际检查并选择的新候选')
+
 
 def require_automatic_inputs(db,path,project,segment):
     if os.environ.get('VIDEO_FLOW_ENABLE_AUTOMATION')=='1' and os.environ.get('VIDEO_FLOW_SIMULATION')!='1':
@@ -70,6 +90,11 @@ print(json.dumps(approved_asset(root,read(root/'project.json'),aid),ensure_ascii
 
 
 def _register(db,payload):
+    if payload.get('frame_patch_id'):
+        db.execute("""UPDATE assets SET state='historical' WHERE segment_id=? AND shot_id=?
+            AND kind='image' AND script_id=? AND path=? AND state IN ('candidate','selected')
+            AND id!=?""",(payload['segment_id'],payload['shot_id'],payload['script_id'],
+                           payload['previous_asset_path'],payload['asset_record_id']))
     db.execute("""INSERT OR IGNORE INTO assets(id,segment_id,shot_id,kind,path,script_id,segment_version,state,review,created,issues)
                   VALUES(?,?,?,'image',?,?,?,'candidate','uninspected',datetime('now'),'')""",
                (payload['asset_record_id'],payload['segment_id'],payload['shot_id'],payload['asset_path'],payload['script_id'],payload['version']))
@@ -98,7 +123,7 @@ def select_candidate(store,project_id,segment_id,shot_id,version,script_id,engin
                 if saved.get('fingerprint')!=fingerprint:raise Conflict('请求 ID 已用于其他首帧选择')
                 if old['state']=='completed':return {'id':eid,'state':'completed','candidate_id':candidate_id}
                 raise Conflict('首帧选择结果待核对')
-            project,segment,_,actual=_context(db,path,segment_id,shot_id,version,script_id)
+            project,segment,_,actual=_context(db,path,segment_id,shot_id,version,script_id,engine_asset_id=engine_asset_id,editing=True)
             require_automatic_inputs(db,path,project,segment)
             if actual!=root or store.pending_storyboard_write(db):raise Conflict('引擎输入变化或写入待核对')
             if file.is_symlink():raise Conflict('美术资产文件不能是符号链接')
@@ -131,9 +156,10 @@ def select_candidate(store,project_id,segment_id,shot_id,version,script_id,engin
             candidate['status']='approved';candidate['review']=note.strip();item['selected']=candidate_id
             after=(json.dumps(library,ensure_ascii=False,indent=2)+'\n').encode()
             payload={**request,'fingerprint':fingerprint,'before_sha256':expected,'after_sha256':digest(after),'asset_sha256':candidate['sha256']}
+            if segment['stage']=='视频':payload['frame_patch_id']=segment['frame_patch']['id']
             store.event(db,'art_frame_select',payload,'pending',eid);store.touch(db)
         with store.connect(path,True) as db:
-            project,segment,_,_=_context(db,path,segment_id,shot_id,version,script_id)
+            project,segment,_,_=_context(db,path,segment_id,shot_id,version,script_id,engine_asset_id=engine_asset_id,editing=True)
             require_automatic_inputs(db,path,project,segment)
             if file.is_symlink() or digest(file.read_bytes())!=expected or digest(image.read_bytes())!=payload['asset_sha256']:
                 raise Conflict('选择前美术资产或图片已变化')
@@ -162,7 +188,7 @@ def recover_selections(store, projects=None):
                         if file.is_symlink():raise ValueError('invalid path')
                         actual=digest(file.read_bytes())
                         if actual==payload['after_sha256']:
-                            p,segment,_,actual_root=_context(db,path,payload['segment_id'],payload['shot_id'],payload['version'],payload['script_id'])
+                            p,segment,_,actual_root=_context(db,path,payload['segment_id'],payload['shot_id'],payload['version'],payload['script_id'],engine_asset_id=payload['engine_asset_id'],editing=True)
                             require_automatic_inputs(db,path,p,segment)
                             candidate=_approved(root,payload['engine_asset_id'])
                             from .art_plan import _plan,validate as validate_plan,validate_frame_refs
@@ -204,7 +230,7 @@ def bind(store,project_id,segment_id,shot_id,version,script_id,engine_asset_id,e
                 if payload['fingerprint']!=fingerprint:raise Conflict('请求 ID 已用于不同的首帧绑定')
                 if event['state']=='completed':return {'id':eid,'asset_id':payload['asset_record_id'],'state':'completed'}
                 raise Conflict('首帧绑定结果待核对')
-            project,segment,shot,actual_root=_context(db,path,segment_id,shot_id,version,script_id)
+            project,segment,shot,actual_root=_context(db,path,segment_id,shot_id,version,script_id,engine_asset_id=engine_asset_id,editing=True)
             require_automatic_inputs(db,path,project,segment)
             if actual_root!=root:raise Conflict('引擎目录已变化')
             if store.pending_storyboard_write(db):raise Conflict('已有写入结果待核对')
@@ -225,6 +251,11 @@ def bind(store,project_id,segment_id,shot_id,version,script_id,engine_asset_id,e
             kinds={x['id']:x['kind'] for x in library['items']}
             item=matches[0];previous={k:item.get(k) for k in ('first_frame','frame_history','art_refs','selected_take')}
             asset_path=str(image.relative_to(path.resolve()))
+            if segment['stage']=='视频':
+                patch=segment['frame_patch']
+                _check_selection(db,patch,plan_id,candidate)
+                previous_path=str((root/item['first_frame']).resolve().relative_to(path.resolve()))
+                if previous_path==asset_path:raise Conflict('定向修复不能重新绑定原图')
             existing=db.execute("""SELECT id FROM assets WHERE segment_id=? AND shot_id=? AND kind='image' AND path=?
                 AND script_id=? AND segment_version=? AND state IN ('candidate','selected') ORDER BY rowid DESC LIMIT 1""",
                 (segment_id,shot_id,asset_path,script_id,version)).fetchone()
@@ -237,15 +268,18 @@ def bind(store,project_id,segment_id,shot_id,version,script_id,engine_asset_id,e
             if item.get('first_frame') and item['first_frame']!=candidate['file']:
                 item.setdefault('frame_history',[]).append(item['first_frame'])
             item['first_frame']=candidate['file']
-            item['art_refs']=list(dict.fromkeys([aid for aid in item.get('art_refs',[]) if kinds.get(aid)!='frame']+[engine_asset_id]))
-            item['selected_take']=None
+            if segment['stage']!='视频':
+                item['art_refs']=list(dict.fromkeys([aid for aid in item.get('art_refs',[]) if kinds.get(aid)!='frame']+[engine_asset_id]))
+                item['selected_take']=None
             after=(json.dumps(data,ensure_ascii=False,indent=2)+'\n').encode()
             payload={**request,'fingerprint':fingerprint,'before_sha256':expected,'after_sha256':digest(after),
                      'asset_record_id':uid('a'),'asset_path':asset_path,
                      'asset_sha256':candidate['sha256'],'candidate_id':candidate['id'],'before':previous}
+            if segment['stage']=='视频':
+                payload.update(frame_patch_id=patch['id'],previous_asset_path=previous_path)
             store.event(db,'art_bind',payload,'pending',eid);store.touch(db)
         with store.connect(path,True) as db:
-            project,segment,_,_=_context(db,path,segment_id,shot_id,version,script_id)
+            project,segment,_,_=_context(db,path,segment_id,shot_id,version,script_id,engine_asset_id=engine_asset_id,editing=True)
             require_automatic_inputs(db,path,project,segment)
             from .art_plan import validate as validate_plan
             validate_plan(db,plan_id,segment_id,shot_id,version,script_id,engine_asset_id,candidate)
@@ -253,6 +287,6 @@ def bind(store,project_id,segment_id,shot_id,version,script_id,engine_asset_id,e
                 raise Conflict('绑定前分镜或首帧已变化')
             write_atomic(file,after.decode('utf-8'));_register(db,payload)
             db.execute("UPDATE events SET state='completed',updated=datetime('now') WHERE id=? AND state='pending'",(eid,))
-            store.invalidate_passed_review(db,segment,'已绑定新首帧，需要重新审查')
+            store.invalidate_passed_review(db,segment,'已绑定新首帧，需要重新审查',frame_shot_id=shot_id)
             store.invalidate_previews(db);store.touch(db)
     return {'id':eid,'asset_id':payload['asset_record_id'],'state':'completed'}

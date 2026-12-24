@@ -233,6 +233,7 @@ class VisualObservationTests(unittest.TestCase):
         from video_flow.server import Handler
         handler=Handler.__new__(Handler)
         handler.command='POST';handler.path='/api/projects/p123/segments/segment-1/visual-observation'
+        handler.headers={}
         handler.server=SimpleNamespace(store=object())
         handler.check_origin=lambda:None
         handler.body=lambda:{'shot_id':'shot-1','version':2,'script_id':'script-1','request_key':'r1'}
@@ -245,6 +246,7 @@ class VisualObservationTests(unittest.TestCase):
     def test_service_routes_reference_candidate_observation(self):
         from video_flow.server import Handler
         handler=Handler.__new__(Handler);handler.command='POST';handler.path='/api/projects/p123/visual-reference'
+        handler.headers={}
         handler.server=SimpleNamespace(store=object());handler.check_origin=lambda:None
         handler.body=lambda:{'script_id':'s1','engine_asset_id':'C001','candidate_id':'c1','plan_id':'p1','request_key':'r1'}
         handler.reply=lambda status,body:(status,body)

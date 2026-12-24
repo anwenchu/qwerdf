@@ -8,7 +8,6 @@ from contextlib import ExitStack
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from decimal import Decimal
 import json
 import os
 import subprocess
@@ -39,7 +38,6 @@ class SingleRunProductionTests(unittest.TestCase):
         stack.enter_context(patch.dict(os.environ,env,clear=True))
         for module in ('settings','worker'):
             stack.enter_context(patch('video_flow.'+module+'.ROOT',sandbox))
-        stack.enter_context(patch('video_flow.pricing.fetch_official',side_effect=AssertionError('offline only')))
         self.ffmpeg=str(ENGINE/'.venv/bin/ffmpeg')
         self.requests=[]
         video=sandbox/'synthetic-video.mp4'
@@ -100,11 +98,12 @@ class SingleRunProductionTests(unittest.TestCase):
                 owner.path=scene.path
                 scene.store=owner.s=single_run.ScopedStore(scene.path.parent,scene.pid)
                 owner.stack.enter_context(owned_service(scene.store,only_project=scene.pid))
-                single_run.configure(scene.store,scene.pid,'1')
+                single_run.configure(scene.store,scene.pid)
                 with scene.store.connect(scene.path) as db:
                     owner.run_id=single_run.policy(db)['run_id']
                 owner.begin(scene.store.claim_event(scene.pid,'confirm'))
-                return mapping
+                # Configuring and claiming the run advance the project version, not the script.
+                return dict(mapping,project_version=scene.store.get(scene.pid)['version'])
         scene=Scene('test_unnumbered_dialogue_reaches_real_ten_second_engine_checks')
         scene.setUp()
         self.stack.callback(scene.doCleanups)
@@ -215,8 +214,9 @@ class SingleRunProductionTests(unittest.TestCase):
         self.assertTrue(body['image']['url'].startswith('data:image/png;base64,'))
         self.assertTrue(body['generate_audio'])
         self.assertEqual(len(self.s.events(self.pid,'single_run_reservation')),1)
-        self.assertLessEqual(Decimal(current['cost']),Decimal('1'))
-        self.assertGreater(Decimal(current['cost']),0)
+        reservation=json.loads(self.s.events(self.pid,'single_run_reservation')[0]['payload'])
+        self.assertEqual(reservation['spec'],dict(model=body['model'],resolution='480p',duration=10,image_count=1))
+        self.assertNotIn('pricing',reservation)
         with self.assertRaises(Conflict):executor.submit(self.s,self.pid,job)
         executor.poll(self.s,self.pid,job)
         self.assertEqual(self.job_state(job)['state'],'completed',self.job_state(job)['detail'])
@@ -241,3 +241,53 @@ class SingleRunProductionTests(unittest.TestCase):
         self.assertEqual(state['single_run']['terminal']['outcome'],'completed')
         self.assertEqual(state['segments'][0]['stage'],'剪辑')
         self.assertIsNone(worker.claim_next_continuation(self.s,self.pid))
+
+
+class SingleRunSpecTests(unittest.TestCase):
+    def setUp(self):
+        from test_store import to_video
+        from video_flow.store import Store
+        sandbox=tempfile.TemporaryDirectory()
+        self.addCleanup(sandbox.cleanup)
+        s=self.store=Store(sandbox.name)
+        p=s.create('单次规格',5,'9:16',model='doubao-seedance-2-0-260128',resolution='720p')
+        self.pid=pid=p['id']
+        production=Path(p['path'])/'production'
+        production.mkdir()
+        (production/'shots.json').write_text(json.dumps({'shots':[dict(id='S001',seconds=5)]}))
+        script=s.save_draft(pid,'剧本')
+        s.confirm_script(pid,script,'confirm')
+        seg=s.add_segment(pid,dict(position=1,title='段',start=0,end=5))
+        shot=s.add_shot(pid,seg,dict(position=1,title='镜',engine_id='S001'))
+        to_video(s,pid,seg)
+        single_run.configure(s,pid)
+        self.request=dict(kind='video',segment_id=seg,shot_id=shot,request_key='one')
+        self.job=s.start_job(pid,self.request)
+        self.spec=dict(model=p['video_model'],resolution='720p',duration=5,image_count=1)
+
+    def test_invalid_spec_does_not_consume_one_use_gate(self):
+        s,p=self.store,self.pid
+        with self.assertRaisesRegex(Conflict,'授权规格'):
+            s.set_video_settings(p,'grok-imagine-video-1.5-lite','720p')
+        for spec in (None,dict(self.spec,image_count=2),dict(self.spec,model='grok-imagine-video-1.5-lite'),
+                     dict(self.spec,duration=4),dict(self.spec,resolution='480p')):
+            with self.subTest(spec=spec),self.assertRaises(Conflict):
+                s.begin_video_submission(p,self.job,require_storyboard=False,single_run_spec=spec)
+        self.assertFalse(s.events(p,'single_run_reservation'))
+        self.assertFalse(s.events(p,'video_authorization_gate'))
+        self.assertEqual(s.job_status(p,self.job)['state'],'queued')
+
+    def test_rejection_and_restart_cannot_restore_used_slot(self):
+        s,p=self.store,self.pid
+        s.begin_video_submission(p,self.job,require_storyboard=False,single_run_spec=self.spec)
+        policy=json.loads(s.events(p,'single_run_policy')[0]['payload'])
+        self.assertNotIn('limit',policy)
+        reservation=json.loads(s.events(p,'single_run_reservation')[0]['payload'])
+        self.assertEqual(reservation,dict(spec=self.spec,job_id=self.job,run_id=policy['run_id']))
+        s.video_receipt(p,self.job,'failed',detail='本地预审失败')
+        s.recover_after_restart()
+        single_run.configure(s,p)
+        with self.assertRaisesRegex(Conflict,'单次执行'):
+            s.start_job(p,dict(self.request,request_key='again'))
+        self.assertEqual(len(s.events(p,'single_run_reservation')),1)
+        self.assertEqual(len(s.events(p,'video_submitting')),1)

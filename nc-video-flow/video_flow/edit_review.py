@@ -26,6 +26,10 @@ def queue(store,db,project,job,asset,manifest):
             or db.execute("SELECT 1 FROM segments WHERE stage NOT IN ('剪辑','完成')").fetchone()
             or not db.execute("SELECT 1 FROM segments WHERE stage='剪辑'").fetchone()):
         return
+    # The editor already handled the source edit in the rough-cut task.
+    # A new native recut should publish without scheduling another viewing job.
+    if mode=='source_decisions' and manifest.get('cut_version')==2 and not manifest.get('film_review'):
+        return
     if mode=='rough' and not store.is_provisional_edit(job):return
     if mode=='rough' and not db.execute("""SELECT 1 FROM events WHERE kind='local_continuation'
             AND state='claimed' AND id=? AND json_extract(payload,'$.action')='assembly_preview'""",
@@ -163,13 +167,17 @@ def _beat_frames(clip,shot,fps):
             yield min(n-1,round(hi+.2*fps))
 
 
-def story_instants(clips,fps,shots=None):
+def story_instants(clips,fps,shots=None,*,callbacks=None):
     """Choose output frames, prioritising seams, opening, payoff and acting over extra context."""
     groups=instants(clips,fps)
     total=sum(c['frame_count'] for c in clips)
     points={0,total-1}
+    guards=set()
     for group in groups:
         points.update(group[2:4])
+        if len(clips)>1:
+            # A flash at the seam may only last one frame. Stay in its own clip.
+            guards.update((max(group[0],group[2]-1),min(group[-1],group[3]+1)))
     beats=set()
     story=set()
     # Use a view just inside each outer edge. Frame zero is often the
@@ -193,7 +201,15 @@ def story_instants(clips,fps,shots=None):
                 frames=(round((a-.2)*fps),int((a+b)*fps/2),math.ceil(b*fps-1e-8)-1,round((b+.2)*fps))
                 story.update(offset+max(0,min(n-1,i)) for i in frames)
         offset+=n
-    for pool in (story,beats,interiors,{i for g in groups for i in g}):
+    # Keep the two moments together. Reserve seams and the main arc first.
+    paired=set()
+    for pair in callbacks or ():
+        if pair and pair['setup']['window'] and pair['payoff']['window']:
+            frames={min(total-1,int(sum(pair[role]['window'])*fps/2))
+                    for role in ('setup','payoff')}
+            if len(points | story | paired | frames)<=48:
+                paired.update(frames)
+    for pool in (story,paired,beats,guards,interiors,{i for g in groups for i in g}):
         remaining=48-len(points)
         if not remaining:break
         candidates=sorted(pool-points)
@@ -225,7 +241,8 @@ def attach(project,details,task):
     fps=manifest['fps']
     clips=manifest['clips']
     shots=_current_shots(project,clips)
-    points=story_instants(clips,fps,shots)
+    callbacks=film_timeline.callback_windows(manifest.get('callback_plan',[]),clips,fps,shots)
+    points=story_instants(clips,fps,shots,callbacks=callbacks)
     ffmpeg=ENGINE/'.venv/bin/ffmpeg'
     folder=Path(tempfile.mkdtemp(prefix='flow-attached-observation-'))
     try:
@@ -244,7 +261,9 @@ def attach(project,details,task):
         task.requires_review_images=True
         task.prompt+='附图逐行从左到右，成片时间（秒）为 '+str([round(v/fps,3) for v in points])+'。最后不足六格留黑。先核开场、接切、动作落点、听者反应与收尾。排演与选剪时间仅辅助定位，抽样不能证明连续动作、实听或口型。长片仅选部分切点，画面未覆盖的内容保留待核。'
         return dict(times=[round(v/fps,3) for v in points],duration=sum(c['frame_count'] for c in clips)/fps,
-                    clips=clips,fps=fps,shots=shots,movie=movie)
+                    clips=clips,fps=fps,shots=shots,movie=movie,callbacks=callbacks,
+                    score_status=manifest.get('score_status'),
+                    music_plan=manifest.get('music_plan'),bridge_plan=manifest.get('bridge_plan'))
     except BaseException:
         cleanup(folder)
         raise

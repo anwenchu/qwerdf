@@ -4,9 +4,58 @@ import logging
 import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from .store import Conflict, now
+from .store import Conflict, VideoSettingsPending, now
 from .run_control import finish_single
 from .segment_control import SegmentPaused, paused, require_active
+
+
+def capacity(db, project):
+    """Remote slots outlive a short local claim. Unknown submissions may still be running."""
+    used = db.execute("""SELECT count(*) FROM jobs WHERE kind IN ('video','video_retake')
+        AND state IN ('submitting','submitted','running','unknown')""").fetchone()[0]
+    return max(0, project['segment_concurrency'] - used)
+
+
+def require_capacity(db, project):
+    """Recheck under the submission write transaction if the limit changed after claim."""
+    if not capacity(db, project):
+        raise VideoSettingsPending('已达项目视频并发上限，保留排队任务')
+
+
+def _dependencies(db, path, project):
+    """Only wait silently for an actual predecessor in progress, never for a broken chain."""
+    from .action_match import dependencies
+    from .engine import project_engine_dir
+    try:
+        links = dependencies(project_engine_dir(dict(project,path=path)))
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, RuntimeError):
+        # A malformed plan still reaches the mandatory preflight and its repair handoff.
+        return set(), set()
+    if not links:
+        return set(), set()
+    shots = db.execute("""SELECT h.id,h.engine_id,
+        EXISTS(SELECT 1 FROM jobs j LEFT JOIN events e ON e.id='video-dispatch-'||j.id
+            WHERE j.shot_id=h.id AND j.kind IN ('video','video_retake') AND
+            (j.state IN ('submitting','submitted','running') OR
+             (j.state='queued' AND e.state IN ('pending','claimed')))) AS progressing,
+        EXISTS(SELECT 1 FROM assets a WHERE a.shot_id=h.id AND a.kind='video'
+            AND a.state IN ('candidate','selected') AND a.script_id=s.script_id
+            AND coalesce(a.effective_version,a.segment_version)=s.version) AS available
+        FROM shots h JOIN segments s ON s.id=h.segment_id ORDER BY s.position,h.position,h.id""").fetchall()
+    waiting, missing = set(), set()
+    for index, shot in enumerate(shots):
+        edge = links.get(shot['engine_id'])
+        if not edge:
+            continue
+        # Only a real adjacent, forward edge may wait. Malformed / cyclic links
+        # must surface as diagnostics instead of making two queue items wait forever.
+        if not index or edge.get('from') != shots[index-1]['engine_id']:
+            missing.add(shot['id'])
+        elif shots[index-1]['progressing']:
+            waiting.add(shot['id'])
+        elif not shots[index-1]['available']:
+            missing.add(shot['id'])
+    return waiting, missing
 
 
 def _isolate_corrupt(store,db,project_id,event_id):
@@ -81,12 +130,23 @@ def _reject_unconfirmed(store,db,project_id,job):
 
 def claim(store,project_id):
     path=store.path_for(project_id)
+    from .settings import pending_video
+    from .synchronize import sync_video
+    with store.connect(path) as db:
+        pending = pending_video(db)
+    if pending and not sync_video(store,project_id):
+        return None
     with store.connect(path,True) as db:
-        if not store.owns_run(db):return None
+        if not store.owns_run(db) or pending_video(db):return None
         project=db.execute('SELECT * FROM project').fetchone()
         if project['paused'] or project['legacy'] or project['state']=='讨论':return None
+        # The engine's one-use payment permit has a single local writer. Once
+        # submitted, generation and polling continue independently of this claim.
         if db.execute("SELECT 1 FROM events WHERE kind='video_dispatch' AND state='claimed' LIMIT 1").fetchone():return None
         rows=db.execute("SELECT id,payload FROM events WHERE kind='video_dispatch' AND state='pending' ORDER BY rowid").fetchall()
+        if not rows or not capacity(db,project):return None
+        waiting, missing = _dependencies(db, path, project)
+        selected = None
         from .chapters import prioritize_dispatch
         for row in prioritize_dispatch(db,rows):
             try:
@@ -101,9 +161,21 @@ def claim(store,project_id):
                 continue
             if paused(db,job['segment_id']):continue
             if _reject_unconfirmed(store,db,project_id,job):continue
-            db.execute("UPDATE events SET state='claimed',updated=? WHERE id=?",(now(),row['id']));store.touch(db)
-            return {'event_id':row['id'],'job_id':job_id}
-        return None
+            if job['kind']=='video' and job['shot_id'] in waiting:
+                continue
+            work = {'event_id':row['id'],'job_id':job_id}
+            if job['kind']=='video' and job['shot_id'] in missing:
+                # Check a stalled dependency for repair only after all ready
+                # shots. Never drop its explicit submit request without a reason.
+                if selected is None:
+                    selected = dict(work, check_match=True)
+                continue
+            selected = work
+            break
+        if selected:
+            db.execute("UPDATE events SET state='claimed',updated=? WHERE id=?",(now(),selected['event_id']))
+            store.touch(db)
+        return selected
 
 
 def finish(store,project_id,event_id,job_id):
@@ -129,12 +201,7 @@ def finish(store,project_id,event_id,job_id):
         if state=='failed' and job:
             project=db.execute('SELECT * FROM project').fetchone();base='video-dispatch-repair-'+job_id
             segment=db.execute('SELECT script_id,version FROM segments WHERE id=?',(job['segment_id'],)).fetchone()
-            budget_wait=job['kind']=='video_retake' and db.execute("""SELECT 1 FROM events WHERE kind='budget_waiting' AND state='pending'
-                AND json_extract(payload,'$.shot_id')=? AND json_extract(payload,'$.segment_version')=?
-                AND json_extract(payload,'$.segment_script_id')=? LIMIT 1""",
-                (job['shot_id'],job['segment_version'],job['script_id'])).fetchone()
             if (not project['legacy'] and project['state']!='讨论' and project['script_id'] and segment
-                    and not budget_wait
                     and (segment['script_id'],segment['version'])==(job['script_id'],job['segment_version'])):
                 for attempt,diagnostic in enumerate((base,base+'-2'),1):
                     previous=db.execute('SELECT state FROM events WHERE id=?',(diagnostic,)).fetchone()
@@ -190,9 +257,24 @@ def _run(store,project_id,work):
     if os.environ.get('VIDEO_FLOW_ENABLE_AUTOMATION')!='1' or os.environ.get('VIDEO_FLOW_SIMULATION')=='1':
         _defer(store,project_id,work['event_id'])
         return
-    try:submit(store,project_id,work['job_id'])
-    except SegmentPaused:
-        # A pause raced the claim. No submission has begun.
+    match_problem = ''
+    try:
+        if work.get('check_match'):
+            from .action_match import check
+            path = store.path_for(project_id)
+            with store.connect(path) as db:
+                db.execute('BEGIN')
+                project = db.execute('SELECT * FROM project').fetchone()
+                job = db.execute('SELECT segment_id,shot_id FROM jobs WHERE id=?', (work['job_id'],)).fetchone()
+                require_active(db,job['segment_id'])
+                try:
+                    check(db,path,project,job['shot_id'],job_id=work['job_id'])
+                except Conflict as exc:
+                    match_problem = str(exc)
+                    raise
+        submit(store,project_id,work['job_id'])
+    except (SegmentPaused, VideoSettingsPending):
+        # A pause or settings write raced the claim. No submission has begun.
         _defer(store,project_id,work['event_id'])
         return
     except Exception:
@@ -205,7 +287,8 @@ def _run(store,project_id,work):
                 _defer(store,project_id,work['event_id']);return
             try:known=json.loads(job.get('detail') or '{}').get('blocked_reason') if job else None
             except (ValueError,TypeError,AttributeError):known=None
-            if not known:store.note_queued_video_block(project_id,work['job_id'],'提交前检查未完成，请核对项目和任务状态')
+            if match_problem or not known:
+                store.note_queued_video_block(project_id,work['job_id'],match_problem or '提交前检查未完成，请核对项目和任务状态')
         except (OSError,ValueError,sqlite3.Error):pass
     finish(store,project_id,work['event_id'],work['job_id'])
 

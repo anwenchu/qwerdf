@@ -28,7 +28,7 @@ def list_candidates(db,project,scope='frame'):
         except (ValueError,TypeError):continue
     results=[]
     for item in library['items']:
-        if not isinstance(item,dict) or (item.get('kind')!='frame' if scope=='frame' else item.get('kind') not in ('character','location','prop')):continue
+        if not isinstance(item,dict) or (item.get('kind')!='frame' if scope=='frame' else item.get('kind') not in ('character','portrait','location','prop')):continue
         for candidate in item.get('candidates',[]) if isinstance(item.get('candidates'),list) else []:
             if not isinstance(candidate,dict):continue
             plan_id=candidate.get('flow_plan_id')
@@ -51,6 +51,8 @@ def list_candidates(db,project,scope='frame'):
             results.append({'plan_id':plan_id,'candidate_id':cid,'engine_asset_id':item['id'],
                 'segment_id':plan.get('segment_id'),'shot_id':plan.get('shot_id'),
                 'version':plan.get('version'),'script_id':plan.get('script_id'),
+                **({'frame_patch_id':plan['frame_patch_id'],'frame_patch_round':plan['plan'].get('frame_patch_round',1)}
+                   if plan.get('frame_patch_id') else {}),
                 'status':candidate['status'],'sha256':sha,'file_present':present,'kind':item['kind']})
     signature=hashlib.sha256((signature+json.dumps([(x['plan_id'],x['candidate_id'],x['file_present']) for x in results],ensure_ascii=False)).encode()).hexdigest()
     return results,signature

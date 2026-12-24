@@ -46,10 +46,11 @@ def apply(store,project_id,script_id,expected,items,note,request_key):
     for item in items:
         if not isinstance(item,dict) or set(item)-FIELDS or not {'id','kind','prompt','references'}<=set(item):raise ValueError('美术定义字段无效，不能写入候选或选择结果')
         if not isinstance(item['id'],str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',item['id']):raise ValueError('美术资产编号无效')
-        if item['kind'] not in ('character','location','prop','frame'):raise ValueError('美术资产类型无效')
+        if item['kind'] not in ('character','portrait','location','prop','frame'):raise ValueError('美术资产类型无效')
         if not isinstance(item['prompt'],str) or not item['prompt'].strip():raise ValueError('美术提示词不能为空')
         if 'description' in item and not isinstance(item['description'],str):raise ValueError('美术描述无效')
-        if 'ratio' in item and item['ratio'] not in ('9:16','16:9','1:1'):raise ValueError('美术画幅无效')
+        ratios = ('9:16','16:9','1:1','2:3') if item['kind'] in ('character','portrait') else ('9:16','16:9','1:1')
+        if 'ratio' in item and item['ratio'] not in ratios:raise ValueError('美术画幅无效')
         refs=item['references']
         if not isinstance(refs,list) or any(not isinstance(r,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',r) for r in refs) or len(set(refs))!=len(refs):raise ValueError('参考资产列表无效')
     if len({i['id'] for i in items})!=len(items):raise ValueError('美术资产编号重复')
@@ -76,6 +77,8 @@ def apply(store,project_id,script_id,expected,items,note,request_key):
             if not isinstance(existing_items,list) or any(not isinstance(i,dict) or not isinstance(i.get('id'),str) for i in existing_items):raise Conflict('现有美术资产格式无效')
             by_id={i['id']:i for i in existing_items}
             if len(by_id)!=len(existing_items):raise Conflict('现有美术资产编号重复')
+            from .scene_direction import resolve_frames
+            items = resolve_frames(root, items)
             changed=[];before={}
             for item in items:
                 old=by_id.get(item['id'])

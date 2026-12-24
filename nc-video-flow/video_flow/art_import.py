@@ -113,7 +113,7 @@ def create(store,project_id,scope,script_id,asset_id,plan_id,source_path,expecte
     from .creative_write import source
     def context(db):
         if scope=='frame':
-            p,segment,_,actual=_context(db,path,segment_id,shot_id,version,script_id)
+            p,segment,_,actual=_context(db,path,segment_id,shot_id,version,script_id,engine_asset_id=asset_id,editing=True)
             require_automatic_inputs(db,path,p,segment)
         else:actual,_,_,_=source(db,path,script_id)
         if actual!=root:raise Conflict('引擎目录已变化')
@@ -123,6 +123,9 @@ def create(store,project_id,scope,script_id,asset_id,plan_id,source_path,expecte
             if old:
                 saved=json.loads(old['payload'])
                 if saved.get('fingerprint')!=fingerprint:raise Conflict('请求 ID 已用于其他图片导入')
+                if saved.get('frame_patch_id') and db.execute("""SELECT 1 FROM events WHERE kind='frame_patch'
+                        AND id=? AND state='iterated'""",(saved['frame_patch_id'],)).fetchone():
+                    raise Conflict('旧轮次候选仅供对照，不能作为本轮导入结果')
                 if old['state']=='completed':return {'id':eid,'state':'completed','candidate_id':candidate_id}
                 raise Conflict('图片导入结果待核对，不能重复导入')
             context(db)
@@ -135,14 +138,14 @@ def create(store,project_id,scope,script_id,asset_id,plan_id,source_path,expecte
             if hashlib.sha256(raw).hexdigest()!=expected:raise Conflict('美术资产文件已变化，请重新读取')
             library=json.loads(raw);items=[x for x in library['items'] if x.get('id')==asset_id]
             if (len(items)!=1 or (items[0].get('kind')=='frame')!=(scope=='frame') or
-                items[0].get('kind') not in ('frame','character','location','prop')):raise Conflict('美术资产范围不匹配')
+                items[0].get('kind') not in ('frame','character','portrait','location','prop')):raise Conflict('美术资产范围不匹配')
             item=items[0];current=_plan(root,asset_id,scope)
             candidate={'id':candidate_id,'fingerprint':current['fingerprint'],'status':'downloaded','source':'import',
                        'plan_fingerprint':current['fingerprint'],'flow_plan_id':plan_id,'file':str(target.relative_to(root)),
                        'sha256':snapshot['sha256']}
             if scope=='frame':
                 from .art_plan import validate_frame_refs
-                plan=validate_frame(db,plan_id,segment_id,shot_id,version,script_id,asset_id,candidate)
+                plan=validate_frame(db,plan_id,segment_id,shot_id,version,script_id,asset_id,candidate,importing=True)
                 validate_frame_refs(db,plan,current)
             else:
                 validate_references(db,script_id,current.get('references',[]))
@@ -154,13 +157,17 @@ def create(store,project_id,scope,script_id,asset_id,plan_id,source_path,expecte
             after=(json.dumps(library,ensure_ascii=False,indent=2)+'\n').encode()
             payload={'fingerprint':fingerprint,'request':request,'candidate':candidate,'before_sha256':expected,
                      'after_sha256':hashlib.sha256(after).hexdigest()}
+            if scope=='frame' and plan.get('frame_patch_id'):payload['frame_patch_id']=plan['frame_patch_id']
             store.event(db,'art_import',payload,'pending',eid);store.touch(db)
         with store.connect(path,True) as db:
             context(db)
             if file.is_symlink() or hashlib.sha256(file.read_bytes()).hexdigest()!=expected or target.exists() or target.is_symlink():
                 raise Conflict('导入前美术资产或目标文件已变化')
             latest=_plan(root,asset_id,scope)
-            if scope=='frame':validate_frame_refs(db,plan,latest)
+            if scope=='frame':
+                if plan.get('frame_patch_id'):
+                    validate_frame(db,plan_id,segment_id,shot_id,version,script_id,asset_id,candidate,importing=True)
+                validate_frame_refs(db,plan,latest)
             if latest['fingerprint']!=current['fingerprint']:raise Conflict('导入前计划已变化')
             fd,tmp=tempfile.mkstemp(prefix='.flow-image-',dir=folder)
             try:
@@ -183,9 +190,9 @@ def recover(store, projects=None):
     from .creative_write import source
     def validate(db,path,root,request,candidate):
         if request['scope']=='frame':
-            p,segment,_,actual_root=_context(db,path,request['segment_id'],request['shot_id'],request['version'],request['script_id'])
+            p,segment,_,actual_root=_context(db,path,request['segment_id'],request['shot_id'],request['version'],request['script_id'],engine_asset_id=request['asset_id'],editing=True)
             require_automatic_inputs(db,path,p,segment)
-            plan=validate_frame(db,request['plan_id'],request['segment_id'],request['shot_id'],request['version'],request['script_id'],request['asset_id'],candidate)
+            plan=validate_frame(db,request['plan_id'],request['segment_id'],request['shot_id'],request['version'],request['script_id'],request['asset_id'],candidate,importing=True)
         elif request['scope']=='reference':
             actual_root,_,_,_=source(db,path,request['script_id'])
             validate_reference(db,request['plan_id'],request['script_id'],request['asset_id'],candidate)

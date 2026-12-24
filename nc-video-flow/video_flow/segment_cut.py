@@ -9,6 +9,7 @@ from . import delivery, engine
 from .av_media import read_json, sha
 from .preview_runner import output_path
 from .store import Conflict, uid
+from .take_choice import prefer_matching
 
 
 def _sources(db, project, root):
@@ -46,21 +47,36 @@ def _sources(db, project, root):
     return shots, choices
 
 
-def _clips(segment, refs, board, choices):
-    clips = []
-    for ref in refs:
-        name = ref['engine_id']
-        shot = board.get(name)
-        if not shot:
-            raise ValueError(f'{name or ref["title"]} 缺少分镜')
-        matching = [(a,t) for a,t in choices.get(ref['id'], ()) if a['segment_id'] == segment['id']
-                    and t['shot_id']==name and shot.get('selected_take') in (None, '', t['id'])]
-        selected = [(a,t) for a,t in matching if a['state']=='selected']
-        if len(selected or matching) != 1:
-            raise ValueError(f'{name} 缺少唯一可核验的当前原片')
-        asset, take = (selected or matching)[0]
-        clips.append(dict(shot=name, take=take['id'], source_sha256=take['sha256']))
-    return clips
+def _resolve_shots(db, project):
+    """Use one resolution for the gallery, the preview and the local cut, even mid-shoot."""
+    pinned = {a['shot_id']:a['id'] for a in project['assets']
+              if a['kind']=='video' and a['state']=='selected' and a.get('current')}
+    for shot in project['shots']:
+        if shot['id'] in pinned:
+            shot['chosen_asset'] = pinned[shot['id']]
+    if not any(a['kind']=='video' and a.get('usable') for a in project['assets']):
+        return {}
+    board, choices = _sources(db,project,engine.project_engine_dir(project))
+    resolved = {}
+    for shot in project['shots']:
+        key, name = shot['id'], shot['engine_id']
+        if name not in board:
+            continue
+        matches = [(a,t) for a,t in choices.get(key,())
+                   if t['shot_id']==name and a['segment_id']==shot['segment_id']]
+        selected = prefer_matching(matches, project, selected_id=pinned.get(key),
+                                   engine_take=board[name].get('selected_take'))
+        for asset,take in matches:
+            provider = take.get('provider')
+            if not isinstance(provider,dict):
+                provider = {}
+            asset['take_info'] = dict(id=take['id'], model=provider.get('model'),
+                resolution=provider.get('resolution'), multiple=len(matches)>1,
+                preferred=len(selected)==1 and selected[0][0]['id']==asset['id'])
+        if len(selected)==1:
+            take = selected[0][1]
+            resolved[key] = dict(shot=name, take=take['id'], source_sha256=take['sha256'])
+    return resolved
 
 
 def collect(db, project):
@@ -68,25 +84,33 @@ def collect(db, project):
     refs, sources = {}, {}
     for shot in project['shots']:
         refs.setdefault(shot['segment_id'], []).append(shot)
-    data = None
+    enabled = not project['legacy'] and not project.get('single_run')
+    try:
+        resolved = _resolve_shots(db,project) if enabled else {}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        resolved = None
     for segment in project['segments']:
         sid = segment['id']
         segment['cut_ready'] = False
-        try:
-            if project['legacy'] or project.get('single_run'):
-                raise ValueError('旧项目和单次执行不能单独剪片')
-            if not refs.get(sid):
-                raise ValueError('待登记本段分镜')
-            if segment['media']['videos'] != len(refs[sid]):
-                raise ValueError(f"本段视频 {segment['media']['videos']}/{len(refs[sid])}，请先核对缺少的原片")
-            if data is None:
-                data = _sources(db, project, engine.project_engine_dir(project))
-            sources[sid] = _clips(segment, refs[sid], *data)
-            segment.update(cut_ready=True, cut_reason='')
-        except ValueError as exc:
-            segment['cut_reason'] = str(exc) if type(exc) is ValueError else '分镜文件待核对'
-        except (OSError, KeyError, TypeError, AttributeError, RuntimeError):
-            segment['cut_reason'] = '原片与下载记录待核对'
+        shots = refs.get(sid,[])
+        count = segment['media']['videos']
+        if not enabled:
+            reason = '旧项目和单次执行不能单独剪片'
+        elif not shots:
+            reason = '待登记本段分镜'
+        elif count != len(shots):
+            reason = f'本段视频 {count}/{len(shots)}，请先核对缺少的原片'
+        elif resolved is None:
+            reason = '原片与下载记录待核对'
+        else:
+            missing = next((s for s in shots if s['id'] not in resolved),None)
+            if missing:
+                reason = f'{missing["engine_id"] or missing["title"]} 缺少唯一可核验的当前原片，请在镜头详情选片'
+            else:
+                sources[sid] = [resolved[s['id']] for s in shots]
+                segment['cut_ready'] = True
+                reason = ''
+        segment['cut_reason'] = reason
     return sources
 
 
@@ -143,7 +167,7 @@ render_selection(root,read(root/'project.json'),read(root/'shots.json'),json.loa
         raise Conflict('本地剪辑失败，请核对所选原片、剪点和音轨，未替换上次剪片')
 
 
-def _snapshot(db, path, segment_ids, version=None):
+def _board(db, path, segment_ids, version=None):
     from . import board_read
     project = dict(db.execute('SELECT * FROM project').fetchone(), path=path)
     if version is not None and project['version'] != version:
@@ -158,9 +182,14 @@ def _snapshot(db, path, segment_ids, version=None):
     project['shots'] = [dict(s) for s in db.execute('SELECT * FROM shots ORDER BY position,id') if s['segment_id'] in segment_ids]
     project['assets'] = [a for a in project['assets'] if a['segment_id'] in segment_ids]
     board_read.annotate_media(db, path, project, segments, project['assets'], project['shots'])
+    return project
+
+
+def _snapshot(db, path, segment_ids, version=None):
+    project = _board(db,path,segment_ids,version)
     groups = collect(db, project)
     ordered, clips = [], []
-    for segment in segments:
+    for segment in project['segments']:
         if not segment['cut_ready']:
             raise Conflict(f"第 {segment['position']} 段 · {segment['cut_reason']}")
         ordered.append((segment['id'],segment['position'],segment['version'],segment['script_id']))
@@ -171,7 +200,7 @@ def _snapshot(db, path, segment_ids, version=None):
 @contextmanager
 def _temporary_cut(root, key, clips):
     output = output_path(root, key)
-    files = output, output.with_suffix('.json')
+    files = [output.with_suffix(ext) for ext in ('.mp4','.json','.ass','.srt')]
     if any(f.exists() or f.is_symlink() for f in files):
         raise Conflict('剪片临时文件已存在')
     try:
@@ -213,9 +242,12 @@ def create(store, pid, segment_ids, version):
                 if (ordered, clips) != _snapshot(db, path, segment_ids):
                     raise Conflict('剪片时所选段落或素材已变化，未替换上次剪片')
                 target.parent.mkdir(exist_ok=True)
-                if target.exists() or target.with_suffix('.json').exists():
+                extensions = ('.json','.ass','.srt')
+                if any(f.exists() or f.is_symlink() for f in [target, *(target.with_suffix(ext) for ext in extensions)]):
                     raise Conflict('剪片文件已存在')
-                output.with_suffix('.json').rename(target.with_suffix('.json'))
+                for ext in extensions:
+                    if output.with_suffix(ext).is_file():
+                        output.with_suffix(ext).rename(target.with_suffix(ext))
                 output.rename(target)
                 store.event(db, 'segment_cut', result, 'completed', 'cut-'+key)
                 store.touch(db)

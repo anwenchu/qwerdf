@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .engine import engine_lock, write_atomic
 from .legacy_sync import sync, _snapshot, _fingerprint
-from .store import Conflict, now
+from .store import Conflict
 
 
 def migrate(store, project_id, evidence):
@@ -37,10 +37,10 @@ def migrate(store, project_id, evidence):
         existing = config.get('auto_flow')
         if existing and existing.get('migration_project_id') != project_id:
             raise Conflict('引擎已有自动模式配置，不能自动覆盖')
-        policy = {'version':1,'authorized':True,'retake_budget_usd':str(project['budget']),
+        policy = {'version':1,'authorized':True,
                   'same_issue_limit':2,'evidence':evidence,'migration_project_id':project_id}
-        if existing and existing != policy:
-            raise Conflict('已有迁移配置与当前预算或依据不一致')
+        if existing and {k:v for k,v in existing.items() if k!='retake_budget_usd'} != policy:
+            raise Conflict('已有迁移配置与当前依据不一致')
         marker = root / '.flow-script.json'
         marker_data = {'script_id':script['id'],'sha256':hashlib.sha256(before['script.md']).hexdigest(),
                        'migration_project_id':project_id}
@@ -71,12 +71,13 @@ def migrate(store, project_id, evidence):
                     raise Conflict('迁移期间旧项目来源发生变化')
                 write_atomic(root/'project.json',new_config)
                 write_atomic(marker,json.dumps(marker_data,ensure_ascii=False))
-                db.execute("UPDATE project SET legacy=0,state='已接入·暂停',paused=1")
+                db.execute("UPDATE project SET legacy=0,state='已接入·暂停',paused=1,video_model=?,video_resolution=?",
+                           (project['video_model'],project['video_resolution']))
                 db.execute("UPDATE segments SET issue='旧素材和原审查待核对；保留原停止标记' WHERE issue='旧项目只读接入；原有审查和未知任务需核对'")
                 db.execute("UPDATE assets SET state='needs_review' WHERE state='原有绑定'")
                 db.execute("UPDATE assets SET state='historical' WHERE state IN ('历史候选','历史选定参考','历史预览')")
                 store.event(db,'legacy_migrated',{'source_fingerprint':_fingerprint(before),
-                            'script_id':script['id'],'budget':project['budget'],
+                            'script_id':script['id'],
                             'hold_preserved':bool(json.loads(before['workflow.json']).get('hold')),
                             'unknown_tasks':sum(j['state']=='unknown' for j in project['jobs']),
                             'evidence':evidence})

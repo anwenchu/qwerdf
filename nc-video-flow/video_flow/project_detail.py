@@ -8,7 +8,12 @@ from . import board_read
 def load(store, db, path, include_progress):
     from .store import Conflict
     p = dict(db.execute('SELECT * FROM project').fetchone())
+    from .settings import apply_next_video
+    p.pop('budget', None)
+    apply_next_video(db, p)
     p['path'] = str(path)
+    from .parallel import status
+    p['parallel'] = status(db,path,p)
     p['automation_enabled'] = os.environ.get('VIDEO_FLOW_ENABLE_AUTOMATION') == '1'
     from .service_identity import single_run_status
     p['single_run'] = single_run_status(db)
@@ -53,6 +58,7 @@ def load(store, db, path, include_progress):
         payload=json.loads(row['payload']);job_id=payload.get('job_id')
         if job_id and job_id not in submission_times:submission_times[job_id]=row['created']
     for job in p['jobs']:
+        job.pop('cost', None)
         if job['kind'] in ('video','video_retake'):
             job['submission_started_at']=submission_times.get(job['id'])
     p['assets'] = [dict(x) for x in db.execute('SELECT * FROM assets ORDER BY rowid DESC')]
@@ -78,9 +84,9 @@ def load(store, db, path, include_progress):
     p['events'] = [dict(x) for x in db.execute("""SELECT * FROM events WHERE
         rowid IN (SELECT rowid FROM events WHERE kind NOT IN ('preview_launch','preview_manifest') ORDER BY rowid DESC LIMIT 40)
         OR (kind IN ('script_confirmed','script_impact_pending','script_sync_pending',
-                     'video_settings_sync_pending','budget_sync_pending','timeline_sync_pending','price_waiting',
+                     'video_settings_sync_pending','video_settings_next','timeline_sync_pending',
                      'rollback_requested','video_result','preview_failed','local_continuation',
-                     'preview_ready','coordination_required','budget_blocked')
+                     'preview_ready','coordination_required')
             AND state IN ('pending','sending','accepted','queued_local','delivery_unknown','delivery_rejected'))
         OR (state='failed' AND launch_attempts>0)
         OR (kind='local_continuation' AND state='claimed' AND EXISTS
@@ -252,6 +258,9 @@ def complete(p, path, history):
     migration, release, hold_baseline = history
     _observations(p)
     from .settings import effective
+    from .codex_models import default_model
+    p['codex_model_override'] = p.get('codex_model')
+    p['codex_model'] = p['codex_model_override'] or default_model()
     p['video_model'],p['video_resolution'] = effective(p,path)
     try:
         from .engine import project_engine_dir

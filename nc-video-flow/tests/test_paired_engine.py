@@ -36,6 +36,14 @@ class CompatibilityTests(unittest.TestCase):
             (root / 'engine_capabilities.json').write_text(json.dumps(dict(features=features, protocol=2)))
             with self.assertRaisesRegex(Conflict, '协议'):
                 compatibility.require_compatible()
+            for extra in ([], ['music_cues_v1']):
+                (root / 'engine_capabilities.json').write_text(json.dumps(dict(
+                    features=sorted(compatibility.REQUIRED)+extra, protocol=compatibility.WORKBENCH_PROTOCOL)))
+                if extra:
+                    with self.assertRaisesRegex(Conflict, 'music.py'):
+                        compatibility.require_compatible()
+                    (root / 'scripts/music.py').touch()
+                compatibility.require_compatible()
 
     def test_scoped_prompt_has_neighbours_without_unrelated_stage_instructions(self):
         segments = [dict(position=i,id='s'+str(i),version=4,stage='剪辑',script_id='x') for i in range(6)]

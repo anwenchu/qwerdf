@@ -69,7 +69,7 @@ def create_plan(store,project_id,script_id,asset_id,request_key,reuse=False,note
             if root!=actual_root:raise Conflict('引擎目录已变化')
             if store.pending_storyboard_write(db):raise Conflict('已有写入结果待核对')
             plan=_plan(root,asset_id,'reference')
-            if plan.get('kind') not in ('character','location','prop'):raise ValueError('不支持的共享参考图类型')
+            if plan.get('kind') not in ('character','portrait','location','prop'):raise ValueError('不支持的共享参考图类型')
             validate_references(db,script_id,plan.get('references',[]))
             plan['mode']='reuse' if reuse else 'generate'
             payload={**request,'request_fingerprint':fingerprint,'plan':plan}
@@ -129,7 +129,7 @@ def select_candidate(store,project_id,script_id,asset_id,plan_id,candidate_id,ex
             raw=file.read_bytes()
             if digest(raw)!=expected:raise Conflict('美术资产文件已变化，请重新读取')
             library=json.loads(raw);items=[x for x in library['items'] if x.get('id')==asset_id]
-            if len(items)!=1 or items[0].get('kind') not in ('character','location','prop'):raise Conflict('参考资产不存在或类型无效')
+            if len(items)!=1 or items[0].get('kind') not in ('character','portrait','location','prop'):raise Conflict('参考资产不存在或类型无效')
             item=items[0];candidates=[c for c in item.get('candidates',[]) if c.get('id')==candidate_id]
             if len(candidates)!=1:raise Conflict('参考图候选不存在或不唯一')
             candidate=candidates[0];plan=validate_plan(db,plan_id,script_id,asset_id,candidate)

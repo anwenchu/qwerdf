@@ -18,14 +18,15 @@ from video_flow.executor import submit, poll
 from video_flow.store import Store, Conflict
 from test_store import to_video
 from offline_video_transport import offline_engine, owned_service, isolated_authorization, current_permit_file
-from video_flow.payment import TARGET
+from video_flow.settings import provider_config
+from legacy_handoff import confirm_legacy
 
 
 class OfflineVideoTests(unittest.TestCase):
     def test_unexpected_error_after_claim_becomes_unknown_and_cannot_be_resent(self):
         from video_flow.engine import prepare
         with tempfile.TemporaryDirectory() as root:
-            s=Store(root);p=s.create('提交异常',5,'9:16',1);pid=p['id']
+            s=Store(root);p=s.create('提交异常',5,'9:16');pid=p['id']
             script=s.save_draft(pid,'测试剧本');s.confirm_script(pid,script,'confirm')
             seg=s.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
             shot=s.add_shot(pid,seg,{'position':1,'title':'镜','engine_id':'S001'})
@@ -41,7 +42,7 @@ class OfflineVideoTests(unittest.TestCase):
 
     def test_late_exception_does_not_overwrite_a_submitted_receipt(self):
         with tempfile.TemporaryDirectory() as root:
-            s=Store(root);p=s.create('回执不覆盖',5,'9:16',1);pid=p['id']
+            s=Store(root);p=s.create('回执不覆盖',5,'9:16');pid=p['id']
             script=s.save_draft(pid,'测试剧本');s.confirm_script(pid,script,'confirm')
             seg=s.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
             shot=s.add_shot(pid,seg,{'position':1,'title':'镜','engine_id':'S001'});to_video(s,pid,seg)
@@ -51,7 +52,13 @@ class OfflineVideoTests(unittest.TestCase):
             actual=next(j for j in s.get(pid)['jobs'] if j['id']==job)
             self.assertEqual(actual['state'],'submitted');self.assertEqual(actual['remote_id'],'remote')
 
-    def test_real_engine_local_provider_budget_and_duplicate_fence(self):
+    def test_real_engine_local_provider_and_duplicate_fence(self):
+        self.exercise_provider('grok-imagine-video-1.5-lite', 2)
+
+    def test_seedance_switch_before_poll(self):
+        self.exercise_provider('doubao-seedance-2-0-260128', 5)
+
+    def exercise_provider(self, model, seconds):
         sys.path.insert(0,str(ENGINE/'tests'))
         sys.path.insert(0,str(ENGINE/'skills/nc-drama/scripts'))
         import test_workflow
@@ -62,31 +69,40 @@ class OfflineVideoTests(unittest.TestCase):
         try:
             root=Path(temp.name);video=root/'sample.mp4';ffmpeg=ENGINE/'.venv/bin/ffmpeg'
             subprocess.run([str(ffmpeg),'-v','error','-f','lavfi','-i','color=c=blue:s=32x32:r=24',
-                            '-t','2','-pix_fmt','yuv420p','-y',str(video)],check=True,capture_output=True)
+                            '-t',str(seconds),'-pix_fmt','yuv420p','-y',str(video)],check=True,capture_output=True)
             counts={'post':0,'reject_next':False,'drop_next':False}
+            cfg=provider_config(model,'480p')
+            requests=[]
             class Provider(BaseHTTPRequestHandler):
                 def log_message(self,*args):pass
                 def send(self,data,kind='application/json'):
                     self.send_response(200);self.send_header('Content-Type',kind);self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
                 def do_POST(self):
                     body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-                    if body.get('model')!='grok-imagine-video-1.5-lite':raise AssertionError('unexpected model')
+                    requests.append((self.headers['X-Test-Provider'],body))
+                    if body.get('model')!=model:raise AssertionError('unexpected model')
                     counts['post']+=1
                     if counts['drop_next']:
                         counts['drop_next']=False;self.connection.shutdown(socket.SHUT_RDWR);self.connection.close();return
                     if counts['reject_next']:
                         counts['reject_next']=False;self.send_response(429);self.send_header('Content-Length','0');self.end_headers();return
-                    self.send(json.dumps({'request_id':'offline-'+str(counts['post'])}).encode())
+                    self.send(json.dumps({cfg['task_id_path']:'offline-'+str(counts['post'])}).encode())
                 def do_GET(self):
                     if self.path=='/media.mp4':return self.send(video.read_bytes(),'video/mp4')
-                    self.send(json.dumps({'status':'done','video':{'url':f'http://127.0.0.1:{self.server.server_port}/media.mp4'}}).encode())
+                    requests.append((self.headers['X-Test-Provider'],self.path))
+                    url=f'http://127.0.0.1:{self.server.server_port}/media.mp4'
+                    if cfg['kind']=='seedance':
+                        return self.send(json.dumps({'status':'succeeded','id':self.path.rsplit('/',1)[-1],
+                                                     'content':{'video_url':url}}).encode())
+                    self.send(json.dumps({'status':'done','video':{'url':url}}).encode())
             server=ThreadingHTTPServer(('127.0.0.1',0),Provider)
             thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start();port=server.server_port
-            cfg={**TARGET,
-                 'model':'grok-imagine-video-1.5-lite','resolution':'480p','task_id_path':'request_id',
-                 'status_path':'status','video_url_path':'video.url','success_values':['done'],'failure_values':['failed']}
             save(fixture.root/'provider.json',cfg)
-            fixture.p=read(fixture.root/'project.json');configure(fixture.root,fixture.p,'.10','隔离虚拟供应商测试')
+            fixture.p=read(fixture.root/'project.json')
+            fixture.p['target_seconds']=fixture.s['seconds']=seconds
+            if cfg['kind']=='seedance':
+                fixture.p['audio_mode']='native'
+            configure(fixture.root,fixture.p,'隔离虚拟供应商测试')
             # Build a real local approved-frame fixture for the engine's
             # managed submission fence; no image provider is involved.
             from art import signature
@@ -101,10 +117,10 @@ class OfflineVideoTests(unittest.TestCase):
             fixture.s.update(first_frame='assets/fixture-frame.png',art_refs=['F001'])
             save(fixture.root/'shots.json',fixture.data)
             fixture.review()
-            s=Store(root/'projects');p=s.create('离线视频',2,'9:16','.10',resolution='480p');pid=p['id']
-            v=s.save_draft(pid,(fixture.root/'script.md').read_text());s.confirm_script(pid,v,'test')
+            s=Store(root/'projects');p=s.create('离线视频',seconds,'9:16',model=model,resolution='480p');pid=p['id']
+            v=s.save_draft(pid,(fixture.root/'script.md').read_text());confirm_legacy(s,pid,v,'test')
             handoff=s.claim_event(pid,'test')['job_id'];s.update_job(pid,handoff,'cancelled')
-            seg=s.add_segment(pid,{'position':1,'title':'测试段','start':0,'end':2})
+            seg=s.add_segment(pid,{'position':1,'title':'测试段','start':0,'end':seconds})
             shot=s.add_shot(pid,seg,{'position':1,'title':'测试镜头','engine_id':'S001'})
             # Initialize and synchronize the confirmed script through the real
             # service before overlaying the synthetic engine fixture.
@@ -136,6 +152,38 @@ class OfflineVideoTests(unittest.TestCase):
             env.update(FLOW_TEST_LEGACY_SCENE='1',VIDEO_FLOW_ENABLE_AUTOMATION='1',
                        VIDEO_FLOW_MANAGED_ENGINE='1',VIDEO_FLOW_SIMULATION='0')
             with owned_service(s), offline_engine(port, env):
+                if cfg['kind']=='seedance':
+                    from video_flow.synchronize import sync_video
+                    job=s.start_job(pid,dict(kind='video',segment_id=seg,shot_id=shot,request_key='seedance'))
+                    submit(s,pid,job)
+                    state=next(j for j in s.get(pid)['jobs'] if j['id']==job)
+                    self.assertEqual(state['state'],'submitted',state['detail'])
+                    self.assertEqual(len(requests),1)
+                    provider,body=requests[0]
+                    self.assertEqual((provider,body['model'],body['duration'],body['ratio']),('seedance',model,seconds,'9:16'))
+                    self.assertIs(body['generate_audio'],True)
+                    self.assertEqual(body['content'][0]['type'],'text')
+                    self.assertEqual(body['content'][1]['role'],'first_frame')
+                    self.assertTrue(body['content'][1]['image_url']['url'].startswith('data:image/png;base64,'))
+                    snapshots={name: (production/name).read_bytes() for name in ('shots.json','reviews.json','tasks.json')}
+                    s.set_video_settings(pid,'grok-imagine-video-1.5-lite','720p')
+                    self.assertTrue(sync_video(s,pid),s.events(pid,'video_settings_sync_pending','pending'))
+                    self.assertEqual(read(production/'provider.json')['kind'],'grok')
+                    for name,previous in snapshots.items():
+                        self.assertEqual((production/name).read_bytes(),previous)
+                    poll(s,pid,job)
+                    state=next(j for j in s.get(pid)['jobs'] if j['id']==job)
+                    self.assertEqual(state['state'],'completed',state['detail'])
+                    self.assertEqual(requests[1:], [('seedance','/status/offline-1')])
+                    self.assertEqual(read(production/'tasks.json')['takes'][0]['provider'],cfg)
+                    video_asset=next(a for a in s.get(pid)['assets'] if a['kind']=='video')
+                    self.assertEqual(video_asset['review'],'uninspected')
+                    # The next plan must use Grok. Planning alone never authorizes a retake.
+                    next_plan=retry_plan(s,pid,'asset:'+video_asset['id'])
+                    self.assertEqual((next_plan['model'],next_plan['resolution']),('grok-imagine-video-1.5-lite','720p'))
+                    with self.assertRaises(Conflict):submit(s,pid,job)
+                    self.assertEqual(counts['post'],1)
+                    return
                 # Simulate a storyboard edit after the service's final check but
                 # before the real engine acquires its lock. No provider call is allowed.
                 stale=s.start_job(pid,{'kind':'video','segment_id':seg,'shot_id':shot,'request_key':'changed-before-engine'})
@@ -268,18 +316,15 @@ class OfflineVideoTests(unittest.TestCase):
                 counts['reject_next']=True
                 rejected=request_retake('rejected');submit(s,pid,rejected)
                 rejected_state=next(j for j in s.get(pid)['jobs'] if j['id']==rejected)
-                self.assertEqual((rejected_state['state'],rejected_state['acceptance'],rejected_state['cost']),('failed','not_accepted','0'))
+                self.assertEqual((rejected_state['state'],rejected_state['acceptance']),('failed','not_accepted'))
                 # Save the second permitted retake for the crash/recovery case.
-                # A rollback does not reset either the per-issue limit or spending.
+                # A rollback does not reset the per-issue limit.
                 job=request_retake('retake-0');submit(s,pid,job)
                 state=next(j for j in s.get(pid)['jobs'] if j['id']==job)
                 self.assertEqual(state['state'],'submitted',state['detail']);poll(s,pid,job)
                 self.assertEqual(next(j for j in s.get(pid)['jobs'] if j['id']==job)['state'],'completed')
                 self.assertEqual(counts['post'],3)
-                from decimal import Decimal
-                jobs=s.get(pid)['jobs']
-                self.assertEqual(sum((Decimal(j['cost']) for j in jobs if j['kind']=='video_retake'),Decimal(0)),Decimal('.05'))
-                self.assertEqual(next(j for j in jobs if j['id']==initial)['cost'],'0')
+                self.assertFalse((production/'charges.json').exists())
                 self.assertEqual(len([a for a in s.get(pid)['assets'] if a['kind']=='video']),2)
                 # Use the actual locally downloaded result for a provisional cut;
                 # preserve its review status and never call a production provider.
@@ -295,8 +340,8 @@ class OfflineVideoTests(unittest.TestCase):
                 self.assertEqual(manifest['clips'][0]['take'],state['engine_take'])
                 self.assertEqual(preview['review'],'uninspected')
                 self.assertEqual(counts['post'],3)
-                # Continue the same project through a user rollback, budget
-                # adjustment, replacement and restart; all provider calls are local.
+                # Continue the same project through a user rollback,
+                # replacement and restart. All provider calls are local.
                 current_segment=next(x for x in preview_state['segments'] if x['id']==seg)
                 s.rollback(pid,seg,'分镜',current_segment['version'],note='隔离测试：调整镜头')
                 rolled=s.get(pid)
@@ -304,14 +349,6 @@ class OfflineVideoTests(unittest.TestCase):
                 self.assertTrue(all(a['state']=='needs_review' for a in rolled['assets'] if a['kind']=='video'))
                 to_video(s,pid,seg,strict=True)
                 bind_frame_fixture()
-                s.set_budget(pid,'.05')
-                from video_flow.synchronize import sync_budgets
-                sync_budgets(s,pid)
-                with self.assertRaisesRegex(Conflict,'预算不足'):
-                    request_retake('budget-low')
-                s.set_budget(pid,'.20')
-                sync_budgets(s,pid)
-                self.assertFalse(s.events(pid,'budget_sync_pending','pending'))
                 from common import load
                 from review import record
                 _,review_project,review_shots=load(production)
@@ -347,7 +384,6 @@ class OfflineVideoTests(unittest.TestCase):
                 self.assertEqual(next(j for j in restored['jobs'] if j['id']==replacement)['state'],'completed')
                 self.assertEqual(next(a for a in restored['assets'] if a['id']==preview['id'])['state'],'historical')
                 self.assertEqual(counts['post'],4)
-                self.assertEqual(sum((Decimal(j['cost']) for j in restored['jobs'] if j['kind']=='video_retake'),Decimal(0)),Decimal('.10'))
                 self.assertEqual(len([a for a in restored['assets'] if a['kind']=='video']),3)
                 with self.assertRaisesRegex(Conflict,'两次'):request_retake('third')
                 with self.assertRaises(Conflict):
@@ -355,7 +391,7 @@ class OfflineVideoTests(unittest.TestCase):
                                         request_key='unconfirmed',model='grok-imagine-video-1.5-lite',
                                         resolution='480p',duration=2,image_count=1))
                 self.assertEqual(counts['post'],4)
-                second=s.create('离线结果不明',2,'9:16','.10',resolution='480p');pid2=second['id']
+                second=s.create('离线结果不明',2,'9:16',model=model,resolution='480p');pid2=second['id']
                 v2=s.save_draft(pid2,(fixture.root/'script.md').read_text());s.confirm_script(pid2,v2,'test-2')
                 seg2=s.add_segment(pid2,{'position':1,'title':'测试段','start':0,'end':2})
                 shot2=s.add_shot(pid2,seg2,{'position':1,'title':'镜头','engine_id':'S001'})
@@ -364,19 +400,19 @@ class OfflineVideoTests(unittest.TestCase):
                 bind_frame_fixture(second,pid2,seg2,shot2,v2)
                 # The engine must reject a changed permit while holding its
                 # lock, even when all the earlier stage checks still pass.
-                tampered=s.start_job(pid2,{'kind':'video','segment_id':seg2,'shot_id':shot2,'request_key':'changed-limit'})
-                def change_limit(cmd,*args,**kwargs):
+                tampered=s.start_job(pid2,{'kind':'video','segment_id':seg2,'shot_id':shot2,'request_key':'changed-spec'})
+                def change_spec(cmd,*args,**kwargs):
                     if 'submit' in cmd and any(str(x).endswith('/video.py') for x in cmd):
                         path=current_permit_file(Path(second['path'])/'production')
                         permit=json.loads(path.read_text())
-                        permit['authorization']['max_amount']='1.00'
+                        permit['authorization']['spec']['duration']=15
                         path.write_text(json.dumps(permit))
                     return real_run(cmd,*args,**kwargs)
-                with patch('video_flow.executor.subprocess.run',side_effect=change_limit):
+                with patch('video_flow.executor.subprocess.run',side_effect=change_spec):
                     submit(s,pid2,tampered)
                 blocked=next(j for j in s.get(pid2)['jobs'] if j['id']==tampered)
                 self.assertEqual(blocked['acceptance'],'not_accepted',blocked['detail'])
-                self.assertIn('最终视频报价',blocked['detail'])
+                self.assertIn('最终视频请求',blocked['detail'])
                 self.assertEqual(counts['post'],4)
                 # Explicit refusal preserves the first-attempt semantics of
                 # a manual retry. Run the actual one-use engine permit check.

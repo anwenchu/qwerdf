@@ -123,9 +123,9 @@ class ApiSecondsTests(unittest.TestCase):
         self.assertIn('动态原片', guide)
         self.assertNotIn('每次 API 生成 15 秒', guide)
 
-    def test_dynamic_board_retains_the_same_frames_and_prices_each_request(self):
+    def test_dynamic_board_retains_the_same_frames_without_estimated_cost(self):
         from unittest.mock import patch
-        from video_flow import pricing, work_context
+        from video_flow import work_context
         store = self.store
         pid, script, root, plan = self.project(dynamic=True)
         paper = paper_cut.apply(store, pid, script, plan)
@@ -155,17 +155,10 @@ class ApiSecondsTests(unittest.TestCase):
         board = json.loads((root/'shots.json').read_bytes())
         self.assertEqual([s['seconds'] for s in board['shots']], [6,4,8])
         self.assertEqual(work_context.read(store,pid)['duration_mode'], 'dynamic')
-        with patch.object(pricing, 'is_fresh', return_value=True), patch.object(pricing, 'fetch_official') as fetch:
-            info = store.get(pid)['duration_plan']
-            self.assertEqual((info['count'], info['total_seconds'], info['kept_seconds']), (3,18,11))
-            project = store.get(pid)
-            from decimal import Decimal
-            cost = Decimal(pricing.RATES[project['video_model']][project['video_resolution']])*18 + 3*pricing.IMAGE_INPUT
-            self.assertEqual(Decimal(info['estimated_cost']), cost)
-            fetch.assert_not_called()
-        with patch.object(pricing, 'VERIFIED_AT', '2000-01-01'), patch.object(pricing, '_live', None), patch.object(pricing, 'fetch_official') as fetch:
-            self.assertIsNone(store.get(pid)['duration_plan']['estimated_cost'])
-            fetch.assert_not_called()
+        project = store.get(pid)
+        info = project['duration_plan']
+        self.assertEqual((info['count'], info['total_seconds'], info['kept_seconds']), (3,18,11))
+        self.assertNotIn('estimated_cost', info)
         clips = [dict(shot=s['id'], **s['edit']) for s in board['shots']]
         with store.connect(store.path_for(pid)) as db:
             source_edit.validate_cut(db,project,cfg,board,clips)

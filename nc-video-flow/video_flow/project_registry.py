@@ -159,7 +159,7 @@ def verify_payment(db_path, db):
     file = Path(db_path).resolve()
     key = db.execute('SELECT id FROM project').fetchone()[0]
     if identities(file.parent.parent, DB_NAME).get(key) != [file.parent]:
-        raise Conflict('付款前项目身份不唯一或不可读')
+        raise Conflict('提交前项目身份不唯一或不可读')
     verify_scope(file,db)
 
 
@@ -198,6 +198,7 @@ def projects(store, include_conflicts=False, pending=()):
                 if not include_conflicts and not store.owns_run(db):
                     continue
                 item = dict(db.execute('SELECT * FROM project WHERE id=?', (key,)).fetchone())
+                item.pop('budget', None)
                 if include_conflicts and item['state']=='预览完成':
                     from .board_read import catalog_release
                     item['release_review']=catalog_release(db,path,item)

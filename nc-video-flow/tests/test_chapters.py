@@ -154,6 +154,7 @@ class Chapters(unittest.TestCase):
 
     def test_overlapping_remote_jobs_and_exactly_one_ordered_assembly(self):
         self.register()
+        self.store.set_segment_concurrency(self.pid, 4)
         with self.store.connect(self.path,True) as db:
             db.execute("UPDATE segments SET stage='视频'")
             for i,sid in enumerate(self.ids):

@@ -48,6 +48,32 @@ def cleanup(directory):
     except (OSError,RuntimeError):pass
 
 
+def _patch_review_group(manifest):
+    """At most one observation, then the original, cut evidence and any previous attempt."""
+    from .frame_patch import MAX_ROUNDS
+    if len(manifest)>12:return False
+    start=next((i for i,entry in enumerate(manifest) if entry.get('frame_patch_id')),None)
+    if start is None or start>8:return False
+    oid=manifest[0].get('observation_id') if start else None
+    pid=manifest[start]['frame_patch_id']
+    if not isinstance(pid,str) or (start and (not isinstance(oid,str) or not oid)):return False
+    if any(entry.get('observation_id')!=oid or 'frame_patch_id' in entry for entry in manifest[:start]):
+        return False
+    comparisons=manifest[start:]
+    roles=tuple(entry.get('frame_patch_role') for entry in comparisons)
+    number=comparisons[0].get('frame_patch_round',1)
+    if type(number) is not int or not 1<=number<=MAX_ROUNDS:return False
+    if number>1:
+        if roles[-1]!='previous':return False
+        roles=roles[:-1]
+    if roles not in (('original','tail'),('original','neighbour'),('original','tail','neighbour')):
+        return False
+    return all(entry.get('frame_patch_id')==pid and entry.get('for_observation')==oid
+               and entry.get('frame_patch_round',1)==number
+               and entry.get('observation_id') is None and entry.get('asset_id') is None
+               for entry in comparisons)
+
+
 def validate_launch(spec):
     """Fail before launching if attachment snapshots no longer match the manifest."""
     manifest=spec.get('visual_attachment_manifest') or []
@@ -57,7 +83,11 @@ def validate_launch(spec):
         if spec.get('requires_review_images') or directories or '--image' in command:
             raise ValueError('附图清单缺失，不能启动审查')
         return
-    if len(manifest)>8 or '--image' not in command:raise ValueError('附图清单无效')
+    if '--image' not in command or not all(isinstance(entry,dict) for entry in manifest):
+        raise ValueError('附图清单无效')
+    patch_group=any('frame_patch_round' in entry for entry in manifest)
+    if (len(manifest)>8 or patch_group) and (spec.get('requires_review_images') is not True or not _patch_review_group(manifest)):
+        raise ValueError('附图清单无效')
     index=command.index('--image')
     if command[index+1:-1]!=[entry.get('path') for entry in manifest] or command[-1]!='-':
         raise ValueError('附图与启动命令不一致')

@@ -42,8 +42,7 @@ class LeanEngineTests(unittest.TestCase):
         with patch.object(self.status,'stage_status',side_effect=lambda *args:'pending' if args[-1]=='post' else 'pass'),patch.object(self.status,'count_good',side_effect=[0,4,0,0,0]):
             result=self.status.progress(*self.args)
         self.assertNotIn('风格确认',result['next_action'])
-        self.assertFalse(result['budget']['policy']['authorized'])
-        self.assertEqual(result['budget']['policy']['limit_usd'],'20')
+        self.assertNotIn('budget',result)
         self.assertIn('看板',result['next_action'])
 
     def test_plain_prompt_and_old_suffix_are_equivalent_only_when_valid(self):

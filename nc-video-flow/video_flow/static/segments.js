@@ -14,6 +14,21 @@ function segmentRepair(s){
 function shotRepair(s,id){
  return id&&s?.repair_shot_id===id?segmentRepair(s):'';
 }
+
+// Read the scheduler's decision. An absent source movie alone says nothing about failure.
+const videoShotStates={
+ ready:['就绪 · 待预检','active'],inflight:['排队或在途','active'],waiting:['等待前镜','neutral'],
+ match:['待核对接动作','warn'],design:['待拍前设计审查','neutral'],blocked:['受阻','bad'],done:['已有原片','neutral']
+};
+function scheduledVideoShot(p,shot){
+ return p.parallel?.video_shots?.find(item=>item.shot_id===shot.id&&item.segment_id===shot.segment_id);
+}
+function videoShotLabel(item){
+ if(item.state==='waiting'&&item.previous)return '等待前镜 '+item.previous;
+ if(item.state==='match'&&item.previous)return '待核对 '+item.previous+' 末帧与本镜首帧';
+ return (videoShotStates[item.state]||['等待核对'])[0];
+}
+
 function shotStatus(p,shot){
  const seg=p.segments.find(s=>s.id===shot.segment_id),jobs=p.jobs.filter(j=>j.shot_id===shot.id),assets=p.assets.filter(a=>a.shot_id===shot.id);
  const activeVideos=jobs.filter(j=>['video','video_retake'].includes(j.kind)&&['unknown','submitting','submitted','running'].includes(j.state));
@@ -39,13 +54,18 @@ function shotStatus(p,shot){
   return name+state+detail;
  }
  const review=p.reviews.find(r=>r.shot_id===shot.id&&seg&&r.segment_version===seg.version&&r.script_id===seg.script_id&&r.stage===seg.stage);
+ if(review&&review.verdict!=='pass'&&assets.some(a=>a.take_info?.multiple)){
+  return (review.verdict==='fail'?'本镜有未通过记录':'本镜有待检查记录')+' · 详情见审查记录';
+ }
  if(review&&review.verdict==='fail')return '审查未通过'+(review.visual_evidence?' · 已记录附图凭据':'')+' · '+review.evidence;
  if(review&&review.verdict==='uninspected')return '待检查'+(review.visual_evidence?' · 已记录附图凭据':'')+(review.evidence?' · '+review.evidence:'');
  const currentAssets=assets.filter(a=>currentSegmentAsset(p,seg,a));
- const video=currentAssets.find(a=>a.kind==='video'&&['candidate','selected'].includes(a.state)&&assetAvailable(a));
+ const video=currentAssets.find(a=>a.take_info?.preferred)||currentAssets.find(a=>a.kind==='video'&&['candidate','selected'].includes(a.state)&&assetAvailable(a));
  if(video)return '视频已生成 · '+({pass:'已通过',fail:'未通过',uninspected:'待检查'}[video.review]||'待检查');
  if(currentAssets.some(a=>['image','video'].includes(a.kind)&&['candidate','selected','原有绑定'].includes(a.state)&&a.file_present===false))return '素材文件缺失 · 需核对';
  if(currentAssets.some(a=>['image','video'].includes(a.kind)&&['candidate','selected','原有绑定'].includes(a.state)&&a.file_present===null))return '素材文件状态无法核实';
+ const scheduled=scheduledVideoShot(p,shot);
+ if(scheduled)return oldActive?videoStatus(oldActive,true):videoShotLabel(scheduled);
  if(currentAssets.some(a=>a.kind==='image'&&a.bound===false&&assetAvailable(a))&&!currentAssets.some(a=>a.kind==='image'&&a.bound))return '图片已登记 · 尚未绑定首帧';
  // The video stage carries the approved image forward, but its review stays on the source version.
  const image=currentAssets.find(a=>a.kind==='image'&&a.bound&&a.usable);
@@ -96,8 +116,11 @@ function segmentStatus(p,seg,jobs=segmentJobs(p,seg)){
   if(event.kind!=='local_continuation'||!['pending','claimed'].includes(event.state))return false;
   try{const x=JSON.parse(event.payload||'{}');return x.reason==='仅继续未阻断段落'&&x.script_id===p.script_id&&Array.isArray(x.segment_ids)&&x.segment_ids.includes(seg.id)}catch{return false}
  });
- const partialVideoWait=seg.stage==='视频'&&['视频价格待核实，其他工作可继续','视频重做预算不足，其他工作可继续'].includes(seg.issue);
- if(!seg.paused&&!repair&&targeted&&(seg.status!=='blocked'||partialVideoWait)&&['剧本','分镜','首帧','视频','剪辑'].includes(seg.stage)){
+ const active=p.parallel?.active?.includes(seg.id);
+ const waiting=p.parallel?.waiting?.includes(seg.id);
+ if(active&&!jobs.some(job=>job.kind==='codex'&&['queued','running','unknown'].includes(job.state)))parts.push('本段制作中');
+ if(!seg.paused&&!active&&waiting)parts.push(p.paused?'项目已暂停，段落等待继续':p.automation_enabled===false?'自动制作未启用，段落等待继续':'等待调度');
+ if(!active&&!waiting&&!seg.paused&&!repair&&targeted&&seg.status!=='blocked'&&['剧本','分镜','首帧','视频','剪辑'].includes(seg.stage)){
   const parent=(p.jobs||[]).find(j=>j.kind==='codex'&&['queued','running','unknown'].includes(j.state)&&
    (j.request_key==='local:'+targeted.id||j.request_key?.startsWith('local:'+targeted.id+':retry:')));
   if(targeted.state==='claimed'&&parent)parts.push(parent.state==='unknown'?'Codex 任务待核实':'Codex 已领取，等待段落进度');
@@ -203,6 +226,8 @@ function shotReview(p,shot){
 
 function shotSummary(p,shot){
  const status=shotStatus(p,shot);
+ const scheduled=scheduledVideoShot(p,shot);
+ if(scheduled&&status===videoShotLabel(scheduled))return {label:status,tone:videoShotStates[scheduled.state]?.[1]};
  // A previous cut's verdict must not obscure a pending submission or missing media.
  const review=status.startsWith('视频已生成')?shotReview(p,shot):null;
  return review||{label:status};
@@ -217,9 +242,9 @@ function shotClip(p,assetId){
  showModal(`<div class="panel-title"><h2>${e(detailShotName(shot))} · 视频原片</h2>
   <button type="button" class="square" aria-label="关闭" data-cancel>${icon('close')}</button></div>
   <video class="quick-preview" controls playsinline src="${e(assetURL(a,p.id))}"></video>
-  <div class="clip-caption">${e(shot.title)}</div>
+  <div class="clip-caption">${e(shot.title)}${a.take_info?' · '+e(takeLabel(a)):''}</div>
   <div class="modal-actions"><button class="button secondary" type="button" data-dismiss>关闭</button>
-  <button type="button" class="button" data-submit>镜头详情 ${icon('arrow-right',15)}</button></div>`,
+  <button type="button" class="button" data-submit>${a.take_info?.multiple?'对比选片':'镜头详情'} ${icon('arrow-right',15)}</button></div>`,
   ()=>openSegment(s.id,shot.id));
  const player=modalBody.querySelector('video');
  modal.addEventListener('close',()=>player.pause(),{once:true});
@@ -231,7 +256,9 @@ function shotGallery(p,s,shots=detailShots(p,s)){
  const current=p.assets.filter(a=>a.shot_id&&a.usable!==false&&assetAvailable(a)&&detailCurrent(p,s,a));
  const tiles=shots.map(shot=>{
   const media=current.filter(a=>a.shot_id===shot.id);
-  const image=media.find(a=>a.kind==='image'),video=media.find(a=>a.kind==='video');
+  const image=media.find(a=>a.kind==='image'),videos=media.filter(a=>a.kind==='video');
+  const video=videos.find(a=>a.take_info?.preferred)||(shot.chosen_asset?null:videos[0]);
+  const options=videos.filter(a=>a.take_info);
   const name=detailShotName(shot),{label,tone:reviewTone}=shotSummary(p,shot);
   const tone=reviewTone||(/未通过|失败|缺失/.test(label)?'bad':/待检查|待核实|状态不明|等待新图复审/.test(label)?'warn':
     /进行中|生成中|排队中|修复中|复审中|正在复审/.test(label)?'active':video&&video.review==='pass'?'good':'');
@@ -239,7 +266,7 @@ function shotGallery(p,s,shots=detailShots(p,s)){
   return `<div class="tile-wrap">
    <button type="button" class="shot-tile" data-open-shot="${e(shot.id)}" data-segment="${e(s.id)}" title="${e(caption)}" aria-label="镜头详情 · ${e(caption)}">
     <span class="tile-still">${image?`<img loading="lazy" draggable="false" src="${e(assetURL(image,p.id))}" alt="">`:icon(video?'video':'image',26)}
-     <span class="tile-code">${e(name)}</span></span>
+     <span class="tile-code">${e(name)}</span>${options.length>1||shot.chosen_asset?`<span class="tile-choice">${shot.chosen_asset?(video?'已选片':'重新选片'):'选片 · '+options.length+' 条'}</span>`:''}</span>
     <b>${e(shot.title||name)}</b><span class="tile-state ${tone}">${e(label)}</span>
    </button>
    ${video?`<button type="button" class="tile-play" data-play-clip="${e(video.id)}" title="播放 ${e(name)} 原片" aria-label="播放 ${e(name)} 原片">${icon('play',15)}</button>`:''}
@@ -287,11 +314,8 @@ function segmentTime(p,s){
 function segmentDurationPlan(p,s){
  return p.duration_plan?.segments.find(row=>row.id===s.id);
 }
-function planEstimate(plan){
- return plan.estimated_cost==null?'待核价':'首拍约 $'+plan.estimated_cost;
-}
 function planTiming(plan){
- return `原片计划 ${plan.count} 条 · ${cutSeconds(plan.total_seconds)} 秒 · ${planEstimate(plan)}`;
+ return `原片计划 ${plan.count} 条 · ${cutSeconds(plan.total_seconds)} 秒`;
 }
 function planRowsHTML(p,plan){
  return `<ol class="clip-plan">${plan.clips.map(clip=>`<li>
@@ -303,7 +327,7 @@ function planRowsHTML(p,plan){
 function durationPlanHTML(p){
  const plan=p.duration_plan;
  if(!plan)return p.duration_mode==='dynamic'&&plannedShots(p)?
-  '<p class="segment-hint">待规划原片时长。逐条确定剪点和余量后显示首拍估价。</p>':'';
+  '<p class="segment-hint">待规划原片时长。</p>':'';
  const partial=plan.segments.length<p.segments.length;
  const basis=plan.source==='plan'?'规划稿':'按已登记分镜';
  const lengths=plan.segments.flatMap(row=>row.clips.map(clip=>clip.seconds));
@@ -316,22 +340,18 @@ function durationPlanHTML(p){
    ${e(String(s.position).padStart(2,'0'))} · ${e(s.title)} ${icon('chevron-right',14)}</button>
    <span class="muted">${e(planTiming(row))}</span>${planRowsHTML(p,row)}</section>`;
  }).join('');
- const delta=!partial&&plan.baseline_cost!=null&&plan.estimated_cost!=null?
-  Math.round(Number(plan.baseline_cost)*100)-Math.round(Number(plan.estimated_cost)*100):0;
- const change=delta?`<strong>预计${delta>0?'节省':'增加'} $${(Math.abs(delta)/100).toFixed(2)}</strong>`:'';
  const baseline=!partial&&plan.baseline_seconds!=null?
-  `<span>原方案 ${cutSeconds(plan.baseline_seconds)} 秒${plan.baseline_cost==null?'':' · $'+e(plan.baseline_cost)}</span>`:'';
+  `<span>原方案 ${cutSeconds(plan.baseline_seconds)} 秒</span>`:'';
  return `<details class="duration-plan">
   <summary>
    <span><b>${partial?'部分原片计划':'原片计划'} · ${e(plan.count)} 条</b>
-    <span>${basis}${partial?` · ${plan.segments.length}/${p.segments.length} 段`:''}${range}</span>
-    <b>${e(planEstimate(plan))}</b>${change}</span>
+    <span>${basis}${partial?` · ${plan.segments.length}/${p.segments.length} 段`:''}${range}</span></span>
    <span><span>计划生成 ${cutSeconds(plan.total_seconds)} 秒</span><span>剪入 ${cutSeconds(plan.kept_seconds)} 秒</span>
     <span>剪辑余量 ${cutSeconds(plan.total_seconds-plan.kept_seconds)} 秒</span>${baseline}</span>
    ${icon('chevron-down',17)}
   </summary>
   <div class="plan-list" tabindex="0" role="region" aria-label="逐条时长与剪点">
-   <p class="muted">首拍按原片完整时长和每条 1 张输入首帧估算，不含重做。每条的剪点从该条起点计算。</p>${groups}
+   <p class="muted">每条的剪点从该条起点计算。</p>${groups}
   </div>
  </details>`;
 }
@@ -617,8 +637,10 @@ function locateSegment(id){
 function wireSegmentCards(p){
  wireSegmentControls(view);
  refreshCutBar(p);
- const jump=view.querySelector('.segment-jump select');
- if(jump)jump.onchange=()=>{locateSegment(jump.value);jump.selectedIndex=0};
+ for(const selector of ['.segment-jump select','.parallel-jump select']){
+  const jump=view.querySelector(selector);
+  if(jump)jump.onchange=()=>{locateSegment(jump.value);jump.selectedIndex=0};
+ }
  document.querySelectorAll('[data-play-clip]').forEach(b=>b.onclick=()=>shotClip(p,b.dataset.playClip));
  document.querySelectorAll('button[data-mode]').forEach(button=>button.onclick=()=>{
   if(segmentMode===button.dataset.mode)return;

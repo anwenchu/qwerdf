@@ -96,6 +96,33 @@ class FrameResolutionTests(unittest.TestCase):
         self.review()
         self.assertEqual(self.problem(),'')
 
+    def test_minor_issue_needs_no_form_or_new_whole_segment_review(self):
+        self.attach(dict(name='scene_state',status='issue',critical=False,evidence='袖口折痕不同'))
+        self.review()
+        self.assertEqual(self.problem(),'')
+        c=self.c
+        with patch.dict(os.environ,VIDEO_FLOW_ENABLE_AUTOMATION='1',VIDEO_FLOW_SIMULATION='0'), \
+                patch.object(c.store,'require_automatic_storyboard_inputs'), \
+                patch.object(c.store,'require_downstream_shot_reviews'), \
+                patch.object(c.store,'require_engine_direction'):
+            result=c.store.set_stage(c.pid,c.seg,'视频',2,require_engine=True)
+        self.assertEqual(result['frame_scope'],'shots')
+        self.assertEqual(len(result['review_ids']),1)
+        with c.store.connect(c.path) as db:
+            project=db.execute('select * from project').fetchone()
+            seg=db.execute('select * from segments where id=?',(c.seg,)).fetchone()
+            self.assertEqual(Store.completed_frame_review_problem(db,c.path,project,seg,2),'')
+
+    def test_minor_note_does_not_hide_a_real_error_or_break_older_receipts(self):
+        self.attach(dict(self.issue,critical=False),self.hard)
+        with self.assertRaisesRegex(Conflict,'reference_match'):
+            self.review()
+        self.review(visual_resolutions=[self.resolution(),self.resolution(check='reference_match',
+            evidence='对照演员左耳轮廓与左眉的断点，身份标志看得清。')])
+        self.assertEqual(self.problem(),'')
+        self.observe(dict(self.issue,critical=True))
+        self.assertIn('anatomy_objects',self.problem())
+
     def test_pending_may_be_recorded_without_approval(self):
         self.attach(self.issue)
         self.review('uninspected',visual_resolutions=[self.resolution(status='pending')])

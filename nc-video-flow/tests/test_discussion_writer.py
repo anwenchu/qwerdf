@@ -7,7 +7,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from video_flow import discussion_writer as writer
+from video_flow import discussion_writer as writer, engine
 
 
 class DiscussionWriterTests(unittest.TestCase):
@@ -51,6 +51,41 @@ print(%r)
         legacy = writer._prompt(self.messages, '旧稿', dict(self.spec, api_seconds=None))
         self.assertIn('"duration": 60', legacy)
         self.assertNotIn('每次 API', legacy)
+
+    def test_current_writer_skill_is_inlined_without_exposing_the_engine(self):
+        root = self.exe.parent / 'private-engine'
+        skill = root / 'skills/nc-drama-script/SKILL.md'
+        skill.parent.mkdir(parents=True)
+        self.fake(dict(reply='收到。', draft=''))
+        with patch.object(engine, 'ENGINE', root):
+            for advice in ('试着把道歉说成借口。', '等她看向门口再问。'):
+                skill.write_text('项目指令\n<!-- studio:writer -->\n' + advice +
+                                 '\n<!-- /studio:writer -->\n制作命令', encoding='utf-8')
+                writer.run_writer(self.messages, '旧稿', self.spec)
+                trace = json.loads(self.trace.read_text())
+                brief, data = trace['prompt'].rsplit('\n', 1)
+                self.assertEqual(brief.count(advice), 1)
+                for term in ('项目指令', '制作命令', 'studio:writer', 'private-engine', writer._FALLBACK):
+                    self.assertNotIn(term, str(trace))
+                self.assertIn('skip_host_skill_discovery', trace['command'])
+                self.assertEqual(trace['files'], ['response.json'])
+                self.assertIn('保真转写', brief)
+                self.assertIn('禁止使用工具', brief)
+                self.assertIn('第1章 章名', brief)
+                self.assertEqual(json.loads(data)['draft'], '旧稿')
+
+    def test_missing_old_or_incomplete_writer_skill_still_allows_discussion(self):
+        root = self.exe.parent
+        skill = root / 'skills/nc-drama-script/SKILL.md'
+        skill.parent.mkdir(parents=True)
+        with patch.object(engine, 'ENGINE', root):
+            for content in (None, '旧引擎操作说明', '<!-- studio:writer -->旧引擎操作说明',
+                            '<!-- studio:writer -->\n<!-- /studio:writer -->旧引擎操作说明'):
+                if content is not None:
+                    skill.write_text(content, encoding='utf-8')
+                prompt = writer._prompt(self.messages, '旧稿', self.spec)
+                self.assertIn(writer._FALLBACK, prompt)
+                self.assertNotIn('旧引擎操作说明', prompt)
 
     def test_isolated_one_turn_returns_full_revision_with_no_production_access(self):
         answer = dict(reply='缩短开场。', draft='第1章 雨停\n\n她拿走了伞。')

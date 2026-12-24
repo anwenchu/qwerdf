@@ -3,7 +3,7 @@ import re
 import threading
 from contextlib import contextmanager
 
-from . import discussion_writer, single_run
+from . import codex_runtime, discussion_writer, single_run
 from .store import Conflict, now, uid
 
 # Created only when the user sends a first message. Do not put conversations in
@@ -110,7 +110,9 @@ class Discussion:
                     messages.extend([dict(role='user', content=turn['message']),
                                      dict(role='assistant', content=turn['reply'])])
             messages.append(dict(role='user', content=message))
-            spec = {k: project.get(k) for k in ('name', 'aspect', 'duration', 'api_seconds', 'duration_mode')}
+            spec = {k: project.get(k) for k in ('name', 'aspect', 'duration', 'api_seconds')}
+            if spec['api_seconds']:
+                spec['duration_mode'] = project['duration_mode']
             cancel = threading.Event()
             self.active[pid] = (rid, cancel)
             worker = threading.Thread(target=self._respond, daemon=True,
@@ -138,7 +140,8 @@ class Discussion:
         # No database transaction or service lock while the model is working.
         reply = proposal = error = sid = None
         try:
-            answer = discussion_writer.run_writer(messages, draft, spec, cancel=cancel)
+            options = codex_runtime.project_options(store, path)
+            answer = discussion_writer.run_writer(messages, draft, spec, cancel=cancel, **options)
             reply = _text(answer['reply'], 10000, '回复')
             if answer['draft'].strip() and answer['draft'].strip() != draft.strip():
                 proposal = _text(answer['draft'], 60000, '建议稿')

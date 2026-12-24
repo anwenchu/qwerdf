@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from video_flow import healthcheck, ipc, pricing, service_identity, single_run
+from video_flow import healthcheck, ipc, service_identity, single_run
 from video_flow.server import managed_service, serve
 from video_flow.store import Store
 
@@ -29,7 +29,7 @@ class ServiceIdentityTests(unittest.TestCase):
         self.s = Store(self.root)
         self.p = self.s.create('隔离项目',10,'9:16',0)
         self.pid = self.p['id']
-        self.args = SimpleNamespace(root=self.root, port=0, only_project=self.pid, single_run_limit='1')
+        self.args = SimpleNamespace(root=self.root, port=0, only_project=self.pid)
 
     def test_failed_bind_never_installs_run_policy(self):
         with socket.socket() as sock:
@@ -60,7 +60,7 @@ class ServiceIdentityTests(unittest.TestCase):
 
     def test_status_keeps_limit_and_terminal_after_activity_window_and_reopen(self):
         from video_flow.run_control import finish_single
-        single_run.configure(self.s,self.pid,'1')
+        single_run.configure(self.s,self.pid)
         with self.s.connect(self.s.path_for(self.pid),True) as db:
             self.s.event(db, 'single_run_reservation', {'job_id':'j', 'pricing':{'amount':'0.21'}},
                          'reserved', single_run.RESERVATION)
@@ -68,7 +68,7 @@ class ServiceIdentityTests(unittest.TestCase):
             for _ in range(41):
                 self.s.event(db,'noise',{})
         info=Store(self.root).get(self.pid)['single_run']
-        self.assertEqual((info['limit'],info['reserved'],info['used_submissions']),('1','0.21',1))
+        self.assertEqual((info['max_submissions'],info['job_id'],info['used_submissions']),(1,'j',1))
         self.assertEqual(info['terminal'],{'outcome':'unknown','reason':'尚未核实'})
 
     def test_health_rejects_legacy_simulation_and_scoped_instances(self):
@@ -134,10 +134,10 @@ class ServiceIdentityTests(unittest.TestCase):
             try:
                 root='/projects/'+self.pid
                 p=call(root,port=server.server_port)
-                self.assertEqual(p['single_run']['limit'],'1')
+                self.assertEqual(p['single_run']['max_submissions'],1)
                 with self.assertRaisesRegex(SystemExit,'无权操作'):
                     call(root+'/budget',{'budget':'20'},server.server_port)
-                self.assertEqual(self.s.get(self.pid)['budget'],'0')
+                self.assertNotIn('budget',self.s.get(self.pid))
                 with self.assertRaisesRegex(SystemExit,'无权操作'):
                     call(root+'/drafts',{'content':'禁止生产助手代替用户讨论'},server.server_port)
                 draft=ipc.client(self.p['path'],self.pid,root+'/drafts',{'content':'用户讨论稿'},
@@ -193,34 +193,3 @@ class UpgradeGuardTests(unittest.TestCase):
             response.read.return_value=json.dumps({'service':'video-flow','version':1,'project_root':str(root/'other')}).encode()
             with service_identity.own_root(root,18765) as identity:
                 self.assertEqual(identity['scope'],'workspace')
-
-
-class OfficialPriceTests(unittest.TestCase):
-    def test_snapshot_and_model_age_offline(self):
-        with patch.object(pricing,'VERIFIED_AT',pricing.datetime.now(pricing.timezone.utc).date().isoformat()), \
-             patch.object(pricing,'fetch_official') as fetch:
-            self.assertEqual(pricing.quote('grok-imagine-video-1.5-lite','480p',10,1)['amount'],'0.21')
-            self.assertEqual(pricing.quote('grok-imagine-video-1.5','720p',10,1)['amount'],'1.41')
-            fetch.assert_not_called()
-        for day in ('2000-01-01','2999-12-31',None,''):
-            self.assertFalse(pricing.is_fresh(day))
-
-    def test_current_document_layout_and_fail_closed_variants(self):
-        label='grok-imagine-video-1.5-lite'
-        rows=('<table><tr><td><a>'+label+'</a>Text, Image → Video</td><td>$0.01 / img</td>'
-              '<td>480p</td><td>$0.02 / sec</td></tr><tr><td>720p</td><td>$0.03 / sec</td></tr>'
-              '<tr><td>1080p</td><td>$0.14 / sec</td></tr></table>')
-        with patch('urllib.request.build_opener') as factory:
-            reply=factory.return_value.open.return_value.__enter__.return_value
-            reply.read.return_value=rows.encode()
-            self.assertEqual(str(pricing.fetch_official(label)['rates'][label]['720p']),'0.03')
-            factory.return_value.open.assert_called_with('https://docs.grok.com/developers/pricing',timeout=12)
-            for bad in (rows*2, rows.replace(label,label+'-preview'),rows.replace('1080p','720p'),
-                        rows.replace('$0.01','$0'),rows.replace('/ sec','/ min'), rows.replace('$0.02','$0')):
-                reply.read.return_value=bad.encode()
-                with self.assertRaisesRegex(ValueError,'价格待核实'):
-                    pricing.fetch_official(label)
-
-
-if __name__=='__main__':
-    unittest.main()

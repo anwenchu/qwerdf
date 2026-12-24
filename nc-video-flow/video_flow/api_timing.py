@@ -105,7 +105,7 @@ def validate_config(project, config):
         raise ValueError('引擎单条秒数或全片时长与看板不一致，请重新同步制作配置')
 
 
-def validate_board(db, project, config, scopes, board):
+def validate_board(db, project, config, scopes, board, *, deferred=()):
     """Verify source IDs, segment boundaries, and retained time in one pass."""
     validate_config(project, config)
     segments = db.execute('SELECT id,position,start,end FROM segments ORDER BY position').fetchall()
@@ -113,17 +113,28 @@ def validate_board(db, project, config, scopes, board):
     if (not segments or abs(project['duration'] - total) > 1e-6
             or (scopes is not None and [r['id'] for r in segments] != [s['id'] for s in scopes])):
         raise ValueError('预剪段落与看板顺序或总时长不一致')
-    rows = db.execute("""SELECT s.id, sh.engine_id FROM segments s
+    rows = db.execute("""SELECT s.id, sh.id AS shot_id, sh.engine_id FROM segments s
                          LEFT JOIN shots sh ON sh.segment_id=s.id
                          ORDER BY s.position,sh.position,sh.id""").fetchall()
+    if deferred:
+        # This exception is used only for a registered, partial production plan.
+        # Never hide a partially bound segment or a shot absent from the engine.
+        if not scopes or [r['id'] for r in rows if r['shot_id'] is None] != list(deferred):
+            raise ValueError('暂缓段落与未登记镜头的整段范围不符')
+        rows = [r for r in rows if r['shot_id'] is not None]
     shots = board.get('shots') if isinstance(board, dict) else None
-    if not isinstance(shots, list) or len(shots) != len(rows):
+    if not isinstance(shots, list) or not shots or len(shots) != len(rows):
         raise ValueError('分镜须覆盖每个剧情段的全部镜头')
     groups = {s['id']: [] for s in segments}
     for row, shot in zip(rows, shots):
         if not row['engine_id'] or not isinstance(shot, dict) or row['engine_id'] != shot.get('id'):
             raise ValueError('各段镜号、顺序与引擎分镜不一致')
         groups[row['id']].append(shot)
-    for segment in segments:
+    for i, segment in enumerate(segments):
+        if segment['id'] in deferred:
+            continue
         validate_group(project['api_seconds'], segment, groups[segment['id']], dynamic=dynamic(project),
                        native=config.get('audio_mode', 'native') == 'native')
+        if deferred:
+            from .scoped_preflight import check_segment
+            check_segment(groups[segment['id']], scopes[i], native=config.get('audio_mode', 'native') == 'native')

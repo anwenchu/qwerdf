@@ -36,10 +36,14 @@ def require_submission_scope(store, project_id):
     with store.connect(store.path_for(project_id)) as db:
         for job in db.execute("""SELECT request_key FROM jobs WHERE kind='codex'
                               AND state IN ('queued','running','unknown')"""):
+            if (job['request_key'] or '').startswith('local:parallel-'):
+                raise PermissionError('分段任务不能单独付费或提交视频')
             origin = _origin(db,job)
+            if origin.get('action')=='parallel_merge':
+                raise PermissionError('跨段汇总审查期间不能提交视频')
             if origin.get('reuse_only') or origin.get('action')=='finish_frame_reviews':
                 raise PermissionError('原图复审期间禁止新建或重发视频')
-            if origin.get('action')=='frame_cut_repair':
+            if origin.get('action') in ('frame_cut_repair','frame_patch'):
                 raise PermissionError('首帧衔接修复期间禁止新建或重发视频')
             if origin.get('action') in ('review_download','preview_failed','review_edit') or preview_action(origin):
                 raise PermissionError('复核已下载视频期间只允许本地审片和剪辑，禁止新建或重发视频')
@@ -73,8 +77,9 @@ def _action_links(store, db):
         if (not edge or after['paused'] or not before['engine_id'] or edge.get('from')!=before['engine_id']
                 or after['stage']!='视频' or after['active'] or after['settled'] or after['status']=='blocked'):
             continue
-        if before['active'] or (not before['paused'] and not before['settled'] and before['status']!='blocked'
-                               and before['stage'] not in ('剪辑','完成')):
+        # A paused or blocked source still owns the action. Its absence must
+        # never be interpreted as an independent start for the receiver.
+        if before['active'] or (not before['settled'] and before['stage'] not in ('剪辑','完成')):
             waiting.add(after['id'])
         else:
             followers[before['id']]=after['segment_id']
@@ -117,10 +122,9 @@ def ready_segments(store, db, exclude=(), *, waiting=None):
 def _queue_ready(store, db, p, job, decision, previous, *, after_video=None):
     excluded = {decision.get('segment_id')}
     if decision['outcome']=='waiting_provider':
-        for eid in decision['evidence_ids']:
-            row = db.execute('SELECT segment_id FROM jobs WHERE id=?',(eid,)).fetchone()
-            if row:
-                excluded.add(row[0])
+        # ready_segments already filters individual in-flight shots and
+        # their followers. A sibling may still be ready in the same segment.
+        excluded.clear()
     if decision['outcome']=='waiting_visual_review':
         for eid in decision['evidence_ids']:
             row = db.execute('SELECT payload FROM events WHERE id=?',(eid,)).fetchone()
@@ -150,10 +154,12 @@ def _enqueue_targets(store, db, p, job_id, ids, previous):
             AND kind='local_continuation' AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.action') END='continue_ready'"""):
         pending=json.loads(row[0])
         versions = pending.get('segment_versions') or {}
-        if pending.get('script_id') == p['script_id'] and any(
-                sid in targets and versions.get(sid) == targets[sid]
-                for sid in pending.get('segment_ids') or ()):
-            return True
+        if pending.get('script_id') == p['script_id']:
+            for sid in pending.get('segment_ids') or ():
+                if sid in targets and versions.get(sid) == targets[sid]:
+                    del targets[sid]
+    ids = [sid for sid in ids if sid in targets]
+    if not ids:return True
     fingerprint = store.production_fingerprint(db)
     if (previous.get('action')=='continue_ready' and previous.get('fingerprint')==fingerprint
             and previous.get('segment_ids')==ids):
@@ -243,7 +249,7 @@ def _queue_cut_repair(store,db,path,p,job,decision,previous):
 def _block_segment(store,db,path,p,job,decision,previous):
     sid = decision['segment_id']
     reason = decision['reason'][:500]
-    # Preserve earlier, more specific findings, including price and review evidence.
+    # Preserve earlier, more specific findings, including review evidence.
     db.execute("""UPDATE segments SET status='blocked',issue=?
                   WHERE id=? AND version=? AND status!='blocked' AND stage!='完成'""",
                (reason,sid,decision['segment_version']))
@@ -426,6 +432,17 @@ def on_exit(store, db, path, job, state, decision, progress, stop, recoverable_e
     if all_paused(db) and not disconnected:
         return
     previous = _origin(db,job)
+    from . import frame_patch
+    if frame_patch.on_exit(store,db,path,p,job,previous,decision,state,detail):
+        return
+    if (job['request_key'] or '').startswith('local:parallel-'):
+        from . import parallel
+        parallel.on_exit(store, db, p, job, decision, state, detail)
+        return
+    if previous.get('action')=='parallel_merge' and decision and decision['outcome']=='done':
+        from . import parallel
+        if parallel.after_merge(store,db,p,job,previous):
+            return
     if decision and decision.get('segment_id') and paused(db, decision['segment_id']):
         # The worker's receipt is retained. A pause is not evidence of a broken shot.
         if not previous.get('review_stop') and previous.get('action') not in ('frame_cut_repair','review_edit'):
@@ -454,7 +471,7 @@ def on_exit(store, db, path, job, state, decision, progress, stop, recoverable_e
                         job_id=job['id'],reason=str(detail or reason)[:500]),'pending')
             return
     if decision:
-        waiting = decision['outcome'] in ('waiting_visual_review','waiting_provider')
+        waiting = decision['outcome'] in ('waiting_visual_review','waiting_provider','waiting_dependency')
         preview = decision['outcome']=='done' and p['state']=='预览完成' and db.execute(
             """SELECT 1 FROM assets WHERE kind='preview' AND script_id=? AND state IN ('candidate','selected')
             AND id IN (SELECT value FROM json_each(?))""",(p['script_id'],json.dumps(decision['evidence_ids']))).fetchone()
@@ -484,6 +501,9 @@ def on_exit(store, db, path, job, state, decision, progress, stop, recoverable_e
             # production range, leaving any held neighbours at the paper cut.
             _queue_ready(store,db,p,job,decision,previous)
             return
+    if decision and decision.get('reference_observations'):
+        # A newly verified batch is progress even when the asset bytes stay identical.
+        previous = dict(previous, attempt=0)
     _general(store,db,job,p,path,previous,state,recoverable_exit,detail)
 
 
@@ -503,7 +523,6 @@ def _general(store,db,job,p,path,previous,state,recoverable_exit,detail):
     elif recoverable_exit or p['state'] != '预览完成' or store.has_segment_work(db) or stale_work:
         unknown=db.execute("SELECT 1 FROM jobs WHERE kind IN ('video','video_retake') AND state='unknown' LIMIT 1").fetchone()
         waiting=db.execute("SELECT 1 FROM jobs WHERE kind IN ('video','video_retake') AND state IN ('submitting','submitted','running') LIMIT 1").fetchone()
-        price_wait=store.has_price_or_budget_wait(db)
         other_work=store.has_segment_work(db) or stale_work
         blocked_preview=store.needs_blocked_preview(db,p['script_id'])
         preview_work=not partial and bool(((waiting or unknown) and store.needs_waiting_video_preview(db,p['script_id'])) or blocked_preview)
@@ -521,7 +540,7 @@ def _general(store,db,job,p,path,previous,state,recoverable_exit,detail):
             # Never wake a generic worker solely to wait for the same take.
             _queue_ready(store,db,p,job,{'outcome':'done'},previous)
             return
-        if recoverable_exit or other_work or (not waiting and not unknown and not price_wait):
+        if recoverable_exit or other_work or (not waiting and not unknown):
             fingerprint=store.production_fingerprint(db)
             attempt=previous.get('attempt',0)+1 if previous.get('fingerprint')==fingerprint else 1
             if attempt<=2:

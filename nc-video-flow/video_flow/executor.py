@@ -7,7 +7,6 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from decimal import Decimal
 from pathlib import Path
 from .engine import ENGINE, environment, python_binary, project_engine_dir
 from .worker import redact
@@ -55,12 +54,14 @@ def preview_media_snapshot(production, shots, takes, config):
     return result
 
 
-def skipped_newer_take_issues(production, clips):
+def skipped_newer_take_issues(production, clips, picks=None):
     """Explain why a provisional cut retained an older usable take."""
     takes=read_takes(production)
     root=production.resolve();issues=[]
     for clip in clips:
         selected=clip.get('take');shot=clip.get('shot')
+        if selected and (picks or {}).get(shot)==selected:
+            continue
         matching=[t for t in takes if t.get('shot_id')==shot]
         index=next((i for i,t in enumerate(matching) if t.get('id')==selected),None) if selected else -1
         if index is None:continue
@@ -188,7 +189,14 @@ def preview_silent_dialogue_issues(output, shots, clips, ffmpeg):
             row=dict(shot=name,start=offset,end=end,source_in=source,source_out=out,
                      placeholder=bool(clip.get('placeholder')),dialogue=lines,
                      decision=clip.get('decision'),padding=clip.get('padding'))
+            if 'audio_in' in clip:
+                row['audio_in'] = clip['audio_in']
             timeline.append(row)
+            # A missing take already has a placeholder finding. Keep its time
+            # on the timeline without requesting a review of synthetic silence.
+            if row['placeholder']:
+                offset=end
+                continue
             windows=dialogue_windows(lines,row,offset,end)
             # Legacy manifests lack the source out point. Only an explicit
             # range can establish that an edit retained every dialogue window.
@@ -199,9 +207,12 @@ def preview_silent_dialogue_issues(output, shots, clips, ffmpeg):
                 label='标注' if win['timing_source']=='marked' else '规划'
                 if win['trimmed']:
                     issues.append(f'{name}：对白{label}区间被裁切，需试听核对')
-                if win['start'] is None or win['end']-win['start']<.5 or row['placeholder']:
+                # A complete, marked exclamation can be shorter than the
+                # half-second silence heuristic. It still has a usable window.
+                if win['start'] is None or (win['end']-win['start']<.5 and not (
+                        win.get('complete') and win['timing_source']=='marked')):
                     issues.append(f'{name}：对白缺少可用时间窗口，静音检查未覆盖')
-                else:
+                elif win['end']-win['start'] >= .5:
                     has_windows=True
             offset=end
         if has_windows:
@@ -218,20 +229,23 @@ def preview_silent_dialogue_issues(output, shots, clips, ffmpeg):
 
 
 def _managed_plan(production, engine_id):
-    from .payment import spec
-    from .pricing import quote
+    from .payment import request_spec
     script = ENGINE / 'skills/nc-drama/scripts/video.py'
     result = subprocess.run([python_binary(), str(script), 'plan', str(production), engine_id, '--managed-plan'],
                             cwd=production, env=environment(provider=False), capture_output=True, text=True, timeout=30)
     if result.returncode:
         raise ValueError('无法核对引擎视频请求，未提交')
     body = json.loads(result.stdout)
-    return body, quote(*spec(body))
+    return body, request_spec(body)
 
 
 def submit(store, project_id, job_id):
     from .compatibility import require_compatible
+    from .store import VideoSettingsPending
+    from .synchronize import sync_video
     require_compatible()
+    if not sync_video(store,project_id):
+        raise VideoSettingsPending('视频设置正在同步，保留排队任务')
     project = store.get(project_id)
     production = project_engine_dir(project)
     provider=production/'provider.json'
@@ -243,6 +257,10 @@ def submit(store, project_id, job_id):
             actual=json.loads(provider.read_text(encoding='utf-8'))
             require_target(actual)
             if (actual.get('model'),actual.get('resolution')) != (project['video_model'],project['video_resolution']):
+                with store.connect(store.path_for(project_id)) as db:
+                    current = db.execute('SELECT video_model,video_resolution FROM project').fetchone()
+                    if tuple(current) != (project['video_model'],project['video_resolution']):
+                        raise VideoSettingsPending('视频规格已更新，保留排队任务')
                 raise ValueError('引擎视频配置与项目设置不一致，请先同步')
         except (OSError,TypeError,json.JSONDecodeError) as exc:
             raise ValueError('无法核对引擎视频配置') from exc
@@ -254,7 +272,7 @@ def submit(store, project_id, job_id):
         single_policy=policy(db)
         if single_policy and not store.owns_run(db):
             from .store import Conflict
-            raise Conflict('单次项目仅允许对应的单项目服务核价和预留')
+            raise Conflict('单次项目仅允许对应的单项目服务核对和登记视频规格')
     planned = None
     if single_policy:
         from .store import Conflict
@@ -264,17 +282,13 @@ def submit(store, project_id, job_id):
         planned = _managed_plan(production, shot['engine_id'])
         from .runtime_settings import require_enabled
         require_enabled()
-    single_quote = planned[1] if planned else None
+    single_spec = planned[1] if planned else None
     try:
-        job = store.begin_video_submission(project_id, job_id, require_storyboard=True, single_run_quote=single_quote)
-    except SegmentPaused:
+        job = store.begin_video_submission(project_id, job_id, require_storyboard=True, single_run_spec=single_spec)
+    except (SegmentPaused, VideoSettingsPending):
         raise
     except ValueError as exc:
         store.note_queued_video_block(project_id, job_id, str(exc))
-        if getattr(exc,'budget_snapshot',None):
-            blocked=next((item for item in project['jobs'] if item['id']==job_id),None)
-            if blocked:
-                store.note_budget_block(project_id,blocked['segment_id'],blocked['shot_id'],exc.budget_snapshot)
         raise
     try:
         return _submit_claimed(store,project_id,job_id,project,production,job,planned)
@@ -298,33 +312,33 @@ def _submit_claimed(store,project_id,job_id,project,production,job,planned=None)
         return
     cmd = [python_binary(), str(script), 'submit', str(production), job['engine_id']]
     if job['kind'] == 'video_retake': cmd += ['--retake', '--issue-key', job['issue_key']]
-    from .payment import authorize, matching_take, no_submission_trace, spec, quoted_spec
+    from .payment import authorize, matching_take, no_submission_trace, spec, spec_values
     try:
-        body, current_quote = planned or _managed_plan(production, job['engine_id'])
+        body, current_spec = planned or _managed_plan(production, job['engine_id'])
         detail = job.get('detail') or ''
         confirmation = json.loads(detail).get('retry_confirmation') if '"retry_confirmation"' in detail else None
         if confirmation and confirmation['plan_id'] != _retry_id(
-                project, confirmation['retry_of'], job, job['kind'], body, current_quote, confirmation.get('asset'),
+                project, confirmation['retry_of'], job, job['kind'], body, current_spec, confirmation.get('asset'),
                 confirmation['previous_job']):
             from .store import Conflict
-            raise Conflict('重试规格或报价已变化，请刷新后重新确认')
+            raise Conflict('重试规格已变化，请刷新后重新确认')
         if job['kind'] == 'video_retake' or planned:
-            reserved = json.loads(job['detail'])['pricing']
-            if spec(body) != quoted_spec(reserved) or Decimal(str(current_quote['amount'])) > Decimal(job['cost']):
-                raise ValueError('引擎规格或报价超出预留')
+            reserved = json.loads(job['detail'])['spec']
+            if spec(body) != spec_values(reserved):
+                raise ValueError('引擎规格与确认不符')
         from .runtime_settings import require_enabled
         require_enabled()
         if not store.validate_video_handoff(project_id,job_id):
             return
-        authorization = authorize(store, project_id, job, body['_managed_request'], current_quote)
+        authorization = authorize(store, project_id, job, body['_managed_request'], current_spec)
         if authorization is None:
             return
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError, subprocess.TimeoutExpired) as exc:
         from .store import Conflict
-        reason = str(exc) if isinstance(exc, Conflict) or str(exc).startswith('价格待核实') else '视频规格、请求摘要或最新价格无法核对，或最新报价超过预留'
+        reason = str(exc) if isinstance(exc, Conflict) else '视频规格或请求摘要无法核对'
         store.video_receipt(project_id, job_id, 'failed', detail=reason + '；未提交')
         return
-    env = environment()
+    env = environment(provider=authorization['target']['kind'])
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     # The engine consumes this one-use, shot-specific handoff under its project lock.
     # The database task is already in `submitting`; crashes stay unknown, never replayed.
@@ -381,7 +395,7 @@ def poll(store, project_id, job_id):
 
     def invoke(action, production, job, take):
         try:
-            env = environment(provider=action=='poll')
+            env = environment(provider=take.get('provider', {}).get('kind') if action=='poll' else False)
             env['PYTHONDONTWRITEBYTECODE'] = '1'
             for name in ('ffmpeg', 'ffprobe'):
                 binary = ENGINE / '.venv/bin' / name
@@ -546,11 +560,18 @@ def render_preview(store, project_id, job_id, started_job=None):
     inputs={'order':actual,'engine':engine_inputs,'media':media_snapshot,'review':review_integrity_before}
     try:
         decisions=source_edit.payload(store,project_id,job)
-        clips=json.loads(decisions)['clips'] if decisions else None
+        cut = json.loads(decisions) if decisions else {}
+        clips = cut.get('clips')
+        from .take_choice import preview_picks
+        picks=preview_picks(project,clips)
+        if picks:
+            inputs['take_picks']=picks
         if project.get('api_seconds'):
             with store.connect(Path(project['path'])) as db:
-                source_edit.validate_cut(db, project, config, {'shots': shots}, clips)
+                source_edit.validate_cut(db, project, config, {'shots': shots}, clips, version=cut.get('version', 1))
         if decisions:
+            if cut['version'] == 2:
+                inputs['cut_version'] = 2
             inputs['cut_decisions_sha256']=hashlib.sha256(decisions).hexdigest()
             inputs['source_fps']=source_edit.frame_rate(config.get('fps'))
             inputs['source_windows']=source_edit.windows(clips,inputs['source_fps'])
@@ -561,9 +582,9 @@ def render_preview(store, project_id, job_id, started_job=None):
             # through edit.py and persists the receipt before releasing it.
             subprocess.run([python_binary(),'-I','-B',str(Path(preview_runner.__file__).resolve()),
                             job_id,str(production),str(Path(project['path'])/'drafts'),str(script),str(fd),
-                            *(['--decisions'] if decisions else [])],
+                            *(['--decisions'] if decisions else ['--picks'] if picks else [])],
                            cwd=production,env=env,start_new_session=True,pass_fds=(fd,),
-                           **({'input':decisions} if decisions else {'stdin':subprocess.DEVNULL}),
+                           **({'input':decisions or json.dumps(picks).encode()} if decisions or picks else {'stdin':subprocess.DEVNULL}),
                            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     except FileExistsError:
         # A concurrent invocation with the same ticket may already own the file.
@@ -598,7 +619,11 @@ def publish_preview(store,project,job,production,output,inputs,proof):
             issues.append(str(clip.get('shot')) + '：' + '、'.join(clip['issues']))
         if clip.get('review')=='uninspected':
             issues.append(str(clip.get('shot')) + '：动态和声音待检查')
-    issues.extend(skipped_newer_take_issues(production,clips))
+    picks=inputs.get('take_picks',{})
+    actual_takes={c.get('shot'):c.get('take') for c in clips}
+    if any(actual_takes.get(name)!=take for name,take in picks.items()):
+        raise ValueError('预览与选片不符，未发布')
+    issues.extend(skipped_newer_take_issues(production,clips,picks))
     issues.extend(waiting_video_issues(project,clips,issues))
     issues.extend(failed_video_issues(project,clips,issues))
     issues.extend(preview_timeline_issues(project,manifest))
@@ -617,29 +642,35 @@ def publish_preview(store,project,job,production,output,inputs,proof):
         issues.extend(audio_issues)
     audio_fingerprint=hashlib.sha256(json.dumps([engine_inputs,media_snapshot,audio_issues],ensure_ascii=False,sort_keys=True).encode()).hexdigest() if audio_issues else None
     preview={'path':str(output.relative_to(Path(project['path']))),'script_id':job['script_id'],'issues':'；'.join(issues),
-             'creative_version':config.get('creative_version',1),'film_review':config.get('film_review'),
+             'creative_version':config.get('creative_version',1),
+             # Continuous takes share one edit pass. Keep the independent
+             # silent screening only for projects that were built around it.
+             'film_review':None if config.get('continuous_takes') == 1 else config.get('film_review'),
              'preview_job_id':job_id,'output_sha256':proof['output_sha256'],'manifest_sha256':proof['manifest_sha256']}
     store.finish_preview(project_id,job_id,preview=preview,engine_unchanged=engine_unchanged,
                          video_review_fingerprint=review[1],audio_issue_fingerprint=audio_fingerprint,
                          invalid_reason='' if manifest_order_matches else '预览剪辑清单与看板镜头顺序不一致，输出已留作历史')
 
 
-def _retry_id(project, original, job, kind, body, pricing, asset=None, previous_job=None):
+def _retry_id(project, original, job, kind, body, spec, asset=None, previous_job=None):
     # The managed plan includes evidence of the actual prompt, provider and frame.
     fields = [project['id'], project['script_id'], project['video_model'], project['video_resolution'],
               original, previous_job, job['shot_id'], job['script_id'],
-              job['segment_version'], kind, body, str(Decimal(str(pricing['amount'])).normalize())]
+              job['segment_version'], kind, body, spec]
     if asset:
         fields.append(asset)
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
 def retry_plan(store, project_id, job_id):
-    """Quote one source and target without constructing a full board or a synthetic failed job."""
+    """Bind one source and target without constructing a full board or a synthetic failed job."""
     from .store import Conflict
     from .single_run import policy
     from .retake import target, previous_job, source
     from .video_policy import check_kind
+    from .synchronize import sync_video
+    if not sync_video(store,project_id):
+        raise Conflict('视频设置正在同步，请稍后重新获取计划')
     path=store.path_for(project_id)
     with store.connect(path) as db:
         db.execute('BEGIN')
@@ -659,18 +690,17 @@ def retry_plan(store, project_id, job_id):
         production=project_engine_dir(project)
         basis=source(db,path,production,shot,job_id) if kind=='video_retake' else None
     try:
-        body, pricing = _managed_plan(production, shot['engine_id'])
-        plan_id = _retry_id(project,job_id,intent,kind,body,pricing,basis,previous)
+        body, spec = _managed_plan(production, shot['engine_id'])
+        plan_id = _retry_id(project,job_id,intent,kind,body,spec,basis,previous)
     except (OSError,ValueError,TypeError,KeyError,ArithmeticError,subprocess.TimeoutExpired) as exc:
-        raise Conflict('无法核对视频规格或官方价格，不能重试') from exc
-    from .payment import check_shot_quote
-    check_shot_quote(project,path,shot['engine_id'],pricing)
+        raise Conflict('无法核对视频规格，不能重试') from exc
+    from .payment import check_shot_spec
+    check_shot_spec(project,path,shot['engine_id'],spec)
     return {**intent,'plan_id':plan_id,'engine_id':shot['engine_id'],'asset':basis,'previous_job':previous,
-            'model':body['model'],'resolution':body['resolution'],'duration':body['duration'],
-            'image_count':int(bool(body.get('image'))),'pricing':pricing,'automatic':False}
+            **spec,'spec':spec,'automatic':False}
 
 
-def retry(store, project_id, job_id, request_key, *, expected_plan=None, wait_id=None, source=None):
+def retry(store, project_id, job_id, request_key, *, expected_plan=None, source=None):
     existing=store.find_retry(project_id,job_id,request_key)
     if existing:return existing
     from .store import Conflict
@@ -679,7 +709,7 @@ def retry(store, project_id, job_id, request_key, *, expected_plan=None, wait_id
             raise Conflict('缺少重试确认，请刷新后重新确认')
         plan=retry_plan(store,project_id,job_id)
         if expected_plan is not None and expected_plan != plan.get('plan_id'):
-            raise Conflict('重试规格或报价已变化，请刷新后重新确认')
+            raise Conflict('重试规格已变化，请刷新后重新确认')
     except Conflict:
         existing=store.find_retry(project_id,job_id,request_key)
         if existing:return existing
@@ -687,10 +717,4 @@ def retry(store, project_id, job_id, request_key, *, expected_plan=None, wait_id
     plan['request_key']=request_key
     plan['retry_of']=job_id
     plan['confirmation_source']=source or 'board'
-    if wait_id:
-        plan['retry_wait_id']=wait_id
-    try:new_job=store.start_job(project_id,plan,require_version=expected_plan is not None)
-    except Conflict as exc:
-        if str(exc)=='视频重做预算不足' or str(exc).startswith('价格待核实'):exc.request_context=plan
-        raise
-    return new_job
+    return store.start_job(project_id,plan,require_version=True)

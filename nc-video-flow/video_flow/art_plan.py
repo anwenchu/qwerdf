@@ -14,13 +14,18 @@ def _plan(root, asset_id, scope='frame'):
 from pathlib import Path
 from common import read,local
 from art import item_for,signature,approved_asset
+import art
 root=Path(sys.argv[1]);aid=sys.argv[2];scope=sys.argv[3];p=read(root/'project.json');item=item_for(root,aid)
 if (scope=='frame') != (item.get('kind')=='frame'):raise ValueError('美术资产类型与计划范围不一致')
 refs=[]
 for rid in item.get('references',[]):
  ref=approved_asset(root,p,rid);refs.append({'asset_id':rid,'candidate_id':ref['id'],'file':str(local(root,ref['file'])),'sha256':ref['sha256']})
-print(json.dumps({'image_provider':'builtin','asset_id':aid,'kind':item.get('kind'),'prompt':p.get('style','')+'\\n'+item['prompt'],
- 'ratio':item.get('ratio',p['ratio']),'references':refs,'fingerprint':signature(root,p,item)},ensure_ascii=False))
+if p.get('continuous_takes')==1:
+ prompt=art.image_prompt(root,p,item)
+else:
+ prompt=p.get('style','')+'\\n'+(art.frame_prompt(p,item) if p.get('shot_design')==1 else item['prompt'])
+print(json.dumps({'image_provider':'builtin','asset_id':aid,'kind':item.get('kind'),'prompt':prompt,
+ 'ratio':art.image_ratio(p,item) if hasattr(art,'image_ratio') else item.get('ratio',p['ratio']),'references':refs,'fingerprint':signature(root,p,item)},ensure_ascii=False))
 """
     from .child_environment import environment as local_environment
     env=local_environment()
@@ -53,6 +58,11 @@ def existing_candidates(root, asset_id, plan_ids):
         raise Conflict('无法核对计划已有的图片候选') from exc
 
 
+def _patch_imports(db,patch_id):
+    return db.execute("""SELECT state,payload FROM events WHERE kind='art_import' AND state!='aborted'
+        AND json_extract(payload,'$.frame_patch_id')=?""",(patch_id,)).fetchall()
+
+
 def matching_candidates(db,root,asset_id,kind,scope,input_fingerprint):
     """Match prior generated plans for the same version and creative inputs."""
     ids=[];old_scripts=set()
@@ -65,6 +75,14 @@ def matching_candidates(db,root,asset_id,kind,scope,input_fingerprint):
             if kind=='art_plan' and payload.get('project_script_id',payload.get('script_id'))!=project_script:
                 old_scripts.add(row['id'])
     candidates=existing_candidates(root,asset_id,ids)
+    if scope.get('frame_patch_id'):
+        imports=_patch_imports(db,scope['frame_patch_id'])
+        if imports or candidates:
+            receipt=json.loads(imports[0]['payload']) if len(imports)==1 and imports[0]['state']=='completed' else {}
+            if (len(candidates)!=1 or not candidates[0]['file_valid'] or
+                    candidates[0]['id']!=receipt.get('candidate',{}).get('id') or
+                    candidates[0]['plan_id']!=receipt.get('request',{}).get('plan_id')):
+                raise Conflict('本轮首帧候选与导入凭据不符，不能重新出图')
     for candidate in candidates:
         if candidate['plan_id'] in old_scripts:candidate['requires_reuse_plan']=True
     return candidates
@@ -163,11 +181,21 @@ def create(store,project_id,segment_id,shot_id,version,script_id,asset_id,reques
     with engine_lock(root):
         with store.connect(path,True) as db:
             existing=db.execute('SELECT state,payload FROM events WHERE id=?',(eid,)).fetchone()
+            project,segment,_,actual_root=_context(db,path,segment_id,shot_id,version,script_id,
+                                                  engine_asset_id=asset_id,editing=not existing)
+            if not existing and segment['stage']=='视频':
+                # A resumed worker can have a different request key. Only this
+                # round's plan and its candidate may be returned to that worker.
+                existing=db.execute("""SELECT id,state,payload FROM events WHERE kind='art_plan'
+                    AND json_extract(payload,'$.frame_patch_id')=? ORDER BY rowid LIMIT 1""",
+                    (segment['frame_patch']['id'],)).fetchone()
+                if existing:eid=existing['id']
             if existing:
                 payload=json.loads(existing['payload'])
                 if payload.get('request_fingerprint')!=fingerprint:raise Conflict('请求 ID 已用于不同的首帧计划')
                 if existing['state']=='recorded':
-                    project,segment,_,actual_root=_context(db,path,segment_id,shot_id,version,script_id)
+                    if segment['stage']=='视频' and (reuse or payload.get('frame_patch_id')!=segment['frame_patch']['id']):
+                        raise Conflict('需要本次定向修复的全新首帧计划')
                     require_automatic_inputs(db,path,project,segment)
                     if root!=actual_root:raise Conflict('引擎目录已变化')
                     if store.pending_storyboard_write(db):raise Conflict('已有写入结果待核对')
@@ -180,6 +208,7 @@ def create(store,project_id,segment_id,shot_id,version,script_id,asset_id,reques
                         if (candidate['id'],candidate['sha256'])!=(payload.get('candidate_id'),payload.get('candidate_sha256')):
                             raise Conflict('复用候选已变化，请重新检查并创建新计划')
                     scope={k:request[k] for k in ('segment_id','shot_id','version','script_id','engine_asset_id')}
+                    scope['frame_patch_id']=payload.get('frame_patch_id')
                     candidates=matching_candidates(db,root,asset_id,'art_plan',scope,current.get('fingerprint'))
                     from .art_import import unresolved_isolated_import
                     if not reuse and not candidates and unresolved_isolated_import(db,'frame',script_id,asset_id,segment_id,shot_id,version):
@@ -187,7 +216,8 @@ def create(store,project_id,segment_id,shot_id,version,script_id,asset_id,reques
                     uncertain=uncertain_art_jobs(db,script_id,segment_id,shot_id,version)
                     return {'id':eid,**original,**({'existing_candidates':candidates} if candidates else {}),**({'uncertain_art_jobs':uncertain} if uncertain else {})}
                 raise Conflict('首帧计划状态无效')
-            project,segment,_,actual_root=_context(db,path,segment_id,shot_id,version,script_id)
+            if segment['stage']=='视频' and reuse:
+                raise Conflict('定向修复必须生成新图，不能通过复用计划重新绑定旧图')
             require_automatic_inputs(db,path,project,segment)
             if root!=actual_root:raise Conflict('引擎目录已变化')
             if store.pending_storyboard_write(db):raise Conflict('已有写入结果待核对')
@@ -205,6 +235,9 @@ def create(store,project_id,segment_id,shot_id,version,script_id,asset_id,reques
             plan['mode']='reuse' if reuse else 'generate'
             plan.update(segment_script_id=script_id,project_script_id=project['script_id'])
             payload={**request,'project_script_id':project['script_id'],'request_fingerprint':fingerprint,'plan':plan}
+            if segment['stage']=='视频':
+                payload['frame_patch_id']=plan['frame_patch_id']=segment['frame_patch']['id']
+                plan['frame_patch_round']=segment['frame_patch'].get('round',1)
             if reuse:
                 candidate=(_historical_candidate(db,root,request,plan,eid) if candidate_id
                            else _approved(root,asset_id))
@@ -216,6 +249,7 @@ def create(store,project_id,segment_id,shot_id,version,script_id,asset_id,reques
                 plan['candidate_id']=candidate['id'];plan['candidate_sha256']=candidate['sha256']
             store.event(db,'art_plan',payload,'recorded',eid);store.touch(db)
             scope={k:request[k] for k in ('segment_id','shot_id','version','script_id','engine_asset_id')}
+            scope['frame_patch_id']=payload.get('frame_patch_id')
             candidates=matching_candidates(db,root,asset_id,'art_plan',scope,plan.get('fingerprint'))
             from .art_import import unresolved_isolated_import
             if not reuse and not candidates and unresolved_isolated_import(db,'frame',script_id,asset_id,segment_id,shot_id,version):
@@ -224,13 +258,38 @@ def create(store,project_id,segment_id,shot_id,version,script_id,asset_id,reques
             return {'id':eid,**plan,**({'existing_candidates':candidates} if candidates else {}),**({'uncertain_art_jobs':uncertain} if uncertain else {})}
 
 
-def validate(db,plan_id,segment_id,shot_id,version,script_id,asset_id,candidate):
+def validate(db,plan_id,segment_id,shot_id,version,script_id,asset_id,candidate,*,importing=False):
     row=db.execute("SELECT payload FROM events WHERE id=? AND kind='art_plan' AND state='recorded'",(plan_id,)).fetchone()
     if not row:raise Conflict('缺少可核对的首帧生成计划或复用记录')
     p=json.loads(row['payload'])
     expected=(segment_id,shot_id,version,script_id,asset_id)
     if tuple(p.get(k) for k in ('segment_id','shot_id','version','script_id','engine_asset_id'))!=expected:
         raise Conflict('首帧计划不属于当前段落或剧本版本')
+    if p.get('frame_patch_id') or db.execute(
+            "SELECT 1 FROM segments WHERE id=? AND stage='视频' AND version=?", (segment_id,version)).fetchone():
+        from .frame_patch import active
+        patch=active(db,segment_id)
+        if (not patch or patch['id']!=p.get('frame_patch_id') or p.get('reuse')
+                or (patch['shot_id'],patch['engine_asset_id'],patch['version'])!=(shot_id,asset_id,version)):
+            raise Conflict('本次定向修复只接受目标镜头的新计划')
+        if not candidate.get('sha256') or candidate['sha256']==patch['image_sha256']:
+            raise Conflict('定向修复不能使用原首帧')
+        if any(candidate.get('sha256')==old['sha256'] or candidate.get('id')==old['candidate_id']
+               or plan_id==old['plan_id'] for old in patch.get('feedback',[])):
+            raise Conflict('定向修复不能复用未通过复审的计划或候选图片')
+        imports=_patch_imports(db,patch['id'])
+        if importing:
+            # A pending record is expected only when committing or recovering
+            # the very same import intent under the engine lock.
+            if imports and (len(imports)!=1 or imports[0]['state']!='pending'
+                            or json.loads(imports[0]['payload'])['candidate']!=candidate):
+                raise Conflict('本轮定向修复只允许导入一张新候选')
+        else:
+            receipt=json.loads(imports[0]['payload']) if len(imports)==1 and imports[0]['state']=='completed' else {}
+            record=receipt.get('candidate',{})
+            if (receipt.get('request',{}).get('plan_id')!=plan_id or
+                    any(record.get(k)!=candidate.get(k) for k in ('id','sha256','file','fingerprint','flow_plan_id'))):
+                raise Conflict('找不到定向修复候选对应的工作台导入凭据')
     validate_frame_refs(db,p)
     if p.get('reuse'):
         if not p.get('note') or p.get('candidate_id')!=candidate.get('id') or p.get('candidate_sha256')!=candidate.get('sha256'):

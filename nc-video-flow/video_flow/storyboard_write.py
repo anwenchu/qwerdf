@@ -9,7 +9,7 @@ from .engine import engine_lock, project_engine_dir, write_atomic
 from .production_script import segment_records, verify
 from .store import Conflict
 
-PROTECTED={'id','first_frame','frame_history','art_refs','selected_take','speech','timeline'}
+PROTECTED={'id','first_frame','frame_history','art_refs','selected_take','speech','timeline','directed','frame_prompt'}
 BLOCKING=('pending','conflict')
 
 
@@ -18,7 +18,7 @@ def pending(db):
     return Store.pending_storyboard_write(db)
 
 
-def _context(db, path, segment_id, version, script_id):
+def _context(db, path, segment_id, version, script_id, *, read_only=False):
     from .segment_control import require_active
     require_active(db, None)
     p=db.execute('SELECT * FROM project').fetchone()
@@ -27,7 +27,10 @@ def _context(db, path, segment_id, version, script_id):
     if db.execute("SELECT 1 FROM events WHERE kind IN ('script_impact_pending','script_sync_pending') AND state='pending'").fetchone():
         raise Conflict('剧本影响或同步尚未核对')
     if not s or s['version']!=version or s['script_id']!=script_id:raise Conflict('段落或剧本版本已变化')
-    if s['stage']!='分镜':raise Conflict('请先回退到分镜阶段')
+    if s['stage']!='分镜':
+        from .frame_patch import active
+        if not read_only or not active(db,segment_id):raise Conflict('请先回退到分镜阶段')
+        require_active(db,segment_id)
     root=project_engine_dir({**dict(p),'path':str(path)})
     workflow=root/'workflow.json'
     if workflow.is_file():
@@ -73,7 +76,7 @@ def snapshot(store, project_id, segment_id, version, script_id):
     with engine_lock(root):
         with store.connect(path) as db:
             db.execute('BEGIN')
-            project,segment,actual_root=_context(db,path,segment_id,version,script_id)
+            project,segment,actual_root=_context(db,path,segment_id,version,script_id,read_only=True)
             if root!=actual_root:raise Conflict('引擎目录已变化')
             if pending(db):raise Conflict('已有分镜写入结果待核对')
             file=root/'shots.json'
@@ -220,23 +223,38 @@ def apply(store, project_id, segment_id, version, script_id, expected, changes, 
                 rank={sid:i for i,sid in enumerate(ordered)}
                 shots.sort(key=lambda item:rank[item['id']])
             from .api_timing import dynamic, native_audio, recommend_seconds, validate_group, validate_shot
+            from .settings import minimum_seconds
             native = native_audio(root) if dynamic(p) else True
             planned = {}
-            if created and dynamic(p):
+            cfg = json.loads((root/'project.json').read_bytes()) if created and p['api_seconds'] else {}
+            if created and (dynamic(p) or cfg.get('studio_direction') == 1):
                 from .duration_plan import planned_lengths
                 planned = planned_lengths(db, p, segment_id, [sid for sid in ordered if sid in allowed])
+            inherited = {}
+            if (planned and set(created) == allowed and not s['paused']
+                    and all(clip.get('from_paper') and 'edit' in clip for clip in planned.values())
+                    and cfg.get('continuous_takes') == 1):
+                inherited = planned
+                if dynamic(p) and all('edit' not in fields for fields in changes.values()):
+                    changes = {sid: dict(fields, edit=planned[sid]['edit']) for sid, fields in changes.items()}
+            if changes and not s['paused']:
+                from .scene_direction import apply_direction
+                changes = apply_direction(root, shots, changes, inherited)
             old={};new={}
             for shot_id, fields in changes.items():
                 matches=[x for x in shots if isinstance(x,dict) and x.get('id')==shot_id]
                 if len(matches)!=1:raise Conflict('引擎镜头不存在或重复')
                 shot=matches[0]
                 if dynamic(p) and (fields.get('seconds') == 'auto' or (shot_id in created and 'seconds' not in fields)):
-                    length = recommend_seconds({**shot, **fields}, native=native)
+                    length = max(minimum_seconds(p), recommend_seconds({**shot, **fields}, native=native))
                     plan = planned.get(shot_id)
-                    if (plan and 'seconds' not in fields and fields['edit'] == plan['edit']
+                    if (plan and not plan.get('from_paper') and 'seconds' not in fields and fields['edit'] == plan['edit']
                             and fields.get('beat_refs') == plan.get('beat_refs')):
                         length = max(length, plan['seconds'])
                     fields = dict(fields, seconds=length)
+                if (dynamic(p) and 'seconds' in fields and type(fields['seconds']) is int
+                        and fields['seconds'] < minimum_seconds(p) and (shot_id in created or fields['seconds'] != shot.get('seconds'))):
+                    raise Conflict(f"{shot_id} 当前模型原片至少 {minimum_seconds(p)} 秒，剪入范围用 edit.in 和 edit.out 指定")
                 old[shot_id]={k:{'exists':k in shot,'value':shot.get(k)} for k in fields}
                 shot.update(fields);new[shot_id]=fields
                 if p['api_seconds']:
@@ -247,7 +265,8 @@ def apply(store, project_id, segment_id, version, script_id, expected, changes, 
                     if len(group) != len(allowed):
                         raise Conflict('暂停段需一次补全本段缺失的镜头结构')
                     _check_held_structure(db, root, p, s, group, changes, created, native)
-                if len(group) == len(allowed):
+                # An empty board can receive the coordinator's verified script metadata first.
+                if allowed and len(group) == len(allowed):
                     validate_group(p['api_seconds'], s, group, dynamic=dynamic(p), native=native)
             if not created and all(old[sid][key]['exists'] and old[sid][key]['value']==value
                                    for sid,fields in new.items() for key,value in fields.items()) and all(
@@ -329,10 +348,13 @@ def recover(store, projects=None):
                                     if affected:store.schedule_art_followup(db,project['id'],affected)
                                 else:state='conflict'
                             elif row['kind']=='art_bind':
-                                from .art_bind import _approved, _register
+                                from .art_bind import _approved, _register, _check_selection
                                 segment=db.execute('SELECT * FROM segments WHERE id=?',(payload['segment_id'],)).fetchone()
                                 shot=db.execute('SELECT * FROM shots WHERE id=? AND segment_id=?',(payload['shot_id'],payload['segment_id'])).fetchone()
                                 asset=(path/payload['asset_path']).resolve()
+                                patch_id=payload.get('frame_patch_id')
+                                if patch_id and segment and (segment['paused'] or db.execute('SELECT paused FROM project').fetchone()[0]):
+                                    continue
                                 try:
                                     selected=_approved(root,payload['engine_asset_id'])
                                     from .art_plan import validate as validate_plan
@@ -341,10 +363,21 @@ def recover(store, projects=None):
                                            and _hash(asset.read_bytes())==payload['asset_sha256']
                                            and selected.get('id')==payload['candidate_id']
                                            and selected.get('sha256')==payload['asset_sha256'])
+                                    if valid and patch_id:
+                                        from .frame_patch import require_target
+                                        # The durable file matches this intent. Make it visible to
+                                        # require_target in this transaction only; a failed check
+                                        # changes the same row to conflict before commit.
+                                        db.execute("UPDATE events SET state='completed' WHERE id=?",(row['id'],))
+                                        patch=require_target(db,path,payload['segment_id'],payload['shot_id'],
+                                                             payload['version'],payload['script_id'])
+                                        _check_selection(db,patch,payload['plan_id'],selected)
+                                        valid=(patch_id==patch['id'] and payload['previous_asset_path']==patch['image_path']
+                                               and (root/selected['file']).resolve()==asset)
                                 except (OSError,ValueError,TypeError,KeyError):valid=False
-                                if segment and shot and segment['stage']=='首帧' and segment['version']==payload['version'] and segment['script_id']==payload['script_id'] and valid:
+                                if segment and shot and segment['stage']==('视频' if patch_id else '首帧') and segment['version']==payload['version'] and segment['script_id']==payload['script_id'] and valid:
                                     state='completed';_register(db,payload)
-                                    store.invalidate_passed_review(db,segment,'首帧绑定已恢复，需要重新审查');store.invalidate_previews(db)
+                                    store.invalidate_passed_review(db,segment,'首帧绑定已恢复，需要重新审查',frame_shot_id=payload['shot_id']);store.invalidate_previews(db)
                                 else:state='conflict'
                             elif row['kind']=='creative_write':
                                 project_state=db.execute('SELECT script_id FROM project').fetchone()
@@ -361,7 +394,11 @@ def recover(store, projects=None):
                                         if not scope_matches:
                                             state='conflict'
                                         else:
-                                            state='completed';invalidate(store,db,project['id'],payload.get('affected'))
+                                            state='completed'
+                                            if target=='project.json' and set(payload.get('after') or {})=={'bgm'}:
+                                                store.invalidate_previews(db)
+                                            else:
+                                                invalidate(store,db,project['id'],payload.get('affected'))
                                 else:state='conflict'
                             else:
                                 segment=db.execute('SELECT * FROM segments WHERE id=?',(payload['segment_id'],)).fetchone()

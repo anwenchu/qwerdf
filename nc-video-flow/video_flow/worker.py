@@ -85,7 +85,7 @@ def redaction_environment():
     """Load values only for supervisor redaction; never pass them to Codex."""
     values=dict(os.environ)
     if values.get('VIDEO_FLOW_SIMULATION')=='1':return values
-    allowed={'XAI_API_KEY','VIDEO_FLOW_BOT_WEBHOOK_KEY','VIDEO_FLOW_BOT_WEBHOOK_URL'}
+    allowed={'XAI_API_KEY','ARK_API_KEY','VIDEO_FLOW_BOT_WEBHOOK_KEY','VIDEO_FLOW_BOT_WEBHOOK_URL'}
     config=ROOT/'.env'
     if config.is_file():
         try:
@@ -138,7 +138,12 @@ def start(store, project_id, job_id):
     try:
         from .engine import prepare
         from .child_environment import environment as child_environment
-        production = prepare(project)
+        from .parallel_guard import isolated_worker
+        if isolated_worker(store, project_id, job):
+            from .engine import project_engine_dir
+            production = project_engine_dir(project)
+        else:
+            production = prepare(project)
         child_env = child_environment(codex=True)
         child_env['PYTHONPATH']=str(ROOT)
         child_env['VIDEO_FLOW_PROJECT_PATH'] = project['path']
@@ -169,14 +174,17 @@ def start(store, project_id, job_id):
 
 def _launch(store, project, job, engine, codex, child_env, task):
     project_id, job_id = project['id'], job['id']
-    from .codex_runtime import flags, launch_paths, result_prompt, settings, SCHEMA
+    from .codex_runtime import flags, launch_paths, project_options, result_prompt, settings, SCHEMA
     drafts=Path(project['path'])/'drafts'
     spec=drafts/('codex-'+job_id+'.spec.json')
     result_file=drafts/('codex-'+job_id+'.final.json')
     run_policy=project.get('single_run')
     try:
         staging,paths=launch_paths(project['path'],engine,job_id,task.images)
-        runtime=settings()
+        from .parallel_guard import isolate, isolated_worker
+        if isolated_worker(store, project_id, job):
+            isolate(project,job,paths,child_env)
+        runtime=settings(**project_options(store, drafts.parent))
         if result_file.is_symlink() or result_file.exists():
             raise ValueError('已有制作回执，禁止重复启动')
     except (OSError,ValueError):
@@ -209,9 +217,16 @@ def _launch(store, project, job, engine, codex, child_env, task):
                        'visual_attachment_dir':task.directories[0] if task.directories else None,
                        'visual_attachment_dirs':task.directories,
                        'chapters':task.chapters,'chapter_shared':task.chapter_shared,
+                       'live_chapter_models':bool(task.chapters),
                        'requires_review_images':task.requires_review_images,
                        'visual_attachment_manifest':task.manifest},out,ensure_ascii=False)
             out.flush();os.fsync(out.fileno())
+        if task.chapters:
+            # Only the supervisor needs these defaults when it starts later waves.
+            # Its child_environment allowlist strips them from the actual CLI.
+            for key in ('VIDEO_FLOW_CODEX_MODEL', 'VIDEO_FLOW_CODEX_EFFORT', 'VIDEO_FLOW_CODEX_VISION_EFFORT'):
+                if key in os.environ:
+                    child_env[key] = os.environ[key]
         process = subprocess.Popen([sys.executable,'-B','-m','video_flow.supervisor',job_id,str(spec)],
                                    stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                                    start_new_session=True,env=child_env,cwd=ROOT)
@@ -446,6 +461,28 @@ def claim_next_continuation(store,project_id,limit=8):
     return None
 
 
+def _start_group(store, project_id, claim):
+    # Launch supervisors in order, without waiting for their independent workers.
+    # Keep at most one launcher per project. Each claim rereads the user's limit.
+    for slot in range(6):
+        start_claimed(store,project_id,claim['job_id'])
+        if not claim.get('event_id','').startswith('parallel-'):
+            return
+        with store.connect(store.path_for(project_id)) as db:
+            if not db.execute("SELECT 1 FROM jobs WHERE id=? AND state='running'",(claim['job_id'],)).fetchone():
+                return
+            if not db.execute("SELECT 1 FROM events WHERE id GLOB 'parallel-*' AND state='pending'").fetchone():
+                return
+        if os.environ.get('VIDEO_FLOW_ENABLE_AUTOMATION')!='1' or slot == 5:
+            return
+        claim = store.claim_rollback(project_id)
+        if not claim:return
+        if claim.get('edit'):
+            from .executor import start_preview_thread
+            start_preview_thread(store,project_id,claim['edit'])
+            return
+
+
 def monitor_rollbacks(store, stop):
     active={};cursor=0;pool=ThreadPoolExecutor(max_workers=4,thread_name_prefix='codex-launch')
     try:
@@ -469,7 +506,7 @@ def monitor_rollbacks(store, stop):
                         from .executor import start_preview_thread
                         start_preview_thread(store,pid,claim['edit'])
                     elif claim:
-                        try:active[pid]=pool.submit(start_claimed,store,pid,claim['job_id'])
+                        try:active[pid]=pool.submit(_start_group,store,pid,claim)
                         except RuntimeError:
                             store.defer_codex_launch(pid,claim['job_id'],'Codex 启动调度暂不可用，稍后自动重试')
                 except Exception:

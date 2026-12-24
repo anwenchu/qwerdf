@@ -54,6 +54,8 @@ def poll(root, shot_id, take_id, expected=None):
         require_target(config)
     url=config['poll_url'].replace('{task_id}',urllib.parse.quote(remote,safe=''))
     response=request(url,config)
+    if config.get('kind')=='seedance' and 'id' in response and response['id']!=remote:
+        raise ValueError('方舟返回的任务编号与原任务不符')
     status=field(response,config['status_path'])
     if status in config['success_values']:
         if config.get('kind')=='grok' and response.get('video',{}).get('respect_moderation') is False:

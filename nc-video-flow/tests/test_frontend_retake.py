@@ -37,7 +37,7 @@ const asset=(id,version)=>({id,kind:'video',shot_id:'h',segment_id:'s',state:'hi
 const p={id:'project',script_id:'script-new',state:'剧本确定',paused:false,automation_enabled:true,
  shots:[shot],segments:[seg],jobs:[],events:[],assets:[asset('oldtake1',3),asset('oldtake2',5)]};
 const reply=(v,ok=true)=>({ok,json:async()=>v});
-let releasePost,releaseQuote,holdQuote=false,nonce=0,reloads=0,reject=false;
+let releasePost,releasePlan,holdPlan=false,nonce=0,reloads=0,reject=false;
 const ctx={p,document:{querySelector:node,querySelectorAll:()=>[],addEventListener(){}},
  crypto:{randomUUID:()=>String(++nonce)},setTimeout:()=>0,clearTimeout(){},
  async fetch(url,options){
@@ -50,11 +50,11 @@ const ctx={p,document:{querySelector:node,querySelectorAll:()=>[],addEventListen
   assert(url.startsWith(base)&&url.endsWith('/retake-plan'),url);
   const original=p.assets.find(a=>url===base+a.id+'/retake-plan');assert(original);
   gets.push(url);
-  if(holdQuote&&original.id==='oldtake1')await new Promise(resolve=>{releaseQuote=resolve});
+  if(holdPlan&&original.id==='oldtake1')await new Promise(resolve=>{releasePlan=resolve});
   return reply({kind:'video_retake',model:'grok-imagine-video-1.5-lite',engine_id:'S007',
    resolution:'480p',duration:8,image_count:1,segment_id:'s',shot_id:'h',script_id:'script-new',
-   segment_version:12,asset:{...original,sha256:'a'.repeat(64)},pricing:{amount:'0.37'},
-   plan_id:'quote-'+original.id});
+   segment_version:12,asset:{...original,sha256:'a'.repeat(64)},
+   plan_id:'plan-'+original.id});
  }};
 vm.createContext(ctx);
 for(const [name,code] of JSON.parse(fs.readFileSync(0,'utf8'))){
@@ -68,14 +68,14 @@ assert(!html({single_run:{}}).includes('data-retake'));
 assert(!html({legacy:true}).includes('data-retake'));
 assert(!html({},{...seg,stage:'首帧'}).includes('data-retake'));
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
-const requestQuote=id=>{
+const requestPlan=id=>{
  const button={dataset:{retake:id},closest:s=>s==='[data-retake]'?button:null};
  node('#segment-media').click(button);
 };
 const choose=async id=>{
- requestQuote(id);
+ requestPlan(id);
  await tick();
- assert(node('#modal').open,'missing retake quote dialog');
+ assert(node('#modal').open,'missing retake plan dialog');
  return node('#modal-body').innerHTML.replace(/<[^>]*>/g,' ');
 };
 (async()=>{
@@ -85,8 +85,9 @@ const choose=async id=>{
  const confirmed=await choose('oldtake2');
  assert.deepEqual(gets,['/api/projects/project/assets/oldtake1/retake-plan','/api/projects/project/assets/oldtake2/retake-plan']);
  assert.equal(posts.length,0);
- for(const term of ['S007','grok-imagine-video-1.5-lite','480p','8 秒','1 张','$0.37','重做预算','确认重做一次'])
+ for(const term of ['S007','grok-imagine-video-1.5-lite','480p','8 秒','1 张','仅授权本镜头生成一次','确认重做一次'])
   assert(confirmed.includes(term),term);
+ assert.doesNotMatch(confirmed,/预算|报价|费用/);
  const button=node('[data-submit]');
  const a=button.click(),b=button.click();
  await tick();
@@ -96,7 +97,7 @@ const choose=async id=>{
                    target:/版本\s*12/.test(confirmed),posts:posts.length},
                   {source1:true,source2:true,target:true,posts:1});
  assert.equal(posts[0].url,'/api/projects/project/assets/oldtake2/retake');
- assert.deepEqual(posts[0].data,{plan_id:'quote-oldtake2',request_key:'manual-2'});
+ assert.deepEqual(posts[0].data,{plan_id:'plan-oldtake2',request_key:'manual-2'});
  releasePost();await Promise.all([a,b]);
  assert.equal(reloads,1);assert(!node('#modal').open);
  reject=true;
@@ -104,22 +105,22 @@ const choose=async id=>{
  await node('[data-submit]').click();await tick();
  assert(!node('#modal').open);assert.equal(posts.length,2);assert.equal(reloads,1);
  assert(node('#toast').textContent.includes('刷新后重新确认'));
- assert.equal(posts[1].data.plan_id,'quote-oldtake1');
- // The old quote must not reopen a paid confirmation after the newer choice was cancelled.
- holdQuote=true;
- requestQuote('oldtake1');await tick();
+ assert.equal(posts[1].data.plan_id,'plan-oldtake1');
+ // The old plan must not reopen a paid confirmation after the newer choice was cancelled.
+ holdPlan=true;
+ requestPlan('oldtake1');await tick();
  assert(!node('#modal').open);
  assert((await choose('oldtake2')).includes('oldtake2'));
  await node('[data-cancel]').click();
- releaseQuote();await tick();
- assert(!node('#modal').open,'stale quote reopened a cancelled confirmation');
- // A different shot in this same segment must also invalidate the open quote.
- requestQuote('oldtake1');await tick();
+ releasePlan();await tick();
+ assert(!node('#modal').open,'stale plan reopened a cancelled confirmation');
+ // A different shot in this same segment must also invalidate the open plan.
+ requestPlan('oldtake1');await tick();
  p.scripts=[];p.reviews=[];
  p.shots.push({...shot,id:'other',engine_id:'S008'});
  ctx.openSegment(seg.id,'other');
- releaseQuote();await tick();
- assert(!node('#modal').open,'quote for the previous shot reopened after switching shots');
+ releasePlan();await tick();
+ assert(!node('#modal').open,'plan for the previous shot reopened after switching shots');
  assert.equal(posts.length,2);
 })().then(()=>process.stdout.write('verified')).catch(err=>{console.error(err);process.exitCode=1});
 """

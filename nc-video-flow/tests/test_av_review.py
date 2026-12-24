@@ -155,14 +155,17 @@ class ReviewTests(unittest.TestCase):
         self.assertNotIn('transcript',self.review()['clips'][0])
         with self.assertRaisesRegex(ValueError,'摘要'):av.build_report(self.root,self.video,measurements=probe)
 
-    def test_segment_preflight_blocks_only_wholly_lost_line(self):
+    def test_segment_preflight_preserves_complete_native_lines(self):
         scope={'required_beats':['B001'],'start':2,'end':3}
         shot=dict(id='S1',beat_refs=['B001'],seconds=2,edit={'in':1,'out':2})
         for a,b in [(0,1),(2,2.2)]:
             with self.assertRaisesRegex(Conflict,'计划对白完全'):
                 check_segment([dict(shot,dialogue=[dict(at=a,until=b)])],scope)
         check_segment([dict(shot,dialogue=[dict(at=0,until=.8)])],scope,native=False)
-        check_segment([dict(shot,dialogue=[dict(at=.91,until=1.5),{'text':'未计时'}])],scope)
+        for a,b in [(.91,1.5),(1.4,2.1)]:
+            with self.assertRaisesRegex(Conflict,'截断了原声对白'):
+                check_segment([dict(shot,dialogue=[dict(at=a,until=b),{'text':'未计时'}])],scope)
+        check_segment([dict(shot,dialogue=[dict(at=1,until=2),{'text':'未计时'}])],scope)
 
     def test_trial_is_bound_to_the_cut_and_cannot_silently_skip_a_line(self):
         before=self.review()

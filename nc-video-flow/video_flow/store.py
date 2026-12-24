@@ -12,7 +12,7 @@ import threading
 import uuid
 from . import run_control
 from . import board_read, project_registry
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -20,11 +20,11 @@ from pathlib import Path
 DB_NAME = '.video-flow.sqlite3'
 STAGES = ['剧本', '分镜', '首帧', '视频', '剪辑', '完成']
 TERMINAL = {'completed', 'failed', 'cancelled'}
-LOCAL_PENDING_WHERE = """kind IN ('rollback_requested','video_result','preview_failed','local_continuation')
-    AND state='pending' AND NOT (kind='local_continuation' AND EXISTS
-      (SELECT 1 FROM events b WHERE b.kind='budget_sync_pending' AND b.state='pending')
-      AND COALESCE(CASE WHEN json_valid(payload) THEN json_extract(payload,'$.reason') ELSE NULL END,'')
-        IN ('预算增加','预算预留释放后重新核对','预算预留已释放'))"""
+RETIRED_CONTINUATION = """kind='local_continuation' AND
+    COALESCE(CASE WHEN json_valid(payload) THEN json_extract(payload,'$.reason') END,'')
+        IN ('预算增加','预算预留释放后重新核对','预算预留已释放','视频价格已恢复')"""
+LOCAL_PENDING_WHERE = f"""kind IN ('rollback_requested','video_result','preview_failed','local_continuation')
+    AND state='pending' AND NOT ({RETIRED_CONTINUATION})"""
 LOCAL_READY_WHERE = LOCAL_PENDING_WHERE + ' AND next_attempt<=?'
 
 
@@ -72,7 +72,8 @@ CREATE TABLE project (id TEXT PRIMARY KEY, name TEXT NOT NULL, duration INTEGER 
  aspect TEXT NOT NULL, budget TEXT NOT NULL, state TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0,
  version INTEGER NOT NULL DEFAULT 1, script_id TEXT, created TEXT NOT NULL, updated TEXT NOT NULL,
  legacy INTEGER NOT NULL DEFAULT 0, engine_dir TEXT NOT NULL DEFAULT 'production', video_model TEXT, video_resolution TEXT, api_seconds INTEGER,
- duration_mode TEXT NOT NULL DEFAULT 'fixed');
+ duration_mode TEXT NOT NULL DEFAULT 'fixed', codex_model TEXT, codex_effort TEXT,
+ codex_speed TEXT NOT NULL DEFAULT 'standard', segment_concurrency INTEGER NOT NULL DEFAULT 3 CHECK(segment_concurrency BETWEEN 1 AND 6));
 CREATE TABLE scripts (id TEXT PRIMARY KEY, content TEXT NOT NULL, state TEXT NOT NULL,
  note TEXT NOT NULL DEFAULT '', created TEXT NOT NULL, base_script TEXT);
 CREATE TABLE segments (id TEXT PRIMARY KEY, position INTEGER NOT NULL, title TEXT NOT NULL,
@@ -103,6 +104,10 @@ CREATE INDEX assets_segment ON assets(segment_id);
 
 class Conflict(ValueError):
     pass
+
+
+class VideoSettingsPending(Conflict):
+    """An unclaimed video can wait for an engine settings write without failing."""
 
 
 class Store:
@@ -137,7 +142,7 @@ class Store:
                     try:result.append(hashlib.sha256((root/name).read_bytes()).hexdigest())
                     except FileNotFoundError:result.append('missing')
                     except OSError:result.append('unreadable')
-                with sqlite3.connect(Path(project['path'])/DB_NAME) as db:
+                with closing(sqlite3.connect(Path(project['path'])/DB_NAME)) as db, db:
                     assets=db.execute("SELECT id,path FROM assets WHERE kind IN ('image','video','preview') AND state IN ('candidate','selected') ORDER BY id").fetchall()
                 observed={}
                 result.append(tuple((asset_id,asset_file_present(project['path'],relative,observed=observed)) for asset_id,relative in assets))
@@ -173,7 +178,9 @@ class Store:
     def _migrate_schema(self, db):
         """Upgrade earlier local preview databases without overwriting existing records."""
         definitions = {
-            'project': [('legacy', 'INTEGER NOT NULL DEFAULT 0'), ('engine_dir', "TEXT NOT NULL DEFAULT 'production'"), ('video_model','TEXT'), ('video_resolution','TEXT'), ('api_seconds','INTEGER'), ('duration_mode',"TEXT NOT NULL DEFAULT 'fixed'")],
+            'project': [('legacy', 'INTEGER NOT NULL DEFAULT 0'), ('engine_dir', "TEXT NOT NULL DEFAULT 'production'"), ('video_model','TEXT'), ('video_resolution','TEXT'), ('api_seconds','INTEGER'), ('duration_mode',"TEXT NOT NULL DEFAULT 'fixed'"), ('codex_model','TEXT'),
+                        ('codex_effort','TEXT'), ('codex_speed',"TEXT NOT NULL DEFAULT 'standard'"),
+                        ('segment_concurrency','INTEGER NOT NULL DEFAULT 3 CHECK(segment_concurrency BETWEEN 1 AND 6)')],
             'shots': [('engine_id', 'TEXT')],
             'jobs': [('issue_key', 'TEXT'), ('automatic', 'INTEGER NOT NULL DEFAULT 1'), ('engine_take', 'TEXT'), ('acceptance', "TEXT NOT NULL DEFAULT 'unknown'"), ('supervisor_pid','INTEGER'), ('input_snapshot','TEXT'), ('request_fingerprint','TEXT')],
             'segments': [('video_issue', "TEXT NOT NULL DEFAULT ''"), ('paused', 'INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1))')],
@@ -255,7 +262,17 @@ class Store:
         if write and changed:
             self.refresh_snapshot(path)
 
-    def create(self, name, duration, aspect, budget, model=None, resolution=None, *, api_seconds=None, duration_mode='fixed'):
+    @staticmethod
+    def _validate_video_duration(model, api_seconds):
+        from .settings import MODELS
+        minimum = MODELS[model][1]
+        if api_seconds is not None and api_seconds < minimum:
+            raise ValueError(f'{model} 单次 API 视频时长至少为 {minimum} 秒')
+
+    def create(self, name, duration, aspect, budget=None, model=None, resolution=None, *, api_seconds=None, duration_mode='fixed',
+               codex_model=None, codex_effort=None, codex_speed='standard', segment_concurrency=3):
+        from .parallel import validate_limit
+        validate_limit(segment_concurrency)
         name = str(name or '').strip()
         if not name or len(name) > 100 or name in ('.', '..') or any(c in name for c in '/\\\0'):
             raise ValueError('项目名称无效')
@@ -277,10 +294,14 @@ class Store:
             raise ValueError('时长应为秒数')
         if (api_seconds is None and not 1 <= duration <= 3600) or aspect not in ('9:16', '16:9', '1:1'):
             raise ValueError('时长或画幅无效')
-        budget = str(amount(budget))
+        budget = '0'  # Inert legacy NOT NULL column.
+        from .codex_models import override, validate_options
+        codex_model = override(codex_model)
+        codex_effort,codex_speed = validate_options(codex_model,codex_effort,codex_speed)
         from .settings import defaults, validate
         default_model,default_resolution=defaults()
         model,resolution=validate(model or default_model,resolution or default_resolution)
+        self._validate_video_duration(model, api_seconds)
         folder = self.root / name
         n = 1
         while True:
@@ -293,10 +314,11 @@ class Store:
         project_id = uid('p')
         ts = now()
         try:
-            with sqlite3.connect(folder / DB_NAME) as db:
+            # A transaction context alone leaves the WAL open until collection.
+            with closing(sqlite3.connect(folder / DB_NAME)) as db, db:
                 db.executescript(SCHEMA)
-                db.execute('INSERT INTO project(id,name,duration,aspect,budget,state,created,updated,video_model,video_resolution,api_seconds,duration_mode) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-                           (project_id, name, duration, aspect, budget, '讨论', ts, ts,model,resolution,api_seconds,duration_mode))
+                db.execute('INSERT INTO project(id,name,duration,aspect,budget,state,created,updated,video_model,video_resolution,api_seconds,duration_mode,codex_model,codex_effort,codex_speed,segment_concurrency) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                           (project_id, name, duration, aspect, budget, '讨论', ts, ts,model,resolution,api_seconds,duration_mode,codex_model,codex_effort,codex_speed,segment_concurrency))
             project_registry._pin(folder/DB_NAME,project_id,enroll=True)
             for child in ('assets', 'outputs', 'drafts'):
                 (folder / child).mkdir()
@@ -624,7 +646,7 @@ class Store:
 
     def _snapshot(self, path):
         from . import status_document
-        with sqlite3.connect(path / DB_NAME) as db:
+        with closing(sqlite3.connect(path / DB_NAME)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute('BEGIN')
             snapshot = status_document.collect(self, db, path)
@@ -660,7 +682,7 @@ class Store:
         ts = now()
         # Capture opt-in when the notice is created. Enabling a webhook later
         # must not replay project history or take ownership of confirmations.
-        if state == 'pending' and kind in ('preview_ready','coordination_required','budget_blocked'):
+        if state == 'pending' and kind in ('preview_ready','coordination_required'):
             from .handoff import webhook_enabled
             if webhook_enabled():
                 payload = {**payload, 'notify_bot': True}
@@ -689,8 +711,23 @@ class Store:
             db.execute("UPDATE events SET state='superseded',updated=? WHERE kind='preview_ready' AND state='pending'",(now(),))
 
     @staticmethod
-    def invalidate_passed_review(db, segment, reason):
+    def invalidate_passed_review(db, segment, reason, *, frame_shot_id=None):
         """Keep review history but require a fresh review when its inputs change."""
+        if frame_shot_id and segment['stage']=='视频':
+            from .frame_patch import active
+            repair = active(db,segment['id'])
+            if repair and (repair['shot_id'],repair['version']) == (frame_shot_id,segment['version']):
+                # A new frame in the same video version supersedes only this
+                # shot's frame evidence and the segment's frame cut review.
+                for target in (frame_shot_id,None):
+                    last=db.execute("""SELECT verdict FROM reviews WHERE segment_id=? AND shot_id IS ?
+                            AND stage='首帧' AND segment_version=? AND script_id=? ORDER BY rowid DESC LIMIT 1""",
+                            (segment['id'],target,segment['version'],segment['script_id'])).fetchone()
+                    if last and last['verdict']=='pass':
+                        db.execute("""INSERT INTO reviews(id,segment_id,shot_id,stage,verdict,evidence,script_id,segment_version,created)
+                            VALUES(?,?,?,'首帧','uninspected',?,?,?,?)""",
+                            (uid('r'),segment['id'],target,reason,segment['script_id'],segment['version'],now()))
+                return
         last=db.execute('SELECT verdict FROM reviews WHERE segment_id=? AND shot_id IS NULL AND stage=? AND segment_version=? AND script_id=? ORDER BY rowid DESC LIMIT 1',
                         (segment['id'],segment['stage'],segment['version'],segment['script_id'])).fetchone()
         if not last or last['verdict']!='pass':return
@@ -756,7 +793,7 @@ class Store:
     def needs_blocked_preview(db,script_id):
         """Blocked segments can still use the last video, a frame, or a placeholder."""
         if not db.execute("""SELECT 1 FROM segments WHERE status='blocked' AND stage NOT IN ('视频','剪辑','完成')
-            AND issue NOT IN ('视频价格待核实，其他工作可继续','视频重做预算不足，其他工作可继续') LIMIT 1""").fetchone():return False
+            LIMIT 1""").fetchone():return False
         return Store.needs_waiting_video_preview(db,script_id,allow_blocked=True)
 
     @staticmethod
@@ -764,26 +801,13 @@ class Store:
         """There is local work beyond merely waiting for submitted video."""
         sql="""SELECT 1 FROM segments s WHERE s.paused=0
             AND (s.stage!='剪辑' OR NOT EXISTS (SELECT 1 FROM segments WHERE paused=1)) AND (
-            (s.stage IN ('剧本','分镜','首帧','剪辑') AND s.issue NOT IN ('视频价格待核实，其他工作可继续','视频重做预算不足，其他工作可继续')) OR
+            s.stage IN ('剧本','分镜','首帧','剪辑') OR
             (s.stage='视频' AND (
-                (s.issue NOT IN ('视频价格待核实，其他工作可继续','视频重做预算不足，其他工作可继续') AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.segment_id=s.id AND j.kind IN ('video','video_retake') AND j.state IN ('queued','submitting','submitted','running','unknown')))
+                NOT EXISTS (SELECT 1 FROM jobs j WHERE j.segment_id=s.id AND j.kind IN ('video','video_retake') AND j.state IN ('queued','submitting','submitted','running','unknown'))
                 OR EXISTS (SELECT 1 FROM shots sh WHERE sh.segment_id=s.id
                     AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.shot_id=sh.id AND j.kind IN ('video','video_retake') AND (j.state IN ('queued','submitting','submitted','running','unknown') OR (j.segment_version=s.version AND j.script_id=s.script_id AND j.state IN ('completed','failed'))))
                     AND NOT EXISTS (SELECT 1 FROM assets a WHERE a.shot_id=sh.id AND a.kind='video' AND a.state IN ('candidate','selected') AND a.segment_version=s.version AND a.script_id=s.script_id)
-                    AND NOT EXISTS (SELECT 1 FROM events e JOIN project p
-                        WHERE e.state IN ('pending','sending','accepted','delivery_unknown','delivery_rejected')
-                        AND json_extract(e.payload,'$.shot_id')=sh.id AND json_extract(e.payload,'$.script_id')=p.script_id
-                        AND ((e.kind='price_waiting' AND json_extract(e.payload,'$.segment_version')=s.version
-                              AND json_extract(e.payload,'$.segment_script_id')=s.script_id)
-                             OR (e.kind='budget_blocked' AND s.issue='视频重做预算不足，其他工作可继续'
-                                 AND NOT EXISTS (SELECT 1 FROM events bw WHERE bw.kind='budget_waiting'
-                                     AND json_extract(bw.payload,'$.shot_id')=sh.id
-                                     AND json_extract(bw.payload,'$.script_id')=p.script_id
-                                     AND json_extract(bw.payload,'$.segment_version')=s.version
-                                     AND json_extract(bw.payload,'$.segment_script_id')=s.script_id))
-                             OR (e.kind='budget_waiting' AND json_extract(e.payload,'$.segment_version')=s.version
-                                 AND json_extract(e.payload,'$.segment_script_id')=s.script_id))))
-            )))"""
+            ))))"""
         params=()
         if segment_id is not None:
             sql+=' AND s.id=?';params=(segment_id,)
@@ -792,21 +816,9 @@ class Store:
     @staticmethod
     def can_continue_segment(db, segment):
         if not segment:return False
-        if segment['status']=='blocked' and not (segment['stage']=='视频' and segment['issue'] in
-                ('视频价格待核实，其他工作可继续','视频重做预算不足，其他工作可继续')):
+        if segment['status']=='blocked':
             return False
         return Store.has_segment_work(db,segment['id'])
-
-    @staticmethod
-    def has_price_or_budget_wait(db):
-        return bool(db.execute("""SELECT 1 FROM segments s JOIN project p
-            WHERE s.paused=0 AND (s.issue='视频重做预算不足，其他工作可继续'
-            OR EXISTS (SELECT 1 FROM events e WHERE e.kind='price_waiting' AND e.state='pending'
-                AND json_extract(e.payload,'$.script_id')=p.script_id
-                AND json_extract(e.payload,'$.segment_id')=s.id
-                AND json_extract(e.payload,'$.segment_version')=s.version
-                AND json_extract(e.payload,'$.segment_script_id')=s.script_id))
-            LIMIT 1""").fetchone())
 
     @staticmethod
     def production_fingerprint(db):
@@ -841,6 +853,16 @@ class Store:
             if segment_id in versions and info.get('script_id')==versions[segment_id] and info.get('shot_id'):
                 writes.setdefault('frame-selection:'+info['shot_id'],[info.get('candidate_id'),info.get('asset_sha256')])
         segment_versions={r['id']:r['version'] for r in db.execute('SELECT id,version FROM segments')}
+        # A preview reviewer may already have marked the shot uninspected.
+        # Count the first verified sample for a take once, even if the
+        # verdict stays unchanged. Rewording a review cannot restart work.
+        for row in db.execute("""SELECT DISTINCT j.id,json_extract(e.payload,'$.video_sha256') AS sha
+                FROM events e JOIN jobs j ON j.id=json_extract(e.payload,'$.video_job_id')
+                JOIN segments s ON s.id=j.segment_id AND s.version=j.segment_version AND s.script_id=j.script_id
+                WHERE e.kind='review_video_samples' AND e.state='recorded' AND json_valid(e.payload)
+                  AND j.state='completed' AND j.kind IN ('video','video_retake')
+                  AND j.engine_take=json_extract(e.payload,'$.video_take_id')"""):
+            writes['video-sample:'+row['id']]=row['sha']
         for row in db.execute("SELECT payload FROM events WHERE kind='art_import' AND state='completed' ORDER BY rowid DESC"):
             info=json.loads(row['payload']);request=info.get('request',{});candidate=info.get('candidate',{})
             segment_id=request.get('segment_id');scope=request.get('scope')
@@ -859,6 +881,9 @@ class Store:
             key = 'engine-review:' + str(info.get('stage')) + ':' + str(sid)
             writes.setdefault(key,info.get('result_binding') or info.get('request_fingerprint'))
         payload.append(writes)
+        boundary=db.execute("""SELECT id FROM events WHERE kind='boundary_review' AND state='recorded'
+                 AND json_extract(payload,'$.script_id')=? ORDER BY rowid DESC LIMIT 1""",(current_script,)).fetchone()
+        if boundary:payload.append(boundary[0])
         plan=db.execute("SELECT payload FROM events WHERE kind='production_plan' AND state='completed' AND json_extract(payload,'$.script_id')=? ORDER BY rowid DESC LIMIT 1",(current_script,)).fetchone()
         if plan:
             info=json.loads(plan['payload']);payload.append({'production_plan':info.get('plan_sha256')})
@@ -1057,9 +1082,7 @@ class Store:
             segments = [db.execute('SELECT * FROM segments WHERE id=?', (x,)).fetchone() for x in ids]
             if any(s is None for s in segments):
                 raise ValueError('受影响段落不存在')
-            released=False
             for segment in segments:
-                released=released or any(amount(row['cost'])>0 for row in db.execute("SELECT cost FROM jobs WHERE segment_id=? AND kind='video_retake' AND state='queued'",(segment['id'],)))
                 db.execute("UPDATE segments SET script_id=?,version=version+1,stage=CASE WHEN stage='剧本' THEN '剧本' ELSE '分镜' END,status='pending',video_issue='',issue=? WHERE id=?",
                            (script_id, '新版剧本影响此段，原素材待核对', segment['id']))
                 db.execute("UPDATE assets SET state='needs_review' WHERE segment_id=? AND state IN ('selected','candidate')", (segment['id'],))
@@ -1068,9 +1091,6 @@ class Store:
             if ids:self.invalidate_previews(db)
             self.event(db, 'script_impact_reviewed', {'script_id':script_id,'base_script':json.loads(event['payload'])['base_script'],
                                                        'affected':ids,'note':str(note).strip()})
-            if released:
-                self.resume_affordable_queued_retakes(db,project_id)
-                self.reconsider_budget_waits(db,project_id)
             self.touch(db)
 
     def revision_context(self, project_id):
@@ -1128,9 +1148,7 @@ class Store:
             db.execute("UPDATE project SET script_id=?,state='制作中'", (sid,))
             db.execute("UPDATE assets SET state='needs_review' WHERE kind='reference' AND segment_id IS NULL AND state IN ('selected','candidate')")
             self.invalidate_previews(db)
-            released=False
             for segment in segments:
-                released=released or any(amount(row['cost'])>0 for row in db.execute("SELECT cost FROM jobs WHERE segment_id=? AND kind='video_retake' AND state='queued'",(segment['id'],)))
                 db.execute("UPDATE segments SET script_id=?,version=version+1,stage=CASE WHEN stage='剧本' THEN '剧本' ELSE '分镜' END,status='pending',video_issue='',issue=? WHERE id=?",
                            (sid, '剧本已修订，下游素材待核对', segment['id']))
                 db.execute("UPDATE assets SET state='needs_review' WHERE segment_id=? AND state IN ('selected','candidate')", (segment['id'],))
@@ -1143,9 +1161,6 @@ class Store:
             self.event(db,'local_continuation',{'project_id':project_id,'script_id':sid,
                 'reason':'自主修订后续作','segment_ids':ids,'base_script':base_script,
                 'fingerprint':self.production_fingerprint(db),'attempt':1},'pending','revision-continuation-'+sid)
-            if released:
-                self.resume_affordable_queued_retakes(db,project_id)
-                self.reconsider_budget_waits(db,project_id)
             self.touch(db)
         return sid
 
@@ -1183,62 +1198,90 @@ class Store:
             db.execute("UPDATE project SET paused=?,state=CASE WHEN ?=0 AND state='已接入·暂停' THEN '已接入·待处理' ELSE state END", (int(bool(paused)),int(bool(paused))))
             if not paused:
                 from .segment_control import resume_if_needed
+                from .frame_patch import video_findings, require_clear
+                # Older builds blocked a whole segment when the downloaded
+                # take failed. Reconcile only that exact review on resume.
+                for seg in db.execute("SELECT * FROM segments WHERE paused=0 AND stage='视频' AND status='blocked'").fetchall():
+                    status,issue=video_findings(db,seg)
+                    if status!='待检查' or not issue or issue!=seg['issue']:continue
+                    try:require_clear(db,seg['id'])
+                    except Conflict:continue
+                    db.execute("UPDATE segments SET status=? WHERE id=?",(status,seg['id']))
                 resume_if_needed(self, db, project, '用户恢复项目')
             self.event(db, 'paused' if paused else 'resumed', {})
             self.touch(db)
 
-    def set_budget(self, project_id, value):
-        new_budget = str(amount(value)); path = self.path_for(project_id)
-        with self.connect(path, True) as db:
-            p = db.execute('SELECT * FROM project').fetchone()
-            if amount(new_budget)==amount(p['budget']):return
-            increased=amount(new_budget)>amount(p['budget'])
-            db.execute('UPDATE project SET budget=?', (new_budget,))
-            db.execute("UPDATE events SET state='superseded',updated=? WHERE kind='budget_sync_pending' AND state='pending'", (now(),))
-            if not p['legacy']:
-                self.event(db, 'budget_sync_pending', {'budget':new_budget}, 'pending')
-            if increased:
-                self.resume_affordable_queued_retakes(db,project_id)
-                self.reconsider_budget_waits(db,project_id)
-            cleared=db.execute("""UPDATE segments SET status='pending',issue=''
-                WHERE issue='视频重做预算不足，其他工作可继续' AND NOT EXISTS (
-                    SELECT 1 FROM jobs j WHERE j.segment_id=segments.id AND j.kind='video_retake'
-                    AND j.state='queued' AND j.segment_version=segments.version AND j.script_id=segments.script_id
-                    AND CASE WHEN json_valid(j.detail) THEN COALESCE(json_extract(j.detail,'$.blocked_reason'),'') ELSE j.detail END LIKE '%预算不足%')""").rowcount if increased else 0
-            if increased and not db.execute("SELECT 1 FROM segments WHERE issue='视频重做预算不足，其他工作可继续' LIMIT 1").fetchone():
-                db.execute("UPDATE events SET state='superseded',updated=? WHERE kind='budget_blocked' AND state IN ('pending','delivery_unknown','delivery_rejected','accepted')", (now(),))
-            if cleared and not p['legacy'] and not p['paused'] and p['state']!='讨论' and p['script_id']:
-                active=db.execute("SELECT 1 FROM jobs WHERE kind='codex' AND state IN ('queued','running','unknown') LIMIT 1").fetchone()
-                from .local_claim import next_event
-                pending=next_event(db,ready=False)
-                handoff=run_control.current_handoff(db)
-                if p['state']=='预览完成':db.execute("UPDATE project SET state='制作中'")
-                if not active and not pending and not handoff:
-                    self.event(db,'local_continuation',{'project_id':project_id,'script_id':p['script_id'],
-                               'fingerprint':self.production_fingerprint(db),'attempt':1,'reason':'预算增加'},'pending')
-            self.event(db, 'budget_changed', {'budget':new_budget})
-            self.touch(db)
-
     def set_video_settings(self, project_id, model, resolution):
-        from .settings import validate
-        model,resolution=validate(model,resolution)
+        return self.set_model_settings(project_id, dict(video_model=model, video_resolution=resolution))
+
+    def set_segment_concurrency(self, project_id, limit, expected=None):
+        from .parallel import validate_limit
+        from .single_run import policy
+        validate_limit(limit)
+        if expected is not None:
+            validate_limit(expected)
+        with self.connect(self.path_for(project_id), True) as db:
+            project = db.execute('SELECT * FROM project').fetchone()
+            if project['legacy'] or policy(db):
+                raise Conflict('只读项目和单次执行项目不支持并行制作')
+            previous = project['segment_concurrency']
+            if expected is not None and previous != expected:
+                raise Conflict('并发数已在其他窗口修改，请刷新后再保存')
+            if limit != previous:
+                db.execute('UPDATE project SET segment_concurrency=?', (limit,))
+                self.event(db, 'segment_concurrency_changed', dict(previous=previous, segment_concurrency=limit))
+                self.touch(db)
+
+    def set_model_settings(self, project_id, changes):
+        """Save both choices together. Only a video already being submitted keeps its active spec."""
+        from . import codex_models, settings
+        from .single_run import policy
+        fields = {'codex_model','codex_effort','codex_speed','video_model','video_resolution'}
+        expected = changes.get('expected', {})
+        if (not fields.intersection(changes) or set(changes) - fields - {'expected'}
+                or not isinstance(expected, dict) or set(expected) - fields):
+            raise ValueError('请提供有效的项目模型设置')
         path=self.path_for(project_id)
         with self.connect(path,True) as db:
-            project=db.execute('SELECT * FROM project').fetchone()
+            project=dict(db.execute('SELECT * FROM project').fetchone())
             if project['legacy']:
                 raise Conflict('旧项目尚未完成接入核对')
-            if db.execute("SELECT 1 FROM jobs WHERE kind IN ('video','video_retake') AND state IN ('queued','submitting')").fetchone():
-                raise Conflict('有视频任务正排队或提交，请等待后再修改模型')
-            if (project['video_model'],project['video_resolution'])==(model,resolution):
-                return
-            from .single_run import policy
-            if policy(db):
+            settings.apply_next_video(db, project)
+            current = settings.effective(project, path)
+            before = dict(codex_model=project['codex_model'] or '', codex_effort=project['codex_effort'] or '',
+                          codex_speed=project['codex_speed'], video_model=current[0], video_resolution=current[1])
+            if any(before[key] != value for key,value in expected.items()):
+                raise Conflict('项目模型已在其他窗口修改，请刷新后再保存')
+            codex = codex_models.override(changes.get('codex_model', project['codex_model']))
+            target = current
+            if 'video_model' in changes or 'video_resolution' in changes:
+                target = settings.validate(changes.get('video_model',current[0]), changes.get('video_resolution',current[1]))
+            if target != current and policy(db):
                 raise Conflict('单次执行的授权规格已固定，不能修改视频模型或分辨率')
-            db.execute('UPDATE project SET video_model=?,video_resolution=?',(model,resolution))
-            db.execute("UPDATE events SET state='superseded',updated=? WHERE kind='video_settings_sync_pending' AND state='pending'",(now(),))
-            self.event(db,'video_settings_sync_pending',{'model':model,'resolution':resolution},'pending')
-            self.event(db,'video_settings_changed',{'model':model,'resolution':resolution})
-            self.touch(db)
+            effort = changes.get('codex_effort',project['codex_effort'])
+            speed = changes.get('codex_speed',project['codex_speed'])
+            if {'codex_model','codex_effort','codex_speed'}.intersection(changes):
+                effort,speed = codex_models.validate_options(codex,effort,speed)
+            if (codex,effort,speed) != (project['codex_model'],project['codex_effort'],project['codex_speed']):
+                db.execute('UPDATE project SET codex_model=?,codex_effort=?,codex_speed=?',(codex,effort,speed))
+                self.event(db,'codex_model_changed',dict(model=codex,effort=effort,speed=speed))
+            if target != current:
+                self._validate_video_duration(target[0], project['api_seconds'])
+                payload = dict(model=target[0], resolution=target[1])
+                db.execute("""UPDATE events SET state='superseded',updated=? WHERE state='pending'
+                              AND kind IN ('video_settings_next','video_settings_sync_pending')""", (now(),))
+                # The payment permit and engine preflight reuse the project row until
+                # a receipt arrives. Record the user's next choice separately then.
+                if settings.submitting(db):
+                    kind = 'video_settings_next'
+                else:
+                    kind = 'video_settings_sync_pending'
+                    db.execute('UPDATE project SET video_model=?,video_resolution=?',target)
+                self.event(db,kind,payload,'pending')
+                self.event(db,'video_settings_changed',payload)
+            if db.total_changes:
+                self.touch(db)
+            return target != current
 
     @contextmanager
     def _timeline_write(self, path):
@@ -1658,11 +1701,14 @@ class Store:
         return ('video-v1:'+hashlib.sha256(json.dumps(entries,ensure_ascii=False).encode()).hexdigest()) if present else None
 
     @staticmethod
-    def first_frame_problem(db,path,project,segment,allow_prior=False,*,review_version=None,unlinked_shot=None):
+    def first_frame_problem(db,path,project,segment,allow_prior=False,*,review_version=None,unlinked_shot=None,only_shot=None):
         """Check each current shot's recorded frame binding and actual bytes."""
         from .engine import project_engine_dir
         from .frame_resolutions import bound_problem
-        version=review_version if review_version is not None else segment['version']-int(allow_prior)
+        from .frame_patch import review_versions
+        repaired = review_versions(db,segment)
+        baseline=review_version if review_version is not None else segment['version']-int(allow_prior)
+        if repaired:baseline=segment['version']-1
         root=project_engine_dir({**dict(project),'path':str(path)})
         try:
             data=json.loads((root/'shots.json').read_text(encoding='utf-8'))
@@ -1672,8 +1718,12 @@ class Store:
             return '无法读取引擎首帧绑定，请先核对'
         shots=db.execute('SELECT id,engine_id,position FROM shots WHERE segment_id=? ORDER BY position,id',(segment['id'],)).fetchall()
         if not shots:return '该段尚无镜头，不能进入视频阶段'
+        if repaired and not repaired <= {r['id'] for r in shots}:return '首帧修复对应镜头已变化'
+        if only_shot and not any(r['id']==only_shot for r in shots):return '待核首帧不属于本段'
         for shot in shots:
             if unlinked_shot and shot['id']!=unlinked_shot:continue
+            if only_shot and shot['id']!=only_shot:continue
+            version = segment['version'] if shot['id'] in repaired else baseline
             label=shot['engine_id'] or '镜头 '+str(shot['position'])
             matches=[item for item in board if isinstance(item,dict) and item.get('id')==shot['engine_id']]
             if not shot['engine_id'] or len(matches)!=1:return str(label)+' 的引擎镜头绑定缺失或重复'
@@ -1691,7 +1741,8 @@ class Store:
                 WHERE a.shot_id=? AND a.segment_id=? AND a.kind='image' AND a.path=?
                 AND a.script_id=? AND (a.segment_version=? OR (? AND a.segment_version<?)) AND a.state IN ('candidate','selected')
                 AND json_extract(e.payload,'$.asset_sha256')=?""",
-                (shot['id'],segment['id'],asset_path,segment['script_id'],segment['version'],int(allow_prior),segment['version'],digest)).fetchall()
+                (shot['id'],segment['id'],asset_path,segment['script_id'],version if repaired else segment['version'],
+                 int(allow_prior and not repaired),segment['version'],digest)).fetchall()
             refs=matches[0].get('art_refs')
             if not isinstance(refs,list) or not any(row['engine_asset_id'] in refs for row in rows):
                 return str(label)+' 的首帧未按当前版本绑定，或文件已变化'
@@ -1725,7 +1776,7 @@ class Store:
         return self.video_review_integrity_snapshot(project_id)[0]
 
     @staticmethod
-    def frame_visual_evidence_problem(db,path,project,segment,*,review_version=None):
+    def frame_visual_evidence_problem(db,path,project,segment,*,review_version=None,only_shot=None):
         """Check that each passed shot review refers to its still-bound attached image.
 
         This checks provenance, current files and recorded dispositions.
@@ -1734,23 +1785,40 @@ class Store:
         from .engine import project_engine_dir
         from .visual_attachments import manifest_digest, matches_observation
         from .visual_observation import observation_inputs_current
-        version=segment['version'] if review_version is None else review_version
-        problem=Store.first_frame_problem(db,path,project,segment,allow_prior=version!=segment['version'],review_version=version)
+        from .frame_patch import review_versions
+        repaired = review_versions(db,segment)
+        baseline=segment['version'] if review_version is None else review_version
+        if repaired:baseline=segment['version']-1
+        problem=Store.first_frame_problem(db,path,project,segment,allow_prior=baseline!=segment['version'],
+                                          review_version=baseline,only_shot=only_shot)
         if problem:return problem
         root=project_engine_dir({**dict(project),'path':str(path)})
         try:
             board=json.loads((root/'shots.json').read_text(encoding='utf-8'))['shots']
             for shot in db.execute('SELECT id,engine_id FROM shots WHERE segment_id=? ORDER BY position,id',(segment['id'],)):
+                if only_shot and shot['id']!=only_shot:continue
                 label=shot['engine_id'] or '未绑定镜号'
+                version = segment['version'] if shot['id'] in repaired else baseline
                 review=db.execute("""SELECT id,verdict FROM reviews WHERE segment_id=? AND shot_id=? AND stage='首帧'
                     AND script_id=? AND segment_version=? ORDER BY rowid DESC LIMIT 1""",
                     (segment['id'],shot['id'],segment['script_id'],version)).fetchone()
                 if not review or review['verdict']!='pass':return str(label)+' 缺少当前版本首帧逐镜通过记录'
-                linkrow=db.execute("""SELECT payload FROM events WHERE kind='review_visual_evidence' AND state='recorded'
+                linkrow=db.execute("""SELECT rowid,payload FROM events WHERE kind='review_visual_evidence' AND state='recorded'
                     AND json_extract(payload,'$.review_id')=? ORDER BY rowid DESC LIMIT 1""",(review['id'],)).fetchone()
                 if not linkrow:return str(label)+' 的首帧审查缺少附图凭据'
                 link=json.loads(linkrow['payload'])
-                obsrow=db.execute("SELECT payload FROM events WHERE id=? AND kind='visual_observation' AND state='completed'",(link['observation_id'],)).fetchone()
+                if shot['id'] in repaired:
+                    patch=db.execute("""SELECT rowid,id,payload FROM events WHERE kind='frame_patch' AND state IN ('pending','completed')
+                        AND json_extract(payload,'$.segment_id')=? AND json_extract(payload,'$.shot_id')=?
+                        AND json_extract(payload,'$.version')=? AND json_extract(payload,'$.script_id')=?
+                        AND json_extract(payload,'$.segment_script_id')=? ORDER BY rowid DESC LIMIT 1""",
+                        (segment['id'],shot['id'],version,project['script_id'],segment['script_id'])).fetchone()
+                    if not patch or not db.execute("""SELECT 1 FROM events WHERE kind='frame_patch_review' AND state='recorded'
+                        AND json_extract(payload,'$.patch_id')=? AND json_extract(payload,'$.review_id')=?
+                        AND json_extract(payload,'$.job_id')=? AND json_extract(payload,'$.shot_id')=? AND rowid>?""",
+                        (patch['id'],review['id'],link['job_id'],shot['id'],linkrow['rowid'])).fetchone():
+                        return str(label)+' 缺少本轮首帧修复的附图审查记录'
+                obsrow=db.execute("SELECT rowid,payload FROM events WHERE id=? AND kind='visual_observation' AND state='completed'",(link['observation_id'],)).fetchone()
                 if not obsrow:return str(label)+' 的附图观察记录缺失'
                 record=json.loads(obsrow['payload'])
                 if (record.get('segment_id'),record.get('shot_id'),record.get('script_id'),record.get('version'))!=(segment['id'],shot['id'],segment['script_id'],version):
@@ -1761,6 +1829,33 @@ class Store:
                 bound=(root/match[0]['first_frame']).resolve();observed=(path/record['image_path']).resolve()
                 if not bound.is_relative_to(root.resolve()) or bound!=observed or record.get('sha256')!=link.get('image_sha256'):
                     return str(label)+' 的已绑定首帧与审查附图不同'
+                if shot['id'] in repaired:
+                    # A candidate can be observed before binding, but the actual
+                    # bind and the observation must both belong to this patch.
+                    latest=db.execute("""SELECT rowid,payload FROM events WHERE kind='art_bind' AND state='completed'
+                        AND json_extract(payload,'$.segment_id')=? AND json_extract(payload,'$.shot_id')=?
+                        AND json_extract(payload,'$.version')=? AND json_extract(payload,'$.script_id')=?
+                        ORDER BY rowid DESC LIMIT 1""", (segment['id'],shot['id'],version,segment['script_id'])).fetchone()
+                    if (not latest or not patch['rowid'] < latest['rowid'] < linkrow['rowid']
+                            or not patch['rowid'] < obsrow['rowid'] < linkrow['rowid']):
+                        return str(label)+' 新首帧未在本次修复中绑定并附图复审'
+                    binding=json.loads(latest['payload'])
+                    original=json.loads(patch['payload'])
+                    if original.get('feedback'):
+                        from .frame_patch import _belongs, require_feedback_resolved
+                        if not _belongs(db,original,record):
+                            return str(label)+' 的首帧观察和本轮导入不一致'
+                        require_feedback_resolved(original,link.get('visual_resolutions'))
+                    if (binding.get('frame_patch_id')!=patch['id'] or record.get('frame_patch_id',patch['id'])!=patch['id']
+                            or record['sha256']==original['image_sha256']
+                            or binding['asset_sha256']!=record['sha256'] or binding['asset_path']!=record['image_path']
+                            or binding['engine_asset_id']!=original['engine_asset_id']
+                            or binding['engine_asset_id'] not in match[0].get('art_refs',[])
+                            or record.get('engine_shot')!=shot['engine_id'] or original['engine_shot']!=shot['engine_id']
+                            or (record.get('asset_id')!=binding['asset_record_id'] if record.get('asset_id') else
+                                any((record.get('candidate') or {}).get(k)!=binding[k]
+                                    for k in ('engine_asset_id','candidate_id','plan_id')))):
+                        return str(label)+' 首帧修复的实际绑定与审查附图不符'
                 job_id=link['job_id']
                 if not re.fullmatch(r'j[0-9a-f]{32}',str(job_id)):return str(label)+' 的附图任务编号无效'
                 job=db.execute("SELECT state FROM jobs WHERE id=? AND kind='codex'",(job_id,)).fetchone()
@@ -1786,13 +1881,38 @@ class Store:
         """Require the passed segment review after all current shot reviews."""
         problem=Store.frame_visual_evidence_problem(db,path,project,segment,review_version=version)
         if problem:return problem
-        row=db.execute("""SELECT rowid AS seq,verdict FROM reviews WHERE segment_id=? AND shot_id IS NULL
+        from .frame_patch import review_versions
+        repaired = review_versions(db,segment)
+        if repaired:
+            version = segment['version']
+        row=db.execute("""SELECT rowid AS seq,id,verdict FROM reviews WHERE segment_id=? AND shot_id IS NULL
             AND stage='首帧' AND script_id=? AND segment_version=? ORDER BY rowid DESC LIMIT 1""",
             (segment['id'],segment['script_id'],version)).fetchone()
+        # A normal first shoot already has current, attached proof for every
+        # shot. A repair or an explicit segment concern still needs resolution.
+        if not row and not repaired:
+            receipt=db.execute("""SELECT payload FROM events WHERE id=? AND kind='stage_advanced'
+                AND state='completed'""",(f"advance-{segment['id']}-v{version+1}",)).fetchone()
+            info=json.loads(receipt[0]) if receipt else {}
+            if (info.get('frame_scope')=='shots' and info.get('from_version')==version
+                    and info.get('segment_script_id')==segment['script_id']):
+                ids=[r[0] for r in db.execute("""SELECT id FROM reviews WHERE rowid IN
+                    (SELECT MAX(rowid) FROM reviews WHERE segment_id=? AND stage='首帧'
+                    AND script_id=? AND segment_version=? GROUP BY shot_id)""",
+                    (segment['id'],segment['script_id'],version))]
+                if ids and sorted(ids)==sorted(info.get('review_ids',[])):return ''
         if not row or row['verdict']!='pass':return '缺少首帧整段通过记录'
+        if repaired and not db.execute("""SELECT 1 FROM events WHERE kind='frame_patch_review' AND state='recorded'
+                AND json_extract(payload,'$.review_id')=? AND json_extract(payload,'$.shot_id') IS NULL
+                AND json_extract(payload,'$.patch_id')=(SELECT id FROM events WHERE kind='frame_patch'
+                AND state IN ('pending','completed') AND json_extract(payload,'$.segment_id')=?
+                AND json_extract(payload,'$.version')=? AND json_extract(payload,'$.script_id')=?
+                AND json_extract(payload,'$.segment_script_id')=? ORDER BY rowid DESC LIMIT 1)""",
+                (row['id'],segment['id'],version,project['script_id'],segment['script_id'])).fetchone():
+            return '缺少本轮首帧修复后的整段接切复核'
         newer=db.execute("""SELECT 1 FROM reviews WHERE segment_id=? AND shot_id IS NOT NULL AND stage='首帧'
-            AND script_id=? AND segment_version=? AND rowid>? LIMIT 1""",
-            (segment['id'],segment['script_id'],version,row['seq'])).fetchone()
+            AND script_id=? AND segment_version IN (?,?) AND rowid>? LIMIT 1""",
+            (segment['id'],segment['script_id'],version,version-1 if repaired else version,row['seq'])).fetchone()
         return '逐镜审查更新后整段首帧需复审' if newer else ''
 
     def review(self, project_id, segment_id, stage, verdict, evidence, shot_id=None, version=None, script_id=None, require_engine=False,
@@ -1820,7 +1940,21 @@ class Store:
         with self.connect(path, True) as db:
             if self.pending_storyboard_write(db):raise Conflict('创作、分镜或首帧写入结果待核对，不能审查')
             segment = db.execute('SELECT * FROM segments WHERE id=?', (segment_id,)).fetchone()
-            if not segment or segment['stage'] != stage:
+            repair = None
+            if segment and segment['stage']=='视频' and stage=='首帧':
+                from .frame_patch import active, require_target
+                from .scheduler import _origin
+                repair = active(db,segment_id)
+                owner = db.execute("SELECT request_key FROM jobs WHERE id=? AND kind='codex' AND state='running'",
+                                   (job_id,)).fetchone()
+                if (not repair or repair['version']!=segment['version'] or not owner or not require_engine
+                        or os.environ.get('VIDEO_FLOW_ENABLE_AUTOMATION')!='1'
+                        or os.environ.get('VIDEO_FLOW_SIMULATION')=='1'
+                        or _origin(db,owner).get('frame_patch_id')!=repair['id']
+                        or (shot_id is not None and (shot_id!=repair['shot_id'] or visual_job_id!=job_id))):
+                    raise Conflict('视频阶段只能在当前首帧修复任务中复审目标镜头和整段接切')
+                require_target(db,path,segment_id,repair['shot_id'],segment['version'],segment['script_id'])
+            if not segment or (segment['stage'] != stage and not repair):
                 raise Conflict('段落不存在或审查阶段与当前阶段不一致')
             from .segment_control import require_job
             require_job(db, 'review', segment_id)
@@ -1831,9 +1965,12 @@ class Store:
             if shot_id and not db.execute('SELECT 1 FROM shots WHERE id=? AND segment_id=?', (shot_id,segment_id)).fetchone():
                 raise ValueError('审查镜头不属于指定段落')
             project=db.execute('SELECT * FROM project').fetchone()
+            if repair and (project['paused'] or project['legacy'] or segment['paused']
+                           or repair['script_id']!=project['script_id'] or repair['segment_script_id']!=segment['script_id']):
+                raise Conflict('首帧修复范围已暂停或剧本版本不符')
             if job_id is not None:
                 from .result_evidence import active_owner
-                active_owner(db,project,job_id)
+                active_owner(db,project,job_id,segment_id)
             visual_link=None;video_link=None
             if visual_job_id:
                 from .engine import project_engine_dir
@@ -1845,6 +1982,10 @@ class Store:
                 record=json.loads(row['payload'])
                 if (record.get('segment_id'),record.get('shot_id'),record.get('version'),record.get('script_id'))!=(segment_id,shot_id,version,script_id):
                     raise Conflict('附图观察与当前镜头或版本不一致')
+                if repair:
+                    from .frame_patch import observation_allowed
+                    if not observation_allowed(db,record):
+                        raise Conflict('附图观察不属于本轮修复候选')
                 if not observation_inputs_current(path,project_engine_dir({**dict(project),'path':str(path)}),record):
                     raise Conflict('附图观察的图片或设定已变化')
                 event_key=job['request_key'] or ''
@@ -1865,8 +2006,12 @@ class Store:
                 except (OSError,ValueError,TypeError,KeyError,AttributeError) as exc:
                     raise Conflict('附图启动凭据不可核实') from exc
                 from .frame_resolutions import findings, resolution_problem
-                problem=resolution_problem(findings(db,segment,version,shot_id),record['sha256'],visual_resolutions,verdict)
+                issues=findings(db,segment,version,shot_id,decisions=visual_resolutions)
+                problem=resolution_problem(issues,record['sha256'],visual_resolutions,verdict)
                 if problem:raise Conflict(problem)
+                if repair and shot_id and verdict=='pass':
+                    from .frame_patch import require_feedback_resolved
+                    require_feedback_resolved(repair,visual_resolutions)
                 if visual_resolutions:visual_link['visual_resolutions']=visual_resolutions
             elif stage=='首帧' and verdict=='pass' and not automatic_frame:
                 from .frame_resolutions import findings
@@ -1916,6 +2061,16 @@ class Store:
                     if not bound or not bound.is_relative_to(root.resolve()) or bound!=(path/record['image_path']).resolve():raise ValueError()
                 except (OSError,ValueError,TypeError,KeyError,IndexError,AttributeError,RuntimeError) as exc:
                     raise Conflict('附图不是当前绑定的首帧，不能记录通过') from exc
+            if repair:
+                self.event(db, 'frame_patch_review', dict(patch_id=repair['id'],job_id=job_id,review_id=review_id,
+                           segment_id=segment_id,shot_id=shot_id,version=segment['version'],
+                           script_id=segment['script_id'],project_script_id=project['script_id']))
+                if shot_id and verdict=='pass':
+                    problem=self.frame_visual_evidence_problem(db,path,project,segment,only_shot=shot_id)
+                    if problem:raise Conflict(problem)
+                # Do not change the video's status, issues, stage or version.
+                self.touch(db)
+                return review_id
             latest = {}
             for item in db.execute('SELECT shot_id,verdict,evidence FROM reviews WHERE segment_id=? AND stage=? AND segment_version=? AND script_id=? ORDER BY rowid',
                                    (segment_id, stage, segment['version'], segment['script_id'])):
@@ -1924,6 +2079,9 @@ class Store:
             uninspected = [item for item in latest.values() if item['verdict'] == 'uninspected']
             status = 'blocked' if failures else '待检查' if uninspected else 'pending'
             issue = '；'.join(dict.fromkeys(item['evidence'] or '审查尚未完成' for item in failures+uninspected))
+            if stage=='视频' and failures:
+                from .frame_patch import video_findings
+                status,issue=video_findings(db,segment)
             if segment['stage'] in ('剪辑','完成') and segment['video_issue']:
                 issue='；'.join(dict.fromkeys(x for x in (segment['video_issue'],issue) if x))
                 if status=='pending':status='待检查'
@@ -2075,10 +2233,12 @@ if enabled(p):
                 raise Conflict('项目已暂停或剧本尚在讨论，不能推进阶段')
             from .segment_control import require_active
             require_active(db, segment_id)
-            owner=active_owner(db,project,job_id)
+            owner=active_owner(db,project,job_id,segment_id)
             s = db.execute('SELECT * FROM segments WHERE id=?', (segment_id,)).fetchone()
             if not s or s['version'] != int(version):
                 raise Conflict('段落不存在或版本已改变')
+            from .frame_patch import require_clear
+            require_clear(db,segment_id)
             if stage not in STAGES or STAGES.index(stage) != STAGES.index(s['stage']) + 1:
                 raise Conflict('只能前进一个阶段')
             if not (s['stage']=='视频' and stage=='剪辑') and db.execute("SELECT 1 FROM events WHERE kind='script_impact_pending' AND state='pending'").fetchone():
@@ -2098,6 +2258,7 @@ if enabled(p):
             if require_engine and s['stage'] in ('首帧','剪辑'):
                 problem=self.storyboard_review_problem(db,path,project,s)
                 if problem:raise Conflict(problem)
+            attached_frames=False
             if require_engine and s['stage']=='首帧':
                 if os.environ.get('VIDEO_FLOW_ENABLE_AUTOMATION')=='1' and os.environ.get('VIDEO_FLOW_SIMULATION')!='1':
                     problem=self.frame_visual_evidence_problem(db,path,project,s)
@@ -2105,11 +2266,14 @@ if enabled(p):
                     self.require_automatic_storyboard_inputs(db,path,project,s)
                     self.require_downstream_shot_reviews(db,path,project,s)
                     self.require_engine_direction(db,path,project,s)
+                    attached_frames=True
                 problem=self.first_frame_problem(db,path,project,s)
                 if problem:raise Conflict(problem)
             review = db.execute('SELECT id,rowid AS seq,verdict,evidence,engine_hash FROM reviews WHERE segment_id=? AND shot_id IS NULL AND stage=? AND segment_version=? AND script_id=? ORDER BY rowid DESC LIMIT 1', (segment_id, s['stage'], s['version'], s['script_id'])).fetchone()
             video_to_edit=s['stage']=='视频' and stage=='剪辑'
-            if not video_to_edit and (not review or review['verdict'] != 'pass'):
+            # No separate second opinion for an ordinary, fully attested shot
+            # set. Never overrule an explicit segment finding or sign a review.
+            if not video_to_edit and not (attached_frames and review is None) and (not review or review['verdict'] != 'pass'):
                 raise Conflict('当前阶段尚未审核通过')
             latest_shots = {}
             for item in db.execute('SELECT id,rowid AS seq,shot_id,verdict,evidence,engine_hash FROM reviews WHERE segment_id=? AND shot_id IS NOT NULL AND stage=? AND segment_version=? AND script_id=? ORDER BY rowid',
@@ -2202,11 +2366,11 @@ if enabled(p):
         if data.get('retry_of'):request_data['retry_of']=data['retry_of']
         if kind=='video_retake':
             try:
-                from .pricing import normalize_image_count
-                duration=str(Decimal(str(data.get('duration'))).normalize())
-                image_count=normalize_image_count(data.get('image_count',0))
-            except (ValueError,TypeError,ArithmeticError):
-                raise ValueError('视频时长或图片数量无效')
+                from .payment import spec_values
+                _,_,seconds,image_count=spec_values(dict(data,image_count=data.get('image_count',0)))
+                duration=str(seconds.normalize())
+            except (ValueError,TypeError,ArithmeticError,KeyError) as exc:
+                raise ValueError('视频规格、时长或图片数量无效') from exc
             request_data.update(issue_key=str(data.get('issue_key') or '').strip(),automatic=data.get('automatic',True) is not False,
                                 model=data.get('model'),resolution=data.get('resolution'),duration=duration,image_count=image_count)
         import hashlib
@@ -2235,43 +2399,6 @@ if enabled(p):
                     or db.execute('SELECT 1 FROM events WHERE id=?', (RESERVATION,)).fetchone()
                     or db.execute("SELECT 1 FROM jobs WHERE kind IN ('video','video_retake') AND state!='cancelled'").fetchone()):
                 raise Conflict('单次执行禁止重做、重试或另建视频任务')
-        pricing={}
-        if kind=='video_retake':
-            # Official price lookup may perform network I/O. Never hold a
-            # project write lock while it is in progress.
-            with self.connect(path) as db:
-                existing=existing_id(db)
-                if existing:return existing
-                check_single_run(db)
-                p=db.execute('SELECT * FROM project').fetchone()
-                if p['paused'] or p['state']=='讨论':raise Conflict('项目已暂停或剧本尚在讨论')
-                from .segment_control import require_active
-                require_active(db, data.get('segment_id'))
-                if not data.get('shot_id') or not request_data['issue_key']:
-                    raise ValueError('视频重做需要镜头和稳定的问题标识')
-                segment=db.execute('SELECT version,script_id FROM segments WHERE id=?',(data.get('segment_id'),)).fetchone()
-                if not segment or not db.execute('SELECT 1 FROM shots WHERE id=? AND segment_id=?',(data['shot_id'],data.get('segment_id'))).fetchone():
-                    raise ValueError('镜头不属于该段落')
-                if require_version and (type(data.get('segment_version')) is not int or data['segment_version']!=segment['version'] or data.get('script_id')!=segment['script_id']):
-                    raise Conflict('段落或剧本版本已变化或未提供，请重新读取状态')
-                quote_version=(p['script_id'],segment['script_id'],segment['version'])
-                if db.execute("SELECT 1 FROM jobs WHERE shot_id=? AND kind IN ('video','video_retake') AND state IN ('queued','submitting','submitted','running','unknown')",(data['shot_id'],)).fetchone():
-                    raise Conflict('该镜头已有未完成或状态未知的视频任务')
-            from .pricing import quote
-            try:pricing=quote(data.get('model'),data.get('resolution'),data.get('duration'),data.get('image_count',0))
-            except ValueError as exc:
-                # Another caller may have completed this same request while
-                # the lookup was running; preserve idempotent responses.
-                with self.connect(path) as db:
-                    existing=existing_id(db)
-                    if existing:return existing
-                    current=db.execute('SELECT script_id,paused,state FROM project').fetchone()
-                    current_segment=db.execute('SELECT version,script_id FROM segments WHERE id=?',(data.get('segment_id'),)).fetchone()
-                    if current['paused'] or current['state']=='讨论':raise Conflict('项目已暂停或剧本尚在讨论') from exc
-                    if not current_segment or (current['script_id'],current_segment['script_id'],current_segment['version'])!=quote_version:
-                        raise Conflict('价格查询期间剧本或段落版本已变化，请重新核对') from exc
-                conflict=Conflict(str(exc));conflict.price_snapshot=quote_version
-                raise conflict from exc
         with self.connect(path, True) as db:
             existing=existing_id(db)
             if existing:return existing
@@ -2291,16 +2418,16 @@ if enabled(p):
                 raise ValueError('段落不存在')
             if seg and require_version and (type(data.get('segment_version')) is not int or data['segment_version']!=seg['version'] or data.get('script_id')!=seg['script_id']):
                 raise Conflict('段落或剧本版本已变化或未提供，请重新读取状态')
-            if kind=='video_retake' and (not seg or (p['script_id'],seg['script_id'],seg['version'])!=quote_version):
-                raise Conflict('价格查询期间剧本或段落版本已变化，请重新核对')
             shot_id = data.get('shot_id') or None
             if shot_id and not db.execute('SELECT 1 FROM shots WHERE id=? AND segment_id=?', (shot_id, data.get('segment_id'))).fetchone():
                 raise ValueError('镜头不属于该段落')
             if kind in ('video', 'video_retake') and not shot_id:
                 raise ValueError('视频任务需要指定镜头')
             if kind in ('video', 'video_retake') and shot_id:
-                from . import retry_budget
-                retry_budget.check(db,data,consume=True)
+                from .parallel import require_payment
+                require_payment(db,path,p,data['segment_id'],shot_id)
+                if data.get('retry_wait_id'):
+                    raise Conflict('旧重试申请已失效，请重新确认具体镜头和规格')
                 if data.get('retry_of') and not data['retry_of'].startswith('asset:'):
                     original=db.execute('SELECT rowid,* FROM jobs WHERE id=?',(data['retry_of'],)).fetchone()
                     if not original or original['shot_id']!=shot_id or original['state']!='failed':
@@ -2320,27 +2447,20 @@ if enabled(p):
             if kind in ('video','video_retake'):
                 from .retake import confirmation as confirm_video
                 confirmation=confirm_video(db,path,data,seg)
-            cost = Decimal(0)
             issue_key = str(data.get('issue_key') or '').strip() if kind == 'video_retake' else ''
             automatic = data.get('automatic', True) is not False
             if kind == 'video_retake':
                 if not shot_id or not issue_key:
                     raise ValueError('视频重做需要镜头和稳定的问题标识')
-                cost = amount(pricing['amount'])
-                if data.get('retry_of') and data.get('plan_id') and cost != amount(data['pricing']['amount']):
-                    raise Conflict('重试报价已变化，请刷新后重新确认')
-                used = sum((amount(r[0]) for r in db.execute("SELECT cost FROM jobs WHERE kind='video_retake' AND state != 'cancelled'")), Decimal(0))
-                if used + cost > amount(p['budget']):
-                    conflict=Conflict('视频重做预算不足');conflict.budget_snapshot=(p['script_id'],seg['script_id'],seg['version'],p['budget'])
-                    raise conflict
             job = uid('j')
             ts = now()
-            detail_data = {'pricing': pricing}
+            detail_data = {}
             if confirmation:
+                detail_data['spec'] = confirmation['spec']
                 detail_data['retry_confirmation'] = confirmation
             detail = json.dumps(detail_data, ensure_ascii=False)
             db.execute('INSERT INTO jobs(id,segment_id,shot_id,kind,state,script_id,segment_version,cost,created,updated,detail,request_key,issue_key,automatic,request_fingerprint) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                       (job, data.get('segment_id') or None, shot_id, kind, 'queued', seg['script_id'] if seg else p['script_id'], seg['version'] if seg else None, str(cost), ts, ts, detail, request_key, issue_key, int(automatic),request_fingerprint))
+                       (job, data.get('segment_id') or None, shot_id, kind, 'queued', seg['script_id'] if seg else p['script_id'], seg['version'] if seg else None, '0', ts, ts, detail, request_key, issue_key, int(automatic),request_fingerprint))
             if 'cut_decisions' in data:
                 source_edit.bind(self,db,job,data['cut_decisions'])
             if match:
@@ -2348,11 +2468,6 @@ if enabled(p):
             self.event(db, 'job_created', {'job_id': job, 'kind': kind})
             if data.get('retry_of'):
                 self.event(db,'retry_link',{'job_id':job,'retry_of':data['retry_of']})
-                db.execute("""UPDATE events SET state='superseded',updated=? WHERE kind='budget_waiting'
-                    AND state IN ('retry_ready','pending','reconfirm') AND json_extract(payload,'$.shot_id')=?
-                    AND json_extract(payload,'$.request.retry_of') IS NOT NULL""",(now(),shot_id))
-                db.execute("UPDATE segments SET issue='' WHERE id=? AND issue=?",
-                           (data['segment_id'],retry_budget.REFRESH))
             self.touch(db)
         return job
 
@@ -2367,124 +2482,6 @@ if enabled(p):
                     if link.get('retry_of')!=original_id:raise Conflict('请求 ID 已用于其他重试任务')
                     return job['id']
             raise Conflict('该请求 ID 缺少可核实的重试关联，请先检查已有任务')
-
-    def note_budget_block(self, project_id, segment_id, shot_id, expected=None, request_context=None):
-        path = self.path_for(project_id)
-        with self.connect(path, True) as db:
-            p = db.execute('SELECT * FROM project').fetchone()
-            segment=db.execute('SELECT script_id,version FROM segments WHERE id=?',(segment_id,)).fetchone()
-            if expected is not None and (not segment or (p['script_id'],segment['script_id'],segment['version'],p['budget'])!=expected):return
-            if segment and shot_id and db.execute('SELECT 1 FROM shots WHERE id=? AND segment_id=?',(shot_id,segment_id)).fetchone():
-                existing_wait=db.execute("""SELECT id,payload FROM events WHERE kind='budget_waiting' AND state='pending'
-                    AND json_extract(payload,'$.shot_id')=? AND json_extract(payload,'$.script_id')=?
-                    AND json_extract(payload,'$.segment_version')=? AND json_extract(payload,'$.segment_script_id')=?""",
-                    (shot_id,p['script_id'],segment['version'],segment['script_id'])).fetchone()
-                manual=isinstance(request_context,dict) and request_context.get('retry_of')
-                if manual:
-                    # A later explicit user confirmation replaces the older plan for that shot.
-                    same=existing_wait and json.loads(existing_wait['payload']).get('request',{}).get('request_key')==request_context['request_key']
-                    if not same:
-                        db.execute("""UPDATE events SET state='superseded',updated=? WHERE kind='budget_waiting'
-                            AND state IN ('pending','retry_ready','reconfirm') AND json_extract(payload,'$.shot_id')=?""",
-                            (now(),shot_id))
-                        existing_wait=None
-                if not existing_wait:
-                    payload={'project_id':project_id,'script_id':p['script_id'],
-                        'segment_id':segment_id,'shot_id':shot_id,'segment_version':segment['version'],
-                        'segment_script_id':segment['script_id']}
-                    if isinstance(request_context,dict):
-                        from .worker import redact,redaction_environment
-                        allowed=('model','resolution','duration','image_count','issue_key','request_key','retry_of','automatic')
-                        payload['request']={key:(redact(value,redaction_environment())[:300] if isinstance(value,str) else value)
-                                            for key,value in request_context.items() if key in allowed and isinstance(value,(str,int,float,bool))}
-                        if manual:
-                            payload['request'].update(kind=request_context['kind'],plan_id=request_context.get('plan_id'),
-                                amount=(request_context.get('pricing') or {}).get('amount'),
-                                confirmation_source=request_context.get('confirmation_source'))
-                    self.event(db,'budget_waiting',payload,'pending')
-            existing=db.execute("SELECT payload FROM events WHERE kind='budget_blocked' AND state IN ('pending','sending','accepted','delivery_unknown')").fetchall()
-            if not any(json.loads(row['payload']).get('script_id')==p['script_id'] for row in existing):
-                self.event(db, 'budget_blocked', {'project_id':project_id,'script_id':p['script_id'],
-                                                  'segment_id':segment_id,'shot_id':shot_id}, 'pending')
-            if segment_id:
-                db.execute("UPDATE segments SET status='blocked',issue='视频重做预算不足，其他工作可继续' WHERE id=?", (segment_id,))
-            self.touch(db)
-
-    def note_price_wait(self, project_id, data, expected=None):
-        """Remember a valid retake whose official price is temporarily unavailable."""
-        from .pricing import RATES
-        if data.get('kind')!='video_retake' or not isinstance(data.get('model'),str) or data['model'] not in RATES:return
-        if not isinstance(data.get('resolution'),str) or data['resolution'] not in RATES[data['model']]:return
-        try:
-            duration=Decimal(str(data.get('duration')));images=int(data.get('image_count',0))
-            if not duration.is_finite() or not 0<duration<=15 or images not in (0,1):return
-        except (ValueError,TypeError,ArithmeticError):return
-        with self.connect(self.path_for(project_id),True) as db:
-            p=db.execute('SELECT * FROM project').fetchone()
-            segment=db.execute('SELECT * FROM segments WHERE id=?',(data.get('segment_id'),)).fetchone()
-            shot=db.execute('SELECT id FROM shots WHERE id=? AND segment_id=?',(data.get('shot_id'),data.get('segment_id'))).fetchone()
-            if not segment or not shot or p['paused'] or p['state']=='讨论':return
-            if expected is not None and (p['script_id'],segment['script_id'],segment['version'])!=expected:return
-            payload={'project_id':project_id,'script_id':p['script_id'],'segment_id':segment['id'],
-                     'segment_version':segment['version'],'segment_script_id':segment['script_id'],
-                     'shot_id':shot['id'],'model':data['model'],'resolution':data['resolution'],
-                     'duration':str(duration),'image_count':images,'issue_key':str(data.get('issue_key') or '').strip(),
-                     'request_key':str(data.get('request_key') or ''),'automatic':data.get('automatic',True) is not False}
-            rows=db.execute("SELECT payload FROM events WHERE kind='price_waiting' AND state='pending'").fetchall()
-            dedup={key:value for key,value in payload.items() if key!='request_key'}
-            if any({key:value for key,value in json.loads(row['payload']).items() if key!='request_key'}==dedup for row in rows):return
-            self.event(db,'price_waiting',payload,'pending')
-            db.execute("UPDATE segments SET status='blocked',issue='视频价格待核实，其他工作可继续' WHERE id=? AND (status!='blocked' OR issue='视频价格待核实，其他工作可继续')",(segment['id'],))
-            self.touch(db)
-
-    def discard_stale_price_waits(self, project_id):
-        """Retire obsolete waits even when their old price cannot be queried."""
-        with self.connect(self.path_for(project_id),True) as db:
-            p=db.execute('SELECT script_id FROM project').fetchone()
-            changed=0
-            for event in db.execute("SELECT id,payload FROM events WHERE kind='price_waiting' AND state='pending'").fetchall():
-                data=json.loads(event['payload'])
-                seg=db.execute('SELECT version,script_id FROM segments WHERE id=?',(data.get('segment_id'),)).fetchone()
-                if not seg or p['script_id']!=data.get('script_id') or seg['version']!=data.get('segment_version') or seg['script_id']!=data.get('segment_script_id'):
-                    changed+=db.execute("UPDATE events SET state='superseded',updated=? WHERE id=? AND state='pending'",(now(),event['id'])).rowcount
-            if changed:self.touch(db)
-            return changed
-
-    def resolve_price_wait(self, project_id, event_id):
-        with self.connect(self.path_for(project_id),True) as db:
-            event=db.execute("SELECT * FROM events WHERE id=? AND kind='price_waiting' AND state='pending'",(event_id,)).fetchone()
-            if not event:return False
-            payload=json.loads(event['payload']);p=db.execute('SELECT * FROM project').fetchone()
-            segment=db.execute('SELECT * FROM segments WHERE id=?',(payload['segment_id'],)).fetchone()
-            if p['paused'] or p['state']=='讨论' or (segment and segment['paused']):return False
-            if not segment or p['script_id']!=payload['script_id'] or segment['version']!=payload['segment_version'] or segment['script_id']!=payload['segment_script_id']:
-                db.execute("UPDATE events SET state='superseded',updated=? WHERE id=?",(now(),event_id));self.touch(db);return False
-            db.execute("UPDATE events SET state='completed',updated=? WHERE id=?",(now(),event_id))
-            still_waiting=False
-            for row in db.execute("SELECT payload FROM events WHERE kind='price_waiting' AND state='pending'"):
-                other=json.loads(row['payload'])
-                if (other.get('segment_id')==segment['id'] and other.get('script_id')==p['script_id']
-                    and other.get('segment_version')==segment['version'] and other.get('segment_script_id')==segment['script_id']):
-                    still_waiting=True;break
-            if not still_waiting:
-                db.execute("UPDATE segments SET status='pending',issue='' WHERE id=? AND issue='视频价格待核实，其他工作可继续'",(segment['id'],))
-            active=db.execute("SELECT 1 FROM jobs WHERE kind='codex' AND state IN ('queued','running','unknown') LIMIT 1").fetchone()
-            from .local_claim import next_event
-            pending=next_event(db,ready=False,continuations_only=True) or next_event(db,ready=False)
-            handoff=run_control.current_handoff(db)
-            already_created=payload.get('request_key') and db.execute('SELECT 1 FROM jobs WHERE request_key=?',(payload['request_key'],)).fetchone()
-            if not already_created and p['state']=='预览完成':db.execute("UPDATE project SET state='制作中'")
-            if not already_created and pending and pending['kind']=='local_continuation':
-                continuation=json.loads(pending['payload'])
-                ids=list(continuation.get('price_event_ids') or [])
-                if continuation.get('price_event_id') and continuation['price_event_id'] not in ids:ids.append(continuation['price_event_id'])
-                if event_id not in ids:ids.append(event_id)
-                continuation['price_event_ids']=ids
-                db.execute('UPDATE events SET payload=?,updated=? WHERE id=?',(json.dumps(continuation,ensure_ascii=False),now(),pending['id']))
-            if not already_created and not active and not pending and not handoff:
-                self.event(db,'local_continuation',{'project_id':project_id,'script_id':p['script_id'],
-                           'fingerprint':self.production_fingerprint(db),'attempt':1,'reason':'视频价格已恢复','price_event_id':event_id},'pending')
-            self.touch(db);return True
 
     def record_preview_failure(self, db, project_id, job, detail, asset_id=None):
         if run_control.finish_single(self,db,'failed',str(detail),job['id']):return
@@ -2622,9 +2619,6 @@ if enabled(p):
             if job['state'] in ('submitting', 'submitted', 'running', 'unknown') and job['kind'] in ('video', 'video_retake') and state == 'cancelled':
                 raise Conflict('已提交视频不能标记为取消')
             db.execute('UPDATE jobs SET state=?,remote_id=COALESCE(?,remote_id),detail=?,updated=? WHERE id=?', (state, remote_id, str(detail), now(), job_id))
-            if job['kind']=='video_retake' and job['state']=='queued' and state=='cancelled':
-                self.resume_affordable_queued_retakes(db,project_id)
-                if amount(job['cost'])>0:self.reconsider_budget_waits(db,project_id)
             if job['kind']=='codex' and state=='unknown' and job['state']!='unknown':
                 self.mark_codex_progress_unknown(db,job_id)
             stop=False
@@ -2665,80 +2659,20 @@ if enabled(p):
                                (detail,now(),job_id)).rowcount
             if changed:self.touch(db)
 
-    def resume_affordable_queued_retakes(self, db, project_id):
-        """Reconsider budget-blocked queued work after a reservation is released."""
-        project=db.execute('SELECT * FROM project').fetchone()
-        committed=sum((amount(row['cost']) for row in db.execute("""SELECT cost FROM jobs
-            WHERE kind='video_retake' AND state NOT IN ('queued','cancelled')""")),Decimal(0))
-        available=amount(project['budget']);ready=[];still_blocked=set()
-        for job in db.execute("""SELECT j.*,s.version AS current_version,s.script_id AS current_script
-            FROM jobs j JOIN segments s ON s.id=j.segment_id
-            WHERE j.kind='video_retake' AND j.state='queued' ORDER BY j.rowid""").fetchall():
-            committed+=amount(job['cost'])
-            try:detail=json.loads(job['detail'])
-            except (TypeError,ValueError):continue
-            if not isinstance(detail,dict) or '预算不足' not in detail.get('blocked_reason',''):continue
-            if job['segment_version']!=job['current_version'] or job['script_id']!=job['current_script']:continue
-            if committed>available:
-                still_blocked.add(job['segment_id']);continue
-            detail.pop('blocked_reason',None)
-            db.execute('UPDATE jobs SET detail=?,updated=? WHERE id=?',(json.dumps(detail,ensure_ascii=False),now(),job['id']))
-            db.execute("""UPDATE events SET state='superseded',updated=? WHERE kind='budget_waiting' AND state='pending'
-                AND json_extract(payload,'$.shot_id')=? AND json_extract(payload,'$.segment_version')=?
-                AND json_extract(payload,'$.segment_script_id')=?""",(now(),job['shot_id'],job['segment_version'],job['script_id']))
-            ready.append(job)
-        if not ready:return
-        for segment_id in {job['segment_id'] for job in ready}-still_blocked:
-            db.execute("UPDATE segments SET status='pending',issue='' WHERE id=? AND issue='视频重做预算不足，其他工作可继续'",(segment_id,))
-        if not db.execute("SELECT 1 FROM segments WHERE issue='视频重做预算不足，其他工作可继续' LIMIT 1").fetchone():
-            db.execute("UPDATE events SET state='superseded',updated=? WHERE kind='budget_blocked' AND state IN ('pending','delivery_unknown','delivery_rejected','accepted')",(now(),))
-        if not project['legacy'] and project['script_id'] and project['state']!='讨论':
-            pending=None
-            for row in db.execute("SELECT * FROM events WHERE kind='local_continuation' AND state='pending' ORDER BY rowid"):
-                payload=json.loads(row['payload'])
-                if payload.get('reason')=='预算预留已释放' and payload.get('script_id')==project['script_id']:
-                    pending=(row,payload);break
-            if pending:
-                row,payload=pending
-                payload['job_ids']=list(dict.fromkeys(payload.get('job_ids',[])+[job['id'] for job in ready]))
-                db.execute('UPDATE events SET payload=?,updated=? WHERE id=?',(json.dumps(payload,ensure_ascii=False),now(),row['id']))
-            else:
-                self.event(db,'local_continuation',{'project_id':project_id,'script_id':project['script_id'],
-                           'reason':'预算预留已释放','job_ids':[job['id'] for job in ready]},'pending')
-
-    def reconsider_budget_waits(self, db, project_id):
-        """Recheck uncreated requests once when a real reservation is released."""
-        rows=db.execute("""SELECT id FROM events WHERE kind='budget_waiting' AND state='pending'
-            AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.shot_id=json_extract(events.payload,'$.shot_id')
-                AND j.kind='video_retake' AND j.state='queued'
-                AND j.segment_version=json_extract(events.payload,'$.segment_version')
-                AND j.script_id=json_extract(events.payload,'$.segment_script_id'))""").fetchall()
-        if not rows:return
-        ids=[row['id'] for row in rows]
-        for event_id in ids:
-            db.execute("""UPDATE events SET state=CASE WHEN json_extract(payload,'$.request.retry_of') IS NOT NULL
-                THEN 'retry_ready' ELSE 'superseded' END,updated=? WHERE id=?""",(now(),event_id))
-        project=db.execute('SELECT * FROM project').fetchone()
-        if project['legacy'] or project['state']=='讨论' or not project['script_id']:return
-        for event in db.execute("SELECT id,payload FROM events WHERE kind='local_continuation' AND state='pending'"):
-            payload=json.loads(event['payload'])
-            if payload.get('reason')=='预算预留释放后重新核对' and payload.get('script_id')==project['script_id']:
-                payload['budget_wait_ids']=list(dict.fromkeys(payload.get('budget_wait_ids',[])+ids))
-                db.execute('UPDATE events SET payload=?,updated=? WHERE id=?',(json.dumps(payload,ensure_ascii=False),now(),event['id']))
-                return
-        self.event(db,'local_continuation',{'project_id':project_id,'script_id':project['script_id'],
-                   'reason':'预算预留释放后重新核对','budget_wait_ids':ids},'pending')
-
-    def begin_video_submission(self, project_id, job_id, require_storyboard=True, single_run_quote=None):
+    def begin_video_submission(self, project_id, job_id, require_storyboard=True, single_run_spec=None):
         path = self.path_for(project_id)
         with self.connect(path, True) as db:
             if not self.owns_run(db):
                 raise Conflict('单次项目仅允许对应的单项目服务占用提交机会')
             if self.pending_storyboard_write(db):raise Conflict('创作、分镜或首帧写入结果待核对，不能提交视频')
-            job = db.execute('SELECT rowid AS queue_order,* FROM jobs WHERE id=?', (job_id,)).fetchone()
+            job = db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
             p = db.execute('SELECT * FROM project').fetchone()
             if not job or job['kind'] not in ('video', 'video_retake') or job['state'] != 'queued':
                 raise Conflict('视频任务不存在或已经提交')
+            from .parallel import require_payment
+            require_payment(db,path,p,job['segment_id'],job['shot_id'])
+            from .video_dispatch import require_capacity
+            require_capacity(db,p)
             from .video_policy import check_kind
             check_kind(db,job['shot_id'],job['kind'],job['issue_key'],job_id)
             from .retake import verify
@@ -2760,29 +2694,17 @@ if enabled(p):
                     raise Conflict('引擎停止标记仍生效，不能提交视频')
             if db.execute("SELECT 1 FROM events WHERE kind='script_impact_pending' AND state='pending'").fetchone():
                 raise Conflict('新版剧本影响范围尚未核对，不能提交视频')
-            if db.execute("SELECT 1 FROM events WHERE kind='video_settings_sync_pending' AND state='pending'").fetchone():
-                raise Conflict('视频模型设置尚未同步到引擎，不能提交视频')
+            from .settings import pending_video
+            if pending_video(db):
+                raise VideoSettingsPending('视频模型设置尚未同步到引擎，不能提交视频')
             if db.execute("SELECT 1 FROM events WHERE kind='script_sync_pending' AND state='pending'").fetchone():
                 raise Conflict('剧本尚未同步到引擎，不能提交视频')
             if self.segment_needs_timeline_sync(db,job['segment_id']):
                 raise Conflict('调整后的段落或镜头尚未同步核对引擎分镜，不能提交视频')
-            if job['kind'] == 'video_retake' and db.execute("SELECT 1 FROM events WHERE kind='budget_sync_pending' AND state='pending'").fetchone():
-                raise Conflict('重做预算尚未同步到引擎，不能提交视频')
             segment = db.execute('SELECT * FROM segments WHERE id=?', (job['segment_id'],)).fetchone()
             shot = db.execute('SELECT * FROM shots WHERE id=?', (job['shot_id'],)).fetchone()
             if not segment or segment['version'] != job['segment_version'] or segment['script_id'] != job['script_id']:
                 raise Conflict('段落版本已变化，旧任务不能提交')
-            if job['kind'] == 'video_retake':
-                # A reservation made under an older budget is not permission to
-                # submit after the user lowers that budget. Already submitted
-                # work still counts; queued reservations retain FIFO priority.
-                costs = db.execute("""SELECT cost FROM jobs WHERE kind='video_retake' AND state!='cancelled'
-                    AND (state!='queued' OR rowid<=?)""", (job['queue_order'],))
-                reserved = sum((amount(row['cost']) for row in costs), Decimal(0))
-                if reserved > amount(p['budget']):
-                    conflict=Conflict('当前重做预算不足以提交此排队任务；请调整预算或处理更早的预留')
-                    conflict.budget_snapshot=(p['script_id'],segment['script_id'],segment['version'],p['budget'])
-                    raise conflict
             if segment['stage'] != '视频':
                 raise Conflict('段落尚未完成分镜和首帧审查，不能提交视频')
             if (require_storyboard and os.environ.get('VIDEO_FLOW_ENABLE_AUTOMATION')=='1'
@@ -2797,11 +2719,19 @@ if enabled(p):
                 if problem:raise Conflict(problem)
             if not shot or not shot['engine_id']:
                 raise Conflict('镜头尚未绑定引擎镜头 ID')
+            from .settings import MODELS
+            minimum = MODELS[p['video_model']][1]
+            if minimum > 1:
+                # A model switch must never silently lengthen a reviewed clip.
+                from .payment import _records
+                clips = [x for x in _records(workflow.parent,'shots.json','shots') if x.get('id')==shot['engine_id']]
+                if len(clips)!=1 or type(clips[0].get('seconds')) not in (int,float) or clips[0]['seconds'] < minimum:
+                    raise Conflict(f"{shot['engine_id']} 当前模型需至少 {minimum} 秒原片，请核对未拍镜头时长并复审，或切回原模型")
             if job['kind']=='video':
                 from . import action_match
                 action_match.check(db,path,p,job['shot_id'],job_id=job_id)
             from .single_run import reserve
-            reserve(self, db, job, single_run_quote)
+            reserve(self, db, job, single_run_spec)
             # Old queued first attempts could carry a retry label. Only retakes
             # have an engine issue key. retry_of is preserved separately.
             db.execute("UPDATE jobs SET state='submitting',issue_key=CASE WHEN kind='video' THEN '' ELSE issue_key END,updated=? WHERE id=?", (now(), job_id))
@@ -2843,7 +2773,7 @@ if enabled(p):
                 return False
             changed=(p['paused'] or p['state']=='讨论' or not seg or seg['paused'] or seg['stage']!='视频' or
                      seg['version']!=job['segment_version'] or seg['script_id']!=job['script_id'])
-            pending=db.execute("SELECT 1 FROM events WHERE (kind IN ('script_impact_pending','script_sync_pending','video_settings_sync_pending') OR (kind='budget_sync_pending' AND ?='video_retake')) AND state='pending' LIMIT 1",(job['kind'],)).fetchone() or self.segment_needs_timeline_sync(db,job['segment_id']) or self.pending_storyboard_write(db)
+            pending=db.execute("SELECT 1 FROM events WHERE kind IN ('script_impact_pending','script_sync_pending','video_settings_sync_pending') AND state='pending' LIMIT 1").fetchone() or self.segment_needs_timeline_sync(db,job['segment_id']) or self.pending_storyboard_write(db)
             problem=self.storyboard_review_problem(db,path,p,seg) if not changed and not pending else ''
             if not changed and not pending and not problem:
                 problem=self.first_frame_problem(db,path,p,seg,allow_prior=True)
@@ -2856,9 +2786,12 @@ if enabled(p):
                         self.require_downstream_shot_reviews(db,path,p,seg)
                         self.require_engine_direction(db,path,p,seg)
                     except (Conflict,ValueError,OSError) as exc:problem=str(exc)
-            if not changed and not pending and not problem and job['kind']=='video':
-                from . import action_match
-                try:action_match.check(db,path,p,job['shot_id'],job_id=job_id)
+            if not changed and not pending and not problem:
+                from . import action_match, parallel
+                try:
+                    parallel.require_payment(db,path,p,job['segment_id'],job['shot_id'])
+                    if job['kind']=='video':
+                        action_match.check(db,path,p,job['shot_id'],job_id=job_id)
                 except Conflict as exc:problem=str(exc)
             if not changed and not pending and not problem:return True
             reason=('提交准备期间'+problem+'；未提交') if problem else '提交准备期间项目暂停、版本或配置变化；未提交'
@@ -2927,6 +2860,9 @@ if enabled(p):
             if project['paused'] or project['legacy'] or project['state']=='讨论' or project['script_id'] != job['script_id']:
                 raise Conflict('项目已暂停或剧本版本已变化')
             from .local_claim import claim_allowed
+            from . import parallel
+            if parallel.scope(db, job_id):
+                parallel.require_current(db, path, project, job)
             if not claim_allowed(db, job, contract):
                 raise Conflict('段落范围已变化，未启动旧任务')
             from .edit_review import link
@@ -2935,6 +2871,13 @@ if enabled(p):
             except (ValueError,KeyError,TypeError) as exc:
                 raise Conflict('审剪预览已变化，未启动旧版任务') from exc
             if contract:
+                if 'requested_model' in contract:
+                    from .codex_runtime import settings
+                    runtime = settings(model=project['codex_model'],effort=project['codex_effort'],speed=project['codex_speed'])
+                    if (contract['requested_model'] != runtime['requested_model']
+                            or contract.get('requested_effort') != runtime['requested_effort']
+                            or contract.get('requested_speed') != runtime.get('requested_speed')):
+                        raise Conflict('GPT 配置已切换，请按最新设置启动')
                 if (contract.get('run_id')!=run_control.run_id(db,job['script_id'])
                         or contract.get('job_id')!=job_id or contract.get('script_id')!=job['script_id']):
                     raise Conflict('运行范围已经变化')
@@ -3147,25 +3090,22 @@ if enabled(p):
             return asset_id
 
     def _settle_unaccepted(self, db, project_id, job, detail, engine_take=None):
-        """No send or a correlated, zero-settled refusal. Never refund a mere timeout."""
+        """Only a proven non-send or correlated refusal counts as unaccepted."""
         if job['state'] not in ('queued','submitting','unknown') or job['remote_id']:
-            raise Conflict('视频受理状态已变化，不能撤销费用')
+            raise Conflict('视频受理状态已变化，不能标记为未受理')
         if job['engine_take'] and engine_take != job['engine_take']:
             raise Conflict('拒收凭据与原候选不符')
-        db.execute("""UPDATE jobs SET state='failed',acceptance='not_accepted',cost='0',
+        db.execute("""UPDATE jobs SET state='failed',acceptance='not_accepted',
                       engine_take=COALESCE(?,engine_take),detail=?,updated=? WHERE id=?""",
                    (engine_take,detail,now(),job['id']))
         db.execute("""UPDATE events SET state='failed',error=?,updated=? WHERE id=?
                       AND kind='video_dispatch' AND state IN ('pending','claimed','unknown')""",
                    (detail,now(),'video-dispatch-'+job['id']))
         if run_control.terminal(db):
-            # A delayed rejection settles money without replacing the original stop reason.
+            # A delayed rejection must not replace the original stop reason.
             self.touch(db)
         elif not run_control.finish_single(self,db,'failed',detail or '视频未受理',job['id']):
             self.video_result_event(db,job,'failed')
-            if job['kind']=='video_retake' and amount(job['cost'])>0:
-                self.resume_affordable_queued_retakes(db,project_id)
-                self.reconsider_budget_waits(db,project_id)
             self.touch(db)
 
     def video_receipt(self, project_id, job_id, state, engine_take=None, remote_id=None, detail=''):
@@ -3249,7 +3189,7 @@ if enabled(p):
                 # Cancel only requests still on our side of the submission claim.
                 for queued in db.execute("SELECT * FROM jobs WHERE shot_id=? AND kind='video' AND state='queued'",
                                          (shot_id,)).fetchall():
-                    self._settle_unaccepted(db,project_id,queued,'已登记同镜头视频，首次请求未发送；如需重做请重新核价')
+                    self._settle_unaccepted(db,project_id,queued,'已登记同镜头视频，首次请求未发送；如需重做请重新确认镜头和规格')
             if segment_id and data['kind'] in ('image','video') and state=='candidate':
                 self.invalidate_previews(db)
                 if (s['stage'],data['kind']) in (('首帧','image'),('视频','video')):
@@ -3334,17 +3274,17 @@ if enabled(p):
                     from .single_run import policy
                     if policy(db):
                         continue
-                    expired=db.execute("""SELECT 1 FROM events WHERE kind IN ('script_confirmed','preview_ready','coordination_required','budget_blocked')
+                    expired=db.execute("""SELECT 1 FROM events WHERE kind IN ('script_confirmed','preview_ready','coordination_required')
                         AND state='sending' AND CAST(strftime('%s',updated) AS INTEGER)<? LIMIT 1""",(int(time.time())-90,)).fetchone()
                 if expired:
                     with self.connect(path,True) as db:
                         changed=db.execute("""UPDATE events SET state='delivery_unknown',error='交接回执长时间未记录，结果待核实；不会自动重发',updated=?
-                            WHERE kind IN ('script_confirmed','preview_ready','coordination_required','budget_blocked') AND state='sending'
+                            WHERE kind IN ('script_confirmed','preview_ready','coordination_required') AND state='sending'
                             AND CAST(strftime('%s',updated) AS INTEGER)<?""",(now(),int(time.time())-90)).rowcount
                         if changed:self.touch(db)
                 with self.connect(path) as db:
                     for row in db.execute("""SELECT * FROM events WHERE kind IN
-                            ('script_confirmed','preview_ready','coordination_required','budget_blocked')
+                            ('script_confirmed','preview_ready','coordination_required')
                             AND state='pending' AND next_attempt<=?
                             AND (kind!='script_confirmed' OR CASE WHEN json_valid(payload)
                                 THEN json_extract(payload,'$.dispatch') IS NULL ELSE 1 END)
@@ -3382,17 +3322,28 @@ if enabled(p):
                          OR (c.state='unknown' AND c.detail LIKE '所属 Codex 待核实；原进度%'))""").fetchall()
                 for parent in stranded:changed+=self.close_codex_progress(db,parent['id'])
                 changed += db.execute("UPDATE jobs SET state='unknown',detail='服务重启，视频提交结果待核实；不会重复提交',updated=? WHERE kind IN ('video','video_retake') AND state='submitting'", (now(),)).rowcount
-                changed += db.execute("UPDATE events SET state='delivery_unknown',error='服务重启，交接结果待核实',next_attempt=0,updated=? WHERE kind IN ('script_confirmed','preview_ready','coordination_required','budget_blocked','codex_finished') AND state='sending'", (now(),)).rowcount
+                # Archive obsolete waits without converting them to work or approval.
+                changed += db.execute(f"""UPDATE events SET state='superseded',updated=?
+                    WHERE (kind IN ('price_waiting','budget_waiting','budget_blocked','budget_sync_pending')
+                        AND state IN ('pending','sending','accepted','delivery_unknown','delivery_rejected','retry_ready','reconfirm'))
+                    OR (state='pending' AND {RETIRED_CONTINUATION})""",
+                    (now(),)).rowcount
+                changed += db.execute("""UPDATE segments SET issue='',status=CASE WHEN status='blocked' THEN 'pending' ELSE status END
+                    WHERE issue IN ('视频价格待核实，其他工作可继续','视频重做预算不足，其他工作可继续',
+                                    '重试规格或报价已变化，或原确认凭据不完整，请刷新后重新确认')""").rowcount
+                changed += db.execute("UPDATE events SET state='delivery_unknown',error='服务重启，交接结果待核实',next_attempt=0,updated=? WHERE kind IN ('script_confirmed','preview_ready','coordination_required','codex_finished') AND state='sending'", (now(),)).rowcount
                 observations = db.execute("SELECT id,payload FROM events WHERE kind='visual_request' AND state='running'").fetchall()
                 changed += db.execute("UPDATE events SET state='unknown',error='服务重启，原观察任务结果待核实；不会自动重新启动',updated=? WHERE kind='visual_request' AND state='running'",(now(),)).rowcount
                 from .scheduler import interrupted_visual
+                from .visual_observation import settle_patch_observation_error
                 for observation in observations:
                     try:
                         info=json.loads(observation['payload'])
                     except (ValueError,TypeError):
                         info=None
                     if isinstance(info,dict) and isinstance(info.get('request'),dict):
-                        interrupted_visual(self,db,observation['id'],info)
+                        if not settle_patch_observation_error(self,db,info,'服务重启，原观察任务结果待核实；不会自动重新启动'):
+                            interrupted_visual(self,db,observation['id'],info)
                 if changed:
                     self.event(db,'service_recovery',{'count':changed})
                     self.touch(db)
@@ -3476,7 +3427,7 @@ if enabled(p):
             if not project or project['paused'] or project['legacy'] or project['state']=='讨论':
                 return False
             event=db.execute("SELECT * FROM events WHERE id=? AND state='pending'",(event_id,)).fetchone()
-            if not event or event['kind'] not in ('script_confirmed','preview_ready','coordination_required','budget_blocked'):
+            if not event or event['kind'] not in ('script_confirmed','preview_ready','coordination_required'):
                 return False
             try:
                 payload=json.loads(event['payload'])
@@ -3557,7 +3508,7 @@ if enabled(p):
         with self.connect(path,True) as db:
             event=db.execute('SELECT * FROM events WHERE id=?',(event_id,)).fetchone()
             project=db.execute('SELECT * FROM project').fetchone()
-            if not event or event['kind'] not in ('script_confirmed','preview_ready','coordination_required','budget_blocked') or event['state']!='delivery_rejected':
+            if not event or event['kind'] not in ('script_confirmed','preview_ready','coordination_required') or event['state']!='delivery_rejected':
                 raise Conflict('只有明确被拒绝的交接通知可以手动重试')
             try:
                 payload=json.loads(event['payload'])

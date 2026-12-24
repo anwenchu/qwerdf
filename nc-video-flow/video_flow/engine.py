@@ -117,12 +117,19 @@ def prepare(project):
         data['width'], data['height'] = dimensions[project['aspect']]
         write_atomic(cfgpath, json.dumps(data, ensure_ascii=False, indent=2) + '\n')
         provider=target/'provider.json'
-        config=json.loads(provider.read_text(encoding='utf-8'))
-        config.update(model=project['video_model'],resolution=project['video_resolution'])
-        write_atomic(provider,json.dumps(config,ensure_ascii=False,indent=2)+'\n')
-        # Evidence refers to the user's explicit creation and script confirmation, never a fabricated quote.
-        run_engine('auto_flow.py', target, '--budget', project['budget'], '--evidence',
-                   '用户已在看板确认剧本并设置重做预算。重拍仍需按镜头和报价逐次确认。项目 ID ' + project['id'])
+        # The project may have been edited since the worker took its snapshot,
+        # including while there was no provider file yet to synchronize.
+        from contextlib import closing
+        from .store import DB_NAME
+        import sqlite3
+        with engine_lock(target), closing(sqlite3.connect((root / DB_NAME).as_uri()+'?mode=ro', uri=True)) as db:
+            model, resolution = db.execute('SELECT video_model,video_resolution FROM project WHERE id=?',
+                                           (project['id'],)).fetchone()
+            from .settings import provider_config
+            config=provider_config(model or project['video_model'],resolution or project['video_resolution'])
+            write_atomic(provider,json.dumps(config,ensure_ascii=False,indent=2)+'\n')
+        run_engine('auto_flow.py', target, '--evidence',
+                   '用户已在看板确认剧本，重拍仍需用户按镜头逐次确认。项目 ID ' + project['id'])
     with engine_lock(target):
         p = json.loads((target / 'project.json').read_text(encoding='utf-8'))
         if not (p.get('auto_flow', {}).get('version') == 1 and p['auto_flow'].get('authorized') is True):
@@ -180,22 +187,6 @@ def prepare(project):
     return target
 
 
-def sync_budget(project):
-    if project.get('legacy'):
-        return
-    target = project_engine_dir(project)
-    if not target.exists():
-        return  # The first initialization reads the latest project budget.
-    with engine_lock(target):
-        path = target / 'project.json'
-        p = json.loads(path.read_text(encoding='utf-8'))
-        policy = p.get('auto_flow', {})
-        if policy.get('version') != 1 or policy.get('authorized') is not True:
-            raise ValueError('引擎自动模式尚未配置，不能同步预算')
-        policy['retake_budget_usd'] = str(project['budget'])
-        write_atomic(path, json.dumps(p, ensure_ascii=False, indent=2) + '\n')
-
-
 def sync_video_settings(project):
     from .settings import validate
     if project.get('legacy'):
@@ -208,9 +199,24 @@ def sync_video_settings(project):
         raise ValueError('视频供应商配置文件不可用')
     with engine_lock(target):
         config=json.loads(provider.read_text(encoding='utf-8'))
-        if config.get('kind')!='grok':raise ValueError('现有项目不是 Grok 视频配置，不能自动覆盖')
-        config.update(model=model,resolution=resolution)
-        write_atomic(provider,json.dumps(config,ensure_ascii=False,indent=2)+'\n')
+        from .settings import provider_config, TARGETS
+        if config.get('kind') not in TARGETS:raise ValueError('不能自动覆盖未知视频供应商的配置')
+        updated=provider_config(model,resolution)
+        workflow=target/'workflow.json'
+        if workflow.is_symlink():
+            raise ValueError('制作计划文件不能是符号链接')
+        if not workflow.exists():
+            write_atomic(provider,json.dumps(updated,ensure_ascii=False,indent=2)+'\n')
+            return
+        # The plan binds the original provider. Have the engine check that binding
+        # and update it under this same lock without rebuilding any shots or reviews.
+        code=('import sys,json;from pathlib import Path;from workflow import switch_provider;'
+              'switch_provider(Path(sys.argv[1]), json.load(sys.stdin))')
+        result=subprocess.run([python_binary(),'-B','-c',code,str(target)],cwd=ENGINE/'skills/nc-drama/scripts',
+                              input=json.dumps(updated),env=environment(provider=False),timeout=20,
+                              text=True,capture_output=True)
+        if result.returncode:
+            raise ValueError('视频设置未同步，请核对原制作计划与引擎版本')
 
 
 def environment(*, provider=True):
@@ -227,11 +233,11 @@ def environment(*, provider=True):
             env[name.upper()+'_BIN']=str(binary)
     if not provider or env.get('VIDEO_FLOW_SIMULATION') == '1':
         return env
-    if os.environ.get('XAI_API_KEY'):
-        env['XAI_API_KEY']=os.environ['XAI_API_KEY']
-        return env
+    from .settings import TARGETS
+    allowed={t['api_key_env'] for kind,t in TARGETS.items() if provider is True or kind==provider}
+    for name in allowed:
+        if os.environ.get(name):env[name]=os.environ[name]
     path = ROOT / '.env'
-    allowed = {'XAI_API_KEY'}
     if path.is_file():
         for line in path.read_text(encoding='utf-8').splitlines():
             name, sep, value = line.strip().partition('=')

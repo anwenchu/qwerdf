@@ -66,7 +66,7 @@ def resume_if_needed(store, db, project, reason):
         return
     work = store.has_segment_work(db)
     if not work:
-        if any_paused(db) or project['state']=='预览完成' or store.has_price_or_budget_wait(db):
+        if any_paused(db) or project['state']=='预览完成':
             return
         if db.execute("""SELECT 1 FROM jobs WHERE kind IN ('video','video_retake')
                          AND state IN ('submitting','submitted','running','unknown')""").fetchone():

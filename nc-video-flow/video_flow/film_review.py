@@ -3,7 +3,7 @@ import json
 import os
 from pathlib import Path
 
-from . import delivery, edit_review, film_timeline, screening, single_run
+from . import codex_runtime, delivery, edit_review, film_timeline, screening, single_run
 from .store import now
 from .task_context import VisualInputsChanged
 
@@ -74,7 +74,8 @@ def _observe(store,project,job,details,task,sample):
     else:
         record.update(times=sample['times'],duration=sample['duration'],
                       images=[entry['sha256'] for entry in task.manifest])
-        report=screening.run(task.images,record['times'],record['duration'],digests=record['images'])
+        report=screening.run(task.images,record['times'],record['duration'],digests=record['images'],
+                             **codex_runtime.project_options(store,path))
     try:
         asset=next(a for a in project['assets'] if a['id']==aid)
         delivery.verify_binding({'delivery':record},delivery._file(path,asset['path']))
@@ -107,6 +108,11 @@ def prepare(store,project,job,details,task,sample):
         from .performance_windows import cut
         task.prompt+=film_timeline.build(sample['clips'],sample['fps'],sample['shots'],
             target_seconds=project.get('duration'),av=project.get('av_review'),video_sha256=details['output_sha256'])
+        task.prompt+=film_timeline.callback_guide(sample.get('callbacks', []))
+        if sample.get('score_status') in ('none','outside','muted'):
+            task.prompt+='\n这版没有可播放的独立配乐。核对是否有意留白，有配乐设计却未落轨要说明。原片内是否带乐仍看实听。'
+        task.prompt+=film_timeline.music_guide(sample.get('music_plan'),sample.get('duration'))
+        task.prompt+=film_timeline.music_guide(sample.get('bridge_plan'),sample.get('duration'),bridges=True)
         task.prompt+=cut(sample)
     except (ValueError,KeyError,TypeError,OverflowError,AttributeError):
         task.prompt+='排演时间轴待核，须核对本版原片和剪辑清单。'

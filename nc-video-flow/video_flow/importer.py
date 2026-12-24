@@ -7,8 +7,9 @@ import os
 import sqlite3
 import subprocess
 import tempfile
+from contextlib import closing
 from pathlib import Path
-from .store import DB_NAME, SCHEMA, Store, amount, now, uid, Conflict
+from .store import DB_NAME, SCHEMA, Store, now, uid, Conflict
 
 SOURCE_FILES = ('project.json', 'shots.json', 'assets.json', 'tasks.json', 'workflow.json', 'reviews.json', 'script.md')
 
@@ -71,12 +72,12 @@ def index_reference_history(db, root, source_shot, asset_map, segment_id, shot_i
                        (uid('a'),segment_id,shot_id,kind,relative,script_id,version,state,'uninspected',timestamp))
 
 
-def import_legacy(store, project_path, retake_budget):
+def import_legacy(store, project_path):
     root = Path(project_path).expanduser().resolve()
     if root.parent != store.root or not root.is_dir():
         raise ValueError('旧项目必须是当前项目根目录下的直接子目录')
     if (root / DB_NAME).exists():
-        with sqlite3.connect(root / DB_NAME) as db:
+        with closing(sqlite3.connect(root / DB_NAME)) as db:
             row = db.execute('SELECT id FROM project').fetchone()
         if not row: raise Conflict('已有看板状态文件无法读取')
         return store.get(row[0])
@@ -100,14 +101,14 @@ def import_legacy(store, project_path, retake_budget):
         workflow=json.loads((root/'workflow.json').read_text(encoding='utf-8')) if (root/'workflow.json').exists() else {}
         script=(root/'script.md').read_text(encoding='utf-8')
         if not shots or not all(s.get('id') for s in shots): raise ValueError('旧项目没有可识别的镜头')
-        budget=str(amount(retake_budget)); pid=uid('p'); sid=uid('v'); ts=now()
+        pid=uid('p'); sid=uid('v'); ts=now()
         outfd, tmppath=tempfile.mkstemp(prefix='.video-flow-import-',suffix='.sqlite3',dir=root)
         os.close(outfd);tmp=Path(tmppath)
         db=sqlite3.connect(tmp); db.row_factory=sqlite3.Row
         try:
             db.executescript(SCHEMA)
             db.execute('INSERT INTO project(id,name,duration,aspect,budget,state,paused,script_id,created,updated,legacy,engine_dir) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-                       (pid,project.get('title') or root.name,int(project.get('target_seconds') or 60),project.get('ratio') or '9:16',budget,'旧项目·待核对',1,sid,ts,ts,1,'.'))
+                       (pid,project.get('title') or root.name,int(project.get('target_seconds') or 60),project.get('ratio') or '9:16','0','旧项目·待核对',1,sid,ts,ts,1,'.'))
             db.execute('INSERT INTO scripts(id,content,state,note,created) VALUES(?,?,?,?,?)',
                        (sid,script,'imported','从旧项目原样导入；未改变原有审核结论',ts))
             asset_map={x.get('id'):x for x in assets}
@@ -139,8 +140,8 @@ def import_legacy(store, project_path, retake_budget):
                 sh=t.get('shot_id');hid=shot_ids.get(sh);seg=segment_for.get(sh)
                 if not hid: continue
                 state,detail=legacy_video_state(root,t);take=t.get('id') or uid('old')
-                db.execute('INSERT INTO jobs(id,segment_id,shot_id,kind,state,script_id,segment_version,remote_id,cost,created,updated,detail,request_key,engine_take) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                           (uid('j'),seg,hid,'video',state,sid,1,t.get('remote_id'),'0',ts,ts,detail,'legacy:'+take,take))
+                db.execute('INSERT INTO jobs(id,segment_id,shot_id,kind,state,script_id,segment_version,remote_id,created,updated,detail,request_key,engine_take) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                           (uid('j'),seg,hid,'video',state,sid,1,t.get('remote_id'),ts,ts,detail,'legacy:'+take,take))
                 if _media(root,t.get('file')):
                     db.execute('INSERT INTO assets(id,segment_id,shot_id,kind,path,script_id,segment_version,state,review,created) VALUES(?,?,?,?,?,?,?,?,?,?)',
                                (uid('a'),seg,hid,'video',t['file'],sid,1,'历史候选','uninspected',ts))
@@ -194,8 +195,8 @@ def reclassify_previews(store, project_id):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('project');p.add_argument('--root',required=True);p.add_argument('--retake-budget',required=True)
-    a=p.parse_args(); result=import_legacy(Store(a.root),a.project,a.retake_budget)
+    p.add_argument('project');p.add_argument('--root',required=True)
+    a=p.parse_args(); result=import_legacy(Store(a.root),a.project)
     print(json.dumps({'project_id':result['id'],'path':result['path'],'state':result['state'],
                       'segments':len(result['segments']),'shots':len(result['shots']),
                       'assets':len(result['assets']),'jobs':len(result['jobs'])},ensure_ascii=False))

@@ -28,6 +28,26 @@ def _shot(shot, fps, fixed=False, native=True):
     row = dict(shot=shot['id'], keep=[start, end],
                handles=[round(start * fps), round((seconds-end) * fps)],
                focus=_brief((shot.get('cinema') or {}).get('focus')))
+    staging = _brief((shot.get('cinema') or {}).get('staging'))
+    if staging:
+        row['staging'] = staging
+    sound = shot.get('sound') or {}
+    if shot.get('directed'):
+        from .scene_direction import frame_text
+        cinema = shot.get('cinema') or {}
+        row['frame'] = dict(id='F_'+shot['id'], prompt=frame_text(shot))
+        if shot.get('setup'):
+            row['frame']['setup'] = shot['setup']
+        row['cut'] = dict(on=cinema.get('cut_motivation'), reaction=cinema.get('reaction_time'),
+                          silence=sound.get('silence'), bridge=sound.get('bridge'), music=sound.get('music'))
+    if sound.get('clean') is True or sound.get('foreground'):
+        row['sound'] = dict(clean=sound.get('clean') is True,
+                            foreground=_brief(sound.get('foreground')),
+                            silence=_brief(sound.get('silence')),
+                            sfx_at=[x.get('at') for x in shot.get('sfx', []) if isinstance(x,dict)])
+    picture = {key:_seconds(edit[key]) for key in ('freeze_at','black_at') if key in edit}
+    if picture:
+        row['picture_source_seconds'] = picture
     beats, warnings = [], []
     for key, items in [('cue', (shot.get('execution') or {}).get('cues')), ('text', shot.get('dialogue'))]:
         for item in items or []:
@@ -40,11 +60,19 @@ def _shot(shot, fps, fixed=False, native=True):
                 warnings.append('剪点切入动作或台词')
             if key == 'text':
                 visible = f"{_brief(item.get('speaker'))}「{_brief(item.get(key))}」"
+                if item.get('delivery') == 'offscreen_in_scene':
+                    visible = '画外 ' + visible
+                delivery = _brief(item.get('delivery_notes'))
+                if delivery:
+                    visible += '（' + delivery + '）'
                 response = _brief(item.get('listener_reaction'))
                 if response:
                     visible += ' → ' + response
             else:
                 visible = _brief(item.get(key))
+                if item.get('land') is True:
+                    row.setdefault('landings', []).append(dict(result=visible, by=b,
+                        seconds_before_cut=round(end-b,4)))
             beats.append((a, b, visible))
     beats.sort()
     if beats:
@@ -84,6 +112,10 @@ def segment(project, target):
         needed = sum(kept) if fixed else round(_seconds(target['end'])*fps) - round(_seconds(target['start'])*fps)
         result = dict(fps=fps, target_frames=needed, planned_frames=sum(kept),
                       source_spare_frames=sum(total)-needed, shots=rows)
+        result['score_configured'] = bool((config.get('bgm') or {}).get('file'))
+        if config.get('studio_direction') == 1:
+            from .scene_direction import score_cues
+            result['score_cues'] = score_cues(board)
         if min(needed, *kept) <= 0:
             raise ValueError('段落或镜头时长无效')
         if sum(kept) != needed:

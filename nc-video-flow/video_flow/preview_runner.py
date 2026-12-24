@@ -50,9 +50,25 @@ def record_exit(job_id, production, drafts, code, detail=''):
         if os.path.exists(tmp):os.unlink(tmp)
 
 
+def render_picks(editor, production, job_id):
+    """Apply pins in memory. Unfilmed shots still use the usual preview placeholders."""
+    sys.path.insert(0,str(Path(editor).parent))
+    from common import load, lock
+    from edit import render
+    root = Path(production)
+    picks = json.load(sys.stdin)
+    with lock(root):
+        _, project, data = load(root)
+        for shot in data['shots']:
+            if shot['id'] in picks:
+                shot['selected_take'] = picks[shot['id']]
+        render(root, project, data, preview=True, preview_job_id=job_id,
+               preflight_shots=list(picks) if (project.get('auto_flow') or {}).get('authorized') else None)
+
+
 def main():
     _,job_id,production,drafts,editor,descriptor,*options=sys.argv
-    if options not in ([],['--decisions']):raise ValueError('剪辑参数无效')
+    if options not in ([],['--decisions'],['--picks']):raise ValueError('剪辑参数无效')
     production,drafts=Path(production),Path(drafts)
     # Inherit the same locked descriptor through the editor. A service restart
     # must not release it while either the supervisor or editor still runs.
@@ -63,8 +79,11 @@ def main():
         record_exit(job_id,production,drafts,1,'该任务输出已存在，未覆盖')
         return
     try:
-        child=subprocess.Popen([sys.executable,'-B',editor,str(production),'--preview','--preview-job-id',job_id,
-                                *(['--decisions','-'] if options else [])],
+        command = ([sys.executable,'-I','-B',__file__,'--render-picks',editor,str(production),job_id]
+                   if options==['--picks'] else
+                   [sys.executable,'-B',editor,str(production),'--preview','--preview-job-id',job_id,
+                    *(['--decisions','-'] if options else [])])
+        child=subprocess.Popen(command,
             cwd=production,stdin=None if options else subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
             start_new_session=True,pass_fds=(fd,))
         try:
@@ -84,4 +103,7 @@ def main():
 
 
 if __name__=='__main__':
-    main()
+    if sys.argv[1:2]==['--render-picks']:
+        render_picks(*sys.argv[2:])
+    else:
+        main()

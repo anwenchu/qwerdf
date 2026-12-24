@@ -70,6 +70,43 @@ def settle_preview(store, db, job_id, decision, project, config):
         finish_single(store, db, 'completed', '本轮视频已剪入，预览已交付，完整视听质量待核', job_id)
 
 
+def _dependency_problem(store, db, project, job, segment, ids):
+    """A local wait is evidence about unmade receiving shots, never a waiver of a blocker."""
+    from . import scheduler
+    from .single_run import policy
+    sid = segment['id']
+    if (project['legacy'] or project['paused'] or policy(db) or segment['paused']
+            or segment['stage'] != '视频' or segment['status'] == 'blocked'):
+        return '只有普通项目中开放且未阻断的视频段落可以等待接动作'
+    owner = db.execute("SELECT * FROM jobs WHERE id=? AND kind='codex' AND script_id=?",
+                       (job['id'], project['script_id'])).fetchone()
+    if (not owner or owner['segment_id'] not in (None, sid)
+            or owner['segment_version'] not in (None, segment['version'])):
+        return '等待接动作的任务与当前段落版本不符'
+    origin = scheduler._origin(db, owner)
+    if (origin.get('action') not in (None, 'continue_ready') or origin.get('reuse_only')
+            or origin.get('review_stop') or scheduler.preview_action(origin)
+            or origin.get('segment_id') not in (None, sid)
+            or (origin.get('segment_versions') or {}).get(sid, segment['version']) != segment['version']
+            or (origin.get('segment_ids') and sid not in origin['segment_ids'])):
+        return '等待接动作的段落超出本次制作范围'
+    if db.execute("""SELECT 1 FROM jobs WHERE kind IN ('video','video_retake')
+                     AND state IN ('queued','submitting','submitted','running','unknown') LIMIT 1""").fetchone():
+        return '已有视频任务未结清，已请求提交的前镜应按任务编号交接 waiting_provider'
+    if db.execute("""SELECT 1 FROM events WHERE
+              ((kind='video_result' AND state='pending') OR (kind='visual_request' AND state IN ('running','unknown')))
+              AND COALESCE(json_extract(payload,'$.request.segment_id'),json_extract(payload,'$.segment_id'))=?
+              AND COALESCE(json_extract(payload,'$.request.version'),json_extract(payload,'$.version'))=?
+              LIMIT 1""", (sid, segment['version'])).fetchone():
+        return '本段还有待核对的回片或附图观察'
+    waiting, _ = scheduler._action_links(store, db)
+    local = {r[0] for r in db.execute('SELECT id FROM shots WHERE segment_id=?', (sid,))}
+    if not set(ids) <= (local & waiting):
+        return '回执必须引用本段尚待前镜原片的后镜看板编号'
+    if sid in scheduler.ready_segments(store, db, waiting=waiting):
+        return '本段仍有可独立制作的镜头，请先继续制作'
+
+
 def validate_result(store, db, job, receipt):
     """Reconcile the worker's claim with service-owned evidence, under the write lock."""
     launch=db.execute("SELECT payload FROM events WHERE id=? AND kind='codex_launch'",
@@ -88,6 +125,10 @@ def validate_result(store, db, job, receipt):
     if (receipt['run_id'],receipt['job_id'],receipt['script_id'])!=(spec['run_id'],job['id'],job['script_id']):
         return unknown('制作回执与本次运行或剧本不符')
     segment_id=receipt['segment_id']
+    from .parallel import scope
+    owner = scope(db, job['id'])
+    if owner and owner != segment_id:
+        return unknown('并行回执必须仅引用本次负责的段落')
     if segment_id:
         segment=db.execute('SELECT * FROM segments WHERE id=?',(segment_id,)).fetchone()
         if segment and segment['version']>receipt['segment_version']:
@@ -119,6 +160,7 @@ def validate_result(store, db, job, receipt):
         data=json.loads(row['payload'])
         info=data['request'] if row['kind']=='visual_request' else data
         if info.get('scope')=='reference':
+            if owner:return False
             if info.get('script_id')!=p['script_id']:return False
         else:
             s=db.execute('SELECT version,script_id FROM segments WHERE id=?',(info.get('segment_id'),)).fetchone()
@@ -128,7 +170,13 @@ def validate_result(store, db, job, receipt):
         observation=data.get('observation_id',eid)
         return any(observation in json.loads(item['payload']).get('observation_ids',[])
                    for item in db.execute("SELECT payload FROM events WHERE kind='local_continuation' AND state='pending'"))
-    if outcome=='waiting_visual_review':
+    if outcome=='waiting_dependency':
+        if owner:
+            return unknown('并行分镜或首帧任务不能代替视频任务交接动作依赖')
+        problem = _dependency_problem(store, db, p, job, segment, ids)
+        if problem:
+            return unknown(problem)
+    elif outcome=='waiting_visual_review':
         if not all(visual(eid) for eid in ids):
             return unknown('未找到本轮待交接的附图观察')
     elif outcome=='waiting_provider':
@@ -152,6 +200,8 @@ def validate_result(store, db, job, receipt):
         problem = validate_done(store,db,spec,p,receipt,current,annotations)
         if problem:
             return unknown(problem)
+        if annotations.get('reference_observations'):
+            return {**receipt,**annotations,'reason':'共享参考图复核通过，沿用原图。'+receipt['reason']}
         if annotations:
             return {**receipt,**annotations,'reason':'美术定义已保存，继续首帧制作。'+receipt['reason']}
     return receipt

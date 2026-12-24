@@ -61,7 +61,7 @@ function handoffStatus(p,event){
 }
 function activityText(event,p){
  const names={run_outcome:'本轮制作结束',
-  single_run_reservation:'已预留本轮视频费用',
+  single_run_reservation:'已占用本轮视频提交名额',
   single_run_policy:'已限定单次制作',
   codex_launch:'启动 Codex',
   codex_result:'Codex 交接结果',
@@ -77,6 +77,13 @@ function activityText(event,p){
   segment_updated:'调整段落',
   segment_paused:'暂停本段',
   segment_resumed:'继续本段',
+  take_choice:'更新选片',
+  segment_concurrency_changed:'调整段落并发数',
+  parallel_adopted:'保留进度并启用分段并行',
+  parallel_handoff_verified:'已逐段核实原任务的推进凭据',
+  parallel_batch:'安排段落并行制作',
+  boundary_review:'完成拍前跨段设计审查',
+  action_match:'接动作核对',
   segment_cut:'导出段落剪片',
   shot_updated:'调整镜头顺序',
   art_plan:'规划或复用首帧',
@@ -101,11 +108,9 @@ function activityText(event,p){
   preview_stale:'预览已转为历史',
   local_continuation:'本地 Codex 续作',
   coordination_required:'需要协调',
-  price_waiting:'等待核实视频价格',
-  budget_blocked:'视频重做预算不足',
-  budget_changed:'调整重做预算',
-  budget_sync_pending:'同步重做预算',
+  codex_model_changed:'修改 GPT 模型',
   video_settings_changed:'修改视频设置',
+  video_settings_next:'下次提交使用新视频设置',
   video_settings_sync_pending:'同步视频设置',
   paused:'暂停项目',
   resumed:'继续项目',
@@ -116,8 +121,22 @@ function activityText(event,p){
   hold_baseline:'记录停止基线',
   hold_release_reconciled:'核对解除记录',
   codex_finished:'Codex 任务结束'};
- const states={reserved:'已预留',blocked:'需处理',unknown:'结果待核实',waiting_visual_review:'等待附图审查',waiting_provider:'等待视频结果',done:'本阶段已完成',recorded:'已记录',pending:'待处理',sending:'正在交接',accepted:'已送达',claimed:'已领取',queued_local:'等待本地处理',completed:'已完成',failed:'失败',conflict:'结果待核对',aborted:'未写入',delivery_unknown:'交接结果待核实',delivery_rejected:'交接被拒绝',superseded:'已被更新替代'};
+ const states={reserved:'已预留',blocked:'需处理',unknown:'结果待核实',waiting_visual_review:'等待附图审查',waiting_dependency:'等待前镜素材',waiting_provider:'等待视频结果',done:'本阶段已完成',recorded:'已记录',pending:'待处理',sending:'正在交接',accepted:'已送达',claimed:'已领取',queued_local:'等待本地处理',completed:'已完成',failed:'失败',conflict:'结果待核对',aborted:'未写入',delivery_unknown:'交接结果待核实',delivery_rejected:'交接被拒绝',superseded:'已被更新替代'};
  let payload={};try{const parsed=JSON.parse(event.payload||'{}');if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))payload=parsed}catch(_){}
+ if(event.kind==='codex_model_changed'&&Object.hasOwn(payload,'model'))
+  names.codex_model_changed=[payload.model||'默认 GPT 模型',payload.effort||'按任务自动',speedNames[payload.speed]||'标准'].join(' · ');
+ if(event.kind==='segment_concurrency_changed'&&Number.isInteger(payload.segment_concurrency))
+  names.segment_concurrency_changed='并发上限改为 '+payload.segment_concurrency+' 段';
+ if(event.kind==='parallel_batch'&&Array.isArray(payload.segment_ids))
+  names.parallel_batch='安排 '+payload.segment_ids.length+' 段进入并行队列';
+ if(event.kind==='boundary_review'){
+  const left=p.segments.find(s=>s.id===payload.left),right=p.segments.find(s=>s.id===payload.right);
+  if(left&&right)names.boundary_review+=' · 第 '+left.position+' 段 → 第 '+right.position+' 段';
+ }
+ if(event.kind==='action_match'){
+  const from=payload.pair?.previous?.engine_id,to=payload.pair?.current?.engine_id;
+  if(from&&to)names.action_match+=' · '+from+' 末帧 → '+to+' 首帧';
+ }
  names.work_deferred='阻断问题已记录，先继续其他段落';
  names.visual_request='首帧图片观察';names.visual_observation='首帧观察记录';states.running='进行中';states.unknown='结果待核实';
  names.asset_file_restored='素材文件恢复';
@@ -151,10 +170,15 @@ function connectionStatus(connected,retrying=true){
  const on=config?.automation_enabled,compat=config?.engine_compatibility;
  const bot=config?.bot_status==='disabled'?'已关闭':config?.bot_status==='invalid_url'?'地址格式无效':config?.bot_configured?'已配置':'未配置';
  const label=compat?.compatible===false?'引擎不可用':config?.simulation?'模拟环境':scoped?'单项目运行':'本地在线';
+ const keys=Object.entries(config?.video_model_keys||{});
+ const keyStatus=[['Grok','grok-'],['Seedance','doubao-seedance-']].map(([name,prefix])=>{
+  const key=keys.find(([model])=>model.startsWith(prefix));
+  return key?`<dt>${name} Key</dt><dd>${key[1]?'已配置':'未配置'}</dd>`:'';
+ }).join('');
  local.innerHTML=`<details class="popover service"><summary><span class="status-dot ${compat?.compatible===false?'disconnected':''}"></span>${label} ${icon('chevron-down',14)}</summary>
   <div class="menu"><strong>本地服务</strong><dl>
   <dt>项目范围</dt><dd>${scoped?'仅当前项目':'全部项目'}</dd>
-  <dt>视频 Key</dt><dd>${config?.video_key_configured?'已配置':'未配置'}</dd>
+  ${keyStatus||`<dt>视频 Key</dt><dd>${config?.video_key_configured?'已配置':'未配置'}</dd>`}
   <dt>任务调度</dt><dd>本机服务</dd>
   <dt>Bot 通知</dt><dd>${scoped?'不发送':bot}</dd>
   <dt>自动制作</dt><dd>${on?'已开启':'未启用'}</dd></dl>
@@ -164,7 +188,7 @@ function connectionStatus(connected,retrying=true){
   <button type="button" id="automation-toggle" aria-pressed="${!!on}" aria-label="${on?'关闭':'开启'}自动制作" ${!on&&compat?.compatible===false?'disabled':''}>${icon('bolt',16)} 自动制作 · ${on?'开':'关'} <span class="toggle-track"></span></button>`;
  local.querySelector('#automation-toggle')?.addEventListener('click',()=>{
   const enable=!config.automation_enabled;
-  showModal(`<h2>${enable?'开启':'关闭'}自动制作</h2>${scoped?'<p>只影响当前单项目进程，不修改工作区开关，也不重置次数和费用上限。</p>':''}<p>${enable?'开启后，本机将领取新定稿并继续未暂停的项目。首拍可能自动提交并计费，重做只执行已单独确认的请求。暂停的项目和引擎停止标记仍会保留。':'关闭生效后停止安排新任务，不再签发新的付款许可。已获许可或已发送的请求可能继续执行并计费。'}</p><div class="modal-actions"><button class="button secondary" type="button" data-cancel>取消</button><button class="button" type="button" data-submit>${enable?'开启':'关闭'}自动制作</button></div>`,async()=>{
+  showModal(`<h2>${enable?'开启':'关闭'}自动制作</h2>${scoped?'<p>只影响当前单项目进程，不修改工作区开关，也不重置提交次数。</p>':''}<p>${enable?'开启后，本机将领取新定稿并继续未暂停的项目。首拍可能自动提交并计费，重做只执行已单独确认的请求。暂停的项目和引擎停止标记仍会保留。':'关闭生效后停止安排新任务，不再签发新的视频提交许可。已获许可或已发送的请求可能继续执行并计费。'}</p><div class="modal-actions"><button class="button secondary" type="button" data-cancel>取消</button><button class="button" type="button" data-submit>${enable?'开启':'关闭'}自动制作</button></div>`,async()=>{
    await api('/api/automation',{enabled:enable});
    appConfig=await api('/api/config');
    connectionStatus(true);
@@ -287,7 +311,7 @@ function logJobDetail(job){
 function runStatus(p,job){
  const result=codexResult(p,job);
  const states={running:'进行中',queued:'排队中',failed:'本轮失败',cancelled:'已取消',unknown:'状态待核实',completed:'本轮结束'};
- const outcomes={waiting_visual_review:'等待图片检查',waiting_provider:'等待视频结果',blocked:'遇到阻断',unknown:'结果待核实',failed:'本轮失败',done:'本轮结束'};
+ const outcomes={waiting_visual_review:'等待图片检查',waiting_dependency:'等待前镜素材',waiting_provider:'等待视频结果',blocked:'遇到阻断',unknown:'结果待核实',failed:'本轮失败',done:'本轮结束'};
  const label=(['completed','failed'].includes(job.state)&&outcomes[result?.state])||states[job.state]||'状态待核实';
  const attention=['unknown','failed'].includes(job.state)||['unknown','failed','blocked'].includes(result?.state);
  const tone=attention?(['failed','blocked'].includes(result?.state)||job.state==='failed'?'bad':'warn'):

@@ -51,7 +51,9 @@ def needs_plan(db, project):
             and not db.execute('SELECT 1 FROM shots LIMIT 1').fetchone())
 
 
-def _fields(obj, keys, text=()):
+def _fields(obj, keys, text=(), optional=()):
+    extra = tuple(k for k in optional if isinstance(obj, dict) and k in obj)
+    keys, text = keys + extra, text + extra
     if not isinstance(obj, dict) or set(obj) != set(keys):
         raise ValueError('预剪需要以下字段 ' + '、'.join(keys))
     for key in text:
@@ -71,14 +73,25 @@ def _segments(plan, marker):
     cursor, elapsed = 0, 0
     result = []
     for segment in plan['segments']:
-        _fields(segment, ('title', 'first', 'last', 'shots'), ('title', 'first', 'last'))
+        _fields(segment, ('title', 'first', 'last', 'shots'), ('title', 'first', 'last'), ('direction',))
         last = indexes.get(segment['last'], -1)
         if indexes.get(segment['first']) != cursor or last < cursor:
             raise ValueError('预剪需按原稿顺序连续覆盖节拍，不可遗漏、重复或倒序')
         if not isinstance(segment['shots'], list) or not segment['shots']:
             raise ValueError('每段都需要纸面分镜')
         for shot in segment['shots']:
-            _fields(shot, ('action', 'cut', 'seconds'), ('action', 'cut'))
+            keys = ('action', 'cut', 'seconds')
+            if isinstance(shot, dict):
+                for key, kind in (('setup',dict), ('cinema',dict), ('sound',dict), ('execution',dict),
+                                  ('performance',list), ('dialogue',list)):
+                    if key in shot:
+                        if not isinstance(shot[key], kind):
+                            raise ValueError(f'预剪 {key} 请沿用分镜的字段格式')
+                        keys += (key,)
+            _fields(shot, keys, ('action', 'cut'), ('visual', 'camera'))
+            if 'setup' in shot:
+                from .scene_direction import setup_fields
+                setup_fields(shot['setup'])
             sec = shot['seconds']
             if type(sec) not in (float, int) or not 0 < sec < 1e12:
                 raise ValueError('纸面镜头的剪入时长必须为有限正数')

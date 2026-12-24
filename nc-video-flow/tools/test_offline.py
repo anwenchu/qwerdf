@@ -21,7 +21,7 @@ for t in flattened(unittest.defaultTestLoader.discover(str(root/'tests'),pattern
     module=t.__class__.__module__
     name=t._testMethodName
     if (module in ('test_video_frames','test_single_run_production')
-        or (module=='test_video_e2e' and name=='test_real_engine_local_provider_budget_and_duplicate_fence')
+        or (module=='test_video_e2e' and name in ('test_real_engine_local_provider_and_duplicate_fence','test_seedance_switch_before_poll'))
         or (module=='test_preview_selection' and 'render_preview(' in inspect.getsource(getattr(t,name)))
         or name in {'test_confirm_claim_fake_codex_segment_and_real_local_preview',
                     'test_real_local_preview_creates_visible_asset_and_notification_without_generation'}):

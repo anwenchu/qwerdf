@@ -21,8 +21,46 @@ class HttpFlowTests(unittest.TestCase):
         content=None if data is None else json.dumps(data).encode()
         req=urllib.request.Request(self.base+path,data=content,headers=headers or {'Content-Type':'application/json'})
         with urllib.request.urlopen(req,timeout=3) as resp:return json.load(resp)
+    def test_project_models_are_isolated_and_saved_together(self):
+        config = self.call('/api/config')
+        self.assertIn(config['default_codex_model'],config['codex_models'])
+        body = dict(name='可换模型',api_seconds=10,aspect='9:16')
+        other = self.call('/api/projects',body)
+        model = 'grok-imagine-video-1.5'
+        original = self.call('/api/projects',dict(body,codex_model='gpt-first',video_model=model,video_resolution='480p'))
+        pid = original['id']
+        url = '/api/projects/'+pid
+        endpoint = url+'/model-settings'
+        self.assertEqual(original['codex_model_override'],'gpt-first')
+        self.store.set_paused(pid,True)
+        before = self.call(url)
+        expected = dict(codex_model='gpt-first',video_model=model,video_resolution='480p')
+        change = dict(codex_model='gpt-next',video_model=model+'-lite',video_resolution='720p',expected=expected)
+        for bad in [dict(change,codex_model='gpt bad'),dict(change,video_model='invalid'),
+                    dict(change,video_resolution=[]),dict(change,codex_model=42)]:
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.call(endpoint,bad)
+            self.assertEqual(error.exception.code,400)
+        self.assertEqual(self.call(url)['version'],before['version'])
+        self.assertTrue(self.call(endpoint,change)['ok'])
+        updated = self.call(url)
+        for key in expected:
+            self.assertEqual(updated[key],change[key])
+        for key in ('jobs','scripts','api_seconds','paused','state','assets'):
+            self.assertEqual(updated[key],before[key])
+        with self.assertRaises(urllib.error.HTTPError) as stale:
+            self.call(endpoint,dict(codex_model='gpt-stale',expected=expected))
+        self.assertEqual(stale.exception.code,409)
+        self.assertEqual(Store(self.tmp.name).get(pid)['codex_model'],'gpt-next')
+        self.assertIn('gpt-next',(Path(original['path'])/'项目状态.md').read_text())
+        self.assertEqual(self.call('/api/projects/'+other['id'])['codex_model'],config['default_codex_model'])
+        self.call(endpoint,dict(codex_model=''))
+        reset = self.call(url)
+        self.assertFalse(reset['codex_model_override'])
+        self.assertEqual(reset['codex_model'],config['default_codex_model'])
+        self.assertEqual(reset['video_model'],model+'-lite')
     def test_segment_switch_and_manual_cut_on_paused_project(self):
-        project = self.store.create('试剪', 8, '9:16', 0)
+        project = self.store.create('试剪', 8, '9:16')
         pid = project['id']
         url = '/api/projects/'+pid
         script = self.store.save_draft(pid, '人物转身。')
@@ -46,7 +84,7 @@ class HttpFlowTests(unittest.TestCase):
 
     def test_dynamic_duration_does_not_set_a_fifteen_second_timeline(self):
         self.assertIn('dynamic', self.call('/api/config')['duration_modes'])
-        body = dict(name='动态短剧', duration_mode='dynamic', aspect='9:16', budget=0)
+        body = dict(name='动态短剧', duration_mode='dynamic', aspect='9:16')
         with self.assertRaises(urllib.error.HTTPError):
             self.call('/api/projects', dict(body, api_seconds=8))
         project = self.call('/api/projects', body)
@@ -54,7 +92,7 @@ class HttpFlowTests(unittest.TestCase):
         self.assertEqual(self.call('/api/projects')['projects'][0]['duration_mode'], 'dynamic')
 
     def test_api_video_duration_is_not_a_project_limit(self):
-        project=self.call('/api/projects',dict(name='新建长剧',api_seconds='10',aspect='9:16',budget=0))
+        project=self.call('/api/projects',dict(name='新建长剧',api_seconds='10',aspect='9:16'))
         pid=project['id']
         self.assertEqual((project['api_seconds'],project['duration']),(10,0))
         script=self.store.save_draft(pid,'测试剧本')
@@ -74,7 +112,7 @@ class HttpFlowTests(unittest.TestCase):
 
     def test_storyboard_snapshot_endpoint_returns_exact_versioned_base(self):
         import hashlib,subprocess,sys
-        project=self.store.create('分镜快照',10,'9:16',1);pid=project['id']
+        project=self.store.create('分镜快照',10,'9:16');pid=project['id']
         script=self.store.save_draft(pid,'测试剧本');self.store.confirm_script(pid,script,'confirm')
         segment=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         self.store.add_shot(pid,segment,{'position':1,'title':'镜','engine_id':'S001'})
@@ -98,7 +136,7 @@ class HttpFlowTests(unittest.TestCase):
         self.assertEqual(done.returncode,0,done.stderr)
         self.assertEqual(json.loads(board.read_text())['shots'][0]['action'],'走近车门')
     def test_storyboard_snapshot_reports_unprepared_engine(self):
-        project=self.store.create('引擎未准备',10,'9:16',1);pid=project['id']
+        project=self.store.create('引擎未准备',10,'9:16');pid=project['id']
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         with self.assertRaises(urllib.error.HTTPError) as error:
@@ -108,7 +146,7 @@ class HttpFlowTests(unittest.TestCase):
     def test_claim_launcher_exception_returns_retryable_status_without_losing_event(self):
         import os
         from unittest.mock import patch
-        project=self.store.create('启动异常接口',5,'9:16',1);pid=project['id']
+        project=self.store.create('启动异常接口',5,'9:16');pid=project['id']
         script=self.store.save_draft(pid,'测试');confirm_legacy(self.store,pid,script,'confirm')
         with patch.dict(os.environ,{'VIDEO_FLOW_ENABLE_AUTOMATION':'1'}), \
              patch('video_flow.worker.start',side_effect=RuntimeError('test launcher error')):
@@ -123,7 +161,7 @@ class HttpFlowTests(unittest.TestCase):
         self.assertFalse(config['background_visual_review_verified'])
         self.assertFalse(config['background_av_review_verified'])
     def test_pause_endpoint_rejects_string_without_changing_state(self):
-        project=self.call('/api/projects',{'name':'暂停参数','duration':5,'aspect':'9:16','budget':1})
+        project=self.call('/api/projects',{'name':'暂停参数','duration':5,'aspect':'9:16'})
         path='/api/projects/'+project['id']
         self.call(path+'/pause',{'paused':True})
         with self.assertRaises(urllib.error.HTTPError) as error:self.call(path+'/pause',{'paused':'false'})
@@ -132,7 +170,7 @@ class HttpFlowTests(unittest.TestCase):
         self.call(path+'/pause',{'paused':False})
         self.assertFalse(self.call(path)['paused'])
     def test_draft_remains_local_until_confirmed_and_supersedes_old_handoff(self):
-        project=self.call('/api/projects',{'name':'讨论交接','duration':10,'aspect':'9:16','budget':1})
+        project=self.call('/api/projects',{'name':'讨论交接','duration':10,'aspect':'9:16'})
         pid=project['id'];root='/api/projects/'+pid
         first=self.call(root+'/drafts',{'content':'第一版讨论稿'})['id']
         self.call(root+'/drafts',{'content':'第二版讨论稿'})
@@ -151,7 +189,7 @@ class HttpFlowTests(unittest.TestCase):
         self.assertFalse(any(j['kind']=='codex' for j in self.call(root)['jobs']))
     def test_same_name_projects_do_not_overwrite_existing_directory(self):
         existing=Path(self.tmp.name)/'同名项目';existing.mkdir();(existing/'保留.txt').write_text('原有内容')
-        data={'name':'同名项目','duration':60,'aspect':'9:16','budget':3}
+        data={'name':'同名项目','duration':60,'aspect':'9:16'}
         first=self.call('/api/projects',data);second=self.call('/api/projects',data)
         self.assertNotEqual(first['id'],second['id'])
         self.assertEqual(Path(first['path']).name,'同名项目-2')
@@ -163,36 +201,47 @@ class HttpFlowTests(unittest.TestCase):
             self.assertTrue((Path(project['path'])/'项目状态.md').is_file())
             self.assertFalse(state['jobs'])
         self.assertFalse(self.store.pending_handoffs())
-    def manual_retake(self,pid,data):
-        import os
+    def test_video_model_limits_and_credentials_are_public_without_key_values(self):
         from unittest.mock import patch
-        old=self.store.start_job(pid,dict(kind='video',segment_id=data['segment_id'],shot_id=data['shot_id'],request_key='old'))
-        self.store.update_job(pid,old,'failed')
-        plan=dict(data,automatic=False,previous_job=old,plan_id='a'*64,pricing={'amount':'0.11'})
-        with patch.dict(os.environ,VIDEO_FLOW_ENABLE_AUTOMATION='1',VIDEO_FLOW_SIMULATION='0'), \
-             patch('video_flow.executor.retry_plan',return_value=plan):
-            self.call('/api/projects/'+pid+'/jobs/'+old+'/retry',dict(request_key=data['request_key'],plan_id=plan['plan_id']))
+        seed = 'doubao-seedance-2-0-260128'
+        fast = 'doubao-seedance-2-0-fast-260128'
+        grok = 'grok-imagine-video-1.5-lite'
+        with patch('video_flow.engine.environment',return_value={'ARK_API_KEY':'private-test-key'}):
+            config = self.call('/api/config')
+        self.assertNotIn('private-test-key',json.dumps(config))
+        self.assertNotIn('pricing',config)
+        for model in (grok,seed,fast):
+            self.assertIn(model,config['video_models'])
+            self.assertEqual(config['video_model_keys'][model],model!=grok)
+            self.assertEqual(config['video_model_min_seconds'][model],1 if model==grok else 4)
+        self.assertEqual(config['video_model_resolutions'][fast],['480p','720p'])
+        self.assertIn('1080p',config['video_model_resolutions'][seed])
+        body = dict(name='模型规格',api_seconds=4,aspect='9:16',video_model=fast,video_resolution='720p')
+        for invalid in (dict(body,api_seconds=3),dict(body,video_resolution='1080p')):
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.call('/api/projects',invalid)
+            self.assertEqual(error.exception.code,400)
+            error.exception.close()
+        short = self.call('/api/projects',dict(body,name='保留短片',api_seconds=3,video_model=grok))
+        endpoint = '/api/projects/'+short['id']
+        with self.assertRaises(urllib.error.HTTPError) as incompatible:
+            self.call(endpoint+'/model-settings',dict(video_model=seed))
+        self.assertEqual(incompatible.exception.code,400)
+        incompatible.exception.close()
+        self.assertEqual(self.call(endpoint)['video_model'],grok)
+        project = self.call('/api/projects',body)
+        self.assertEqual(project['video_model'],fast)
+        endpoint = '/api/projects/'+project['id']
+        self.assertNotIn('budget',self.call(endpoint))
+        with self.assertRaises(urllib.error.HTTPError) as removed:
+            self.call(endpoint+'/budget',{'budget':10})
+        self.assertEqual(removed.exception.code,404)
+        removed.exception.close()
 
-    def test_budget_wait_retains_original_request_context(self):
-        from unittest.mock import patch
-        p=self.store.create('预算上下文',5,'9:16',0);pid=p['id']
-        script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'start')
-        seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
-        shot=self.store.add_shot(pid,seg,{'position':1,'title':'镜','engine_id':'S001'})
-        body={'kind':'video_retake','segment_id':seg,'shot_id':shot,'segment_version':1,'script_id':script,
-              'request_key':'original-id','issue_key':'original-issue','model':'grok-imagine-video-1.5-lite',
-              'resolution':'480p','duration':5,'image_count':1}
-        with patch('video_flow.pricing.quote',return_value={'amount':'0.11'}):
-            with self.assertRaises(urllib.error.HTTPError) as exc:self.manual_retake(pid,body)
-        self.assertEqual(exc.exception.code,409)
-        wait=self.store.events(pid,'budget_waiting','pending')[0]
-        context=json.loads(wait['payload'])['request']
-        self.assertEqual((context['issue_key'],context['request_key']),('original-issue','original-id'))
-        self.assertFalse(any(j['kind']=='video_retake' for j in self.store.get(pid)['jobs']))
     def test_art_definitions_through_service(self):
         import hashlib
         from video_flow.engine import prepare
-        p=self.store.create('美术定义接口',5,'9:16',1);pid=p['id']
+        p=self.store.create('美术定义接口',5,'9:16');pid=p['id']
         script=self.store.save_draft(pid,'B001 艾米等待。');self.store.confirm_script(pid,script,'confirm')
         prod=prepare(self.store.get(pid));file=prod/'assets.json'
         body={'script_id':script,'expected_sha256':hashlib.sha256(file.read_bytes()).hexdigest(),
@@ -216,7 +265,7 @@ class HttpFlowTests(unittest.TestCase):
         data={'checked_at':'test','models':{'grok-imagine-video-1.5-lite':True,'grok-imagine-video-1.5':False}}
         with patch('video_flow.model_availability.check',return_value=data):
             self.assertEqual(self.call('/api/model-availability'),data)
-            project=self.store.create('模型检查',5,'9:16',1)
+            project=self.store.create('模型检查',5,'9:16')
             self.assertEqual(self.call('/api/projects/'+project['id']+'/model-availability'),data)
     def test_bot_configuration_reports_invalid_address_without_disclosing_values(self):
         from unittest.mock import patch
@@ -229,7 +278,7 @@ class HttpFlowTests(unittest.TestCase):
         self.assertEqual(configuration_status('https://bot.test/hook','key'),'configured')
         self.assertEqual(configuration_status('https://bot.test/hook',''),'missing')
     def test_codex_log_tail_starts_at_complete_event(self):
-        p=self.store.create('长日志',5,'9:16',1);pid=p['id']
+        p=self.store.create('长日志',5,'9:16');pid=p['id']
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         job=self.store.claim_event(pid,'confirm')['job_id']
         path=Path(p['path'])/'drafts'/('codex-'+job+'.jsonl')
@@ -243,7 +292,7 @@ class HttpFlowTests(unittest.TestCase):
 
     def test_old_codex_log_is_redacted_when_shown_on_dashboard(self):
         from unittest.mock import patch
-        p=self.store.create('旧日志脱敏',5,'9:16',1);pid=p['id']
+        p=self.store.create('旧日志脱敏',5,'9:16');pid=p['id']
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         job=self.store.claim_event(pid,'confirm')['job_id']
         secret='test-only-secret-12345';url='https://example.invalid/private-hook'
@@ -254,7 +303,7 @@ class HttpFlowTests(unittest.TestCase):
         self.assertNotIn(secret,shown);self.assertNotIn(url,shown);self.assertIn('[已隐藏]',shown)
         self.assertEqual(path.read_text(),original)
     def test_autonomous_revision_requires_current_context(self):
-        p=self.store.create('自主修订快照',5,'9:16',1);pid=p['id'];root='/api/projects/'+pid
+        p=self.store.create('自主修订快照',5,'9:16');pid=p['id'];root='/api/projects/'+pid
         old=self.store.save_draft(pid,'旧剧本');self.store.confirm_script(pid,old,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         production=Path(p['path'])/'production';production.mkdir();board=production/'shots.json'
@@ -282,7 +331,7 @@ class HttpFlowTests(unittest.TestCase):
 
     def test_revision_context_and_revision_cli(self):
         import subprocess,sys
-        p=self.store.create('自主修订 CLI',5,'9:16',1);pid=p['id']
+        p=self.store.create('自主修订 CLI',5,'9:16');pid=p['id']
         old=self.store.save_draft(pid,'旧剧本');self.store.confirm_script(pid,old,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         prefix=[sys.executable,'-m','video_flow.cli','--port',str(self.server.server_port)]
@@ -295,7 +344,7 @@ class HttpFlowTests(unittest.TestCase):
 
     def test_script_impact_rejects_a_stale_segment_snapshot(self):
         from test_store import to_video
-        p=self.store.create('剧本影响并发',10,'9:16',1);pid=p['id']
+        p=self.store.create('剧本影响并发',10,'9:16');pid=p['id']
         old=self.store.save_draft(pid,'原剧本');self.store.confirm_script(pid,old,'old')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         self.store.add_shot(pid,seg,{'position':1,'title':'镜','engine_id':'S001'})
@@ -320,7 +369,7 @@ class HttpFlowTests(unittest.TestCase):
         self.assertEqual(error.exception.code,400)
     def test_script_impact_rejects_changed_storyboard_without_version_change(self):
         from video_flow.engine import prepare
-        p=self.store.create('分镜比较并发',10,'9:16',1);pid=p['id']
+        p=self.store.create('分镜比较并发',10,'9:16');pid=p['id']
         old=self.store.save_draft(pid,'原剧本');self.store.confirm_script(pid,old,'old')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         self.store.add_shot(pid,seg,{'position':1,'title':'镜','engine_id':'S001'})
@@ -339,7 +388,7 @@ class HttpFlowTests(unittest.TestCase):
         import hashlib
         from video_flow.engine import prepare
         from test_store import to_video
-        p=self.store.create('局部人物接口',5,'9:16',1);pid=p['id']
+        p=self.store.create('局部人物接口',5,'9:16');pid=p['id']
         script=self.store.save_draft(pid,'B001 艾米等待。');self.store.confirm_script(pid,script,'confirm')
         a=self.store.add_segment(pid,{'position':1,'title':'一','start':0,'end':2})
         b=self.store.add_segment(pid,{'position':2,'title':'二','start':2,'end':5})
@@ -354,7 +403,7 @@ class HttpFlowTests(unittest.TestCase):
         self.assertEqual((segments[b]['stage'],segments[b]['version']),('视频',vb))
     def test_project_script_review_and_versioned_rollback(self):
         self.assertEqual(self.call('/api/health')['service'],'video-flow')
-        project=self.call('/api/projects',{'name':'流程测试','duration':60,'aspect':'9:16','budget':2});p=project['id'];root='/api/projects/'+p
+        project=self.call('/api/projects',{'name':'流程测试','duration':60,'aspect':'9:16'});p=project['id'];root='/api/projects/'+p
         draft=self.call(root+'/drafts',{'content':'测试剧本'})['id']
         event=self.call(root+'/confirm',{'script_id':draft,'request_key':'test-confirm'})['id']
         self.assertEqual(event,'test-confirm')
@@ -374,7 +423,7 @@ class HttpFlowTests(unittest.TestCase):
         self.assertEqual(error.exception.code,409)
     def test_versioned_storyboard_write_through_service(self):
         import hashlib
-        p=self.store.create('分镜写入接口',10,'9:16',1);pid=p['id'];root='/api/projects/'+pid
+        p=self.store.create('分镜写入接口',10,'9:16');pid=p['id'];root='/api/projects/'+pid
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         self.store.add_shot(pid,seg,{'position':1,'title':'镜','engine_id':'S001'})
@@ -387,7 +436,7 @@ class HttpFlowTests(unittest.TestCase):
         self.assertEqual(json.loads(board.read_text())['shots'][0]['action'],'新动作')
     def test_storyboard_rebases_independent_change_through_service(self):
         import hashlib
-        p=self.store.create('分镜独立合并',10,'9:16',1);pid=p['id'];root='/api/projects/'+pid
+        p=self.store.create('分镜独立合并',10,'9:16');pid=p['id'];root='/api/projects/'+pid
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         first=self.store.add_segment(pid,{'position':1,'title':'段一','start':0,'end':5})
         second=self.store.add_segment(pid,{'position':2,'title':'段二','start':5,'end':10})
@@ -405,7 +454,7 @@ class HttpFlowTests(unittest.TestCase):
 
     def test_storyboard_metadata_through_service(self):
         import hashlib
-        p=self.store.create('分镜剧本绑定',10,'9:16',1);pid=p['id'];root='/api/projects/'+pid
+        p=self.store.create('分镜剧本绑定',10,'9:16');pid=p['id'];root='/api/projects/'+pid
         text='B001 场景\n';script=self.store.save_draft(pid,text);self.store.confirm_script(pid,script,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         prod=Path(p['path'])/'production';prod.mkdir();board=prod/'shots.json';board.write_text('{"shots":[]}')
@@ -419,7 +468,7 @@ class HttpFlowTests(unittest.TestCase):
     def test_creative_handoff_through_service(self):
         import hashlib
         from video_flow.engine import prepare
-        p=self.store.create('创作接口',10,'9:16',1);pid=p['id'];root='/api/projects/'+pid
+        p=self.store.create('创作接口',10,'9:16');pid=p['id'];root='/api/projects/'+pid
         script=self.store.save_draft(pid,'B001 公交车到站');self.store.confirm_script(pid,script,'confirm')
         prod=prepare(self.store.get(pid));script_hash=hashlib.sha256((prod/'script.md').read_bytes()).hexdigest()
         content={'version':1,'script_sha256':script_hash,'characters':[],'beats':[{'id':'B001'}]}
@@ -432,7 +481,7 @@ class HttpFlowTests(unittest.TestCase):
     def test_creative_settings_through_service(self):
         import hashlib
         from video_flow.engine import prepare
-        p=self.store.create('人物设置接口',10,'9:16',1);pid=p['id'];root='/api/projects/'+pid
+        p=self.store.create('人物设置接口',10,'9:16');pid=p['id'];root='/api/projects/'+pid
         script=self.store.save_draft(pid,'B001 艾米打开门。');self.store.confirm_script(pid,script,'confirm')
         prod=prepare(self.store.get(pid));config=prod/'project.json'
         before=json.loads(config.read_text())
@@ -442,11 +491,11 @@ class HttpFlowTests(unittest.TestCase):
         result=self.call(root+'/creative-settings',body)
         self.assertEqual(result['state'],'completed');self.assertEqual(self.call(root+'/creative-settings',body),result)
         after=json.loads(config.read_text());self.assertEqual(after['characters'][0]['id'],'C001')
-        self.assertEqual(after['auto_flow'],before['auto_flow']);self.assertEqual(after['budget'],before['budget'])
+        self.assertEqual(after['auto_flow'],before['auto_flow'])
     def test_art_bind_through_service(self):
         import hashlib
         from unittest.mock import patch
-        p=self.store.create('首帧绑定接口',5,'9:16',1);pid=p['id'];root='/api/projects/'+pid
+        p=self.store.create('首帧绑定接口',5,'9:16');pid=p['id'];root='/api/projects/'+pid
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         shot=self.store.add_shot(pid,seg,{'position':1,'title':'镜','engine_id':'S001'})
@@ -482,7 +531,7 @@ class HttpFlowTests(unittest.TestCase):
         self.assertEqual(check(f'http://127.0.0.1:{port}/api/health',self.tmp.name),2)
         self.assertEqual(check(self.base+'/api/projects',self.tmp.name),1)
     def test_old_codex_cannot_create_segment_or_shot_after_version_change(self):
-        p=self.store.create('并发版本',10,'9:16',1);pid=p['id'];root='/api/projects/'+pid
+        p=self.store.create('并发版本',10,'9:16');pid=p['id'];root='/api/projects/'+pid
         script=self.store.save_draft(pid,'旧剧本');self.store.confirm_script(pid,script,'confirm-old')
         seg=self.call(root+'/segments',{'position':1,'title':'段','start':0,'end':5,'script_id':script})['id']
         self.call(root+'/segments/'+seg+'/shots',{'position':1,'title':'原镜','version':1,'script_id':script})
@@ -498,7 +547,7 @@ class HttpFlowTests(unittest.TestCase):
         self.assertEqual(error.exception.code,409)
         self.assertEqual(len(self.store.get(pid)['segments']),1)
     def test_storyboard_review_cannot_pass_before_engine_shots_exist(self):
-        p=self.store.create('审查输入',10,'9:16',1);pid=p['id'];root='/api/projects/'+pid
+        p=self.store.create('审查输入',10,'9:16');pid=p['id'];root='/api/projects/'+pid
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         self.store.add_shot(pid,seg,{'position':1,'title':'镜','engine_id':'S001'})
@@ -508,7 +557,7 @@ class HttpFlowTests(unittest.TestCase):
         self.assertEqual(error.exception.code,409)
         self.assertFalse(self.store.get(pid)['reviews'])
     def test_old_unbound_storyboard_review_cannot_advance_via_api(self):
-        p=self.store.create('旧审查',10,'9:16',1);pid=p['id'];root='/api/projects/'+pid
+        p=self.store.create('旧审查',10,'9:16');pid=p['id'];root='/api/projects/'+pid
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         self.store.add_shot(pid,seg,{'position':1,'title':'镜','engine_id':'S001'})
@@ -521,26 +570,26 @@ class HttpFlowTests(unittest.TestCase):
         self.call(root+'/segments/'+seg+'/review',{'stage':'分镜','verdict':'pass','evidence':'已检查最新分镜',
                                                    'version':1,'script_id':script})
         self.assertTrue(self.call(root+'/segments/'+seg+'/advance',{'stage':'首帧','version':1})['ok'])
-    def test_old_segment_task_is_rejected_before_price_lookup(self):
+    def test_old_segment_task_is_rejected_before_video_submission(self):
         from unittest.mock import patch
-        p=self.store.create('任务版本',10,'9:16',1);pid=p['id'];root='/api/projects/'+pid
+        p=self.store.create('任务版本',10,'9:16');pid=p['id'];root='/api/projects/'+pid
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         shot=self.store.add_shot(pid,seg,{'position':1,'title':'镜'})
         self.store.review(pid,seg,'分镜','pass','测试审查',version=1,script_id=script)
         self.store.set_stage(pid,seg,'首帧',1);self.store.rollback(pid,seg,'分镜',2)
         base={'segment_id':seg,'shot_id':shot,'segment_version':1,'script_id':script}
-        with patch('video_flow.pricing.quote') as quote:
+        with patch('video_flow.executor.submit') as submit:
             for kind in ('director','video','video_retake'):
                 payload={**base,'kind':kind,'request_key':'stale-'+kind,'issue_key':'hands',
                          'model':'grok-imagine-video-1.5-lite','resolution':'480p','duration':5}
                 with self.subTest(kind=kind),self.assertRaises(urllib.error.HTTPError) as error:
                     self.call(root+'/jobs',payload)
                 self.assertEqual(error.exception.code,409)
-            quote.assert_not_called()
+            submit.assert_not_called()
         self.assertFalse(self.store.get(pid)['jobs'])
     def test_timeline_and_shot_order_endpoints_apply_versioned_changes(self):
-        p=self.store.create('接口排序',10,'9:16',1);pid=p['id']
+        p=self.store.create('接口排序',10,'9:16');pid=p['id']
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         first=self.store.add_shot(pid,seg,{'position':1,'title':'一'})
@@ -558,7 +607,7 @@ class HttpFlowTests(unittest.TestCase):
         self.assertEqual(error.exception.code,409)
     def test_codex_cli_adjusts_existing_timeline_and_shots(self):
         import subprocess,sys
-        p=self.store.create('CLI 排序',10,'9:16',1);pid=p['id']
+        p=self.store.create('CLI 排序',10,'9:16');pid=p['id']
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         first=self.store.add_shot(pid,seg,{'position':1,'title':'一','engine_id':'S001'})
@@ -578,7 +627,7 @@ class HttpFlowTests(unittest.TestCase):
         self.assertEqual(state['segments'][0]['version'],3)
         self.assertEqual([s['engine_id'] for s in state['shots']],['S002','S001'])
     def test_external_client_cannot_finish_service_managed_tasks(self):
-        p=self.store.create('任务状态保护',10,'9:16',1);pid=p['id']
+        p=self.store.create('任务状态保护',10,'9:16');pid=p['id']
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'handoff')
         codex=self.store.claim_event(pid,'handoff')['job_id']
         edit=self.store.start_job(pid,{'kind':'edit','request_key':'edit'})
@@ -594,7 +643,7 @@ class HttpFlowTests(unittest.TestCase):
                          {codex:'running',edit:'running'})
         self.assertFalse(any(e['kind']=='local_continuation' for e in result['events']))
     def test_local_asset_range(self):
-        p=self.store.create('播放测试',10,'9:16',1);path=Path(p['path'])/'assets'/'video.mp4';path.write_bytes(b'1234567890')
+        p=self.store.create('播放测试',10,'9:16');path=Path(p['path'])/'assets'/'video.mp4';path.write_bytes(b'1234567890')
         a=self.store.add_asset(p['id'],{'kind':'preview','path':'assets/video.mp4'})
         req=urllib.request.Request(self.base+'/api/projects/'+p['id']+'/assets/'+a,headers={'Range':'bytes=2-5'})
         with urllib.request.urlopen(req) as r:
@@ -608,7 +657,7 @@ class HttpFlowTests(unittest.TestCase):
         self.assertEqual(error.exception.code,416)
         self.assertEqual(error.exception.headers['Content-Range'],'bytes */10')
     def test_shot_detail_supplies_speaker_names_with_dialogue(self):
-        p=self.store.create('对白详情',10,'9:16',1);pid=p['id']
+        p=self.store.create('对白详情',10,'9:16');pid=p['id']
         script=self.store.save_draft(pid,'对白');self.store.confirm_script(pid,script,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         shot=self.store.add_shot(pid,seg,{'position':1,'title':'镜','engine_id':'S001'})
@@ -622,7 +671,7 @@ class HttpFlowTests(unittest.TestCase):
         self.assertEqual(detail['cinema']['cut_motivation'],'看到对方反应后切镜')
     def test_duplicate_preview_request_does_not_fail_running_job(self):
         from unittest.mock import patch
-        p=self.store.create('重复预览',10,'9:16',1);pid=p['id']
+        p=self.store.create('重复预览',10,'9:16');pid=p['id']
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         job=self.store.start_job(pid,{'kind':'edit','request_key':'preview'})
         started=threading.Event();release=threading.Event()
@@ -641,7 +690,7 @@ class HttpFlowTests(unittest.TestCase):
     def test_unexpected_preview_crash_records_failure_and_local_recovery(self):
         import time
         from unittest.mock import patch
-        p=self.store.create('预览异常',10,'9:16',1);pid=p['id']
+        p=self.store.create('预览异常',10,'9:16');pid=p['id']
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         job=self.store.start_job(pid,{'kind':'edit','request_key':'preview-crash'})
         path='/api/projects/'+pid+'/jobs/'+job+'/render'
@@ -655,22 +704,43 @@ class HttpFlowTests(unittest.TestCase):
         self.assertIn('意外中断',actual['detail'])
         self.assertNotIn('内部细节',actual['detail'])
         self.assertTrue(any(e['kind']=='preview_failed' and e['state']=='pending' for e in self.store.get(pid)['events']))
-    def test_unavailable_price_records_wait_without_creating_video_job(self):
+    def test_live_provider_change_preserves_original_request_and_review_history(self):
         from unittest.mock import patch
-        p=self.store.create('价格等待',10,'9:16',1);pid=p['id']
-        script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
+        grok='grok-imagine-video-1.5-lite'
+        fast='doubao-seedance-2-0-fast-260128'
+        p=self.call('/api/projects',dict(name='跨服务商切换',duration=5,aspect='9:16',
+                                         video_model=grok,video_resolution='1080p'))
+        pid=p['id'];root='/api/projects/'+pid
+        script=self.store.save_draft(pid,'保留剧本');self.store.confirm_script(pid,script,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         shot=self.store.add_shot(pid,seg,{'position':1,'title':'镜','engine_id':'S001'})
-        payload={'kind':'video_retake','segment_id':seg,'shot_id':shot,'request_key':'retake',
-                 'segment_version':1,'script_id':script,'issue_key':'test','model':'grok-imagine-video-1.5-lite','resolution':'480p','duration':5,'image_count':1}
-        with patch('video_flow.pricing.quote',side_effect=ValueError('价格待核实：官方页面暂不可用')):
-            with self.assertRaises(urllib.error.HTTPError) as error:self.manual_retake(pid,payload)
-        self.assertEqual(error.exception.code,409)
-        actual=self.store.get(pid)
-        self.assertTrue(any(e['kind']=='price_waiting' and e['state']=='pending' for e in actual['events']))
-        self.assertFalse(any(j['kind']=='video_retake' for j in actual['jobs']))
+        self.store.review(pid,seg,'分镜','pass','测试审查',version=1,script_id=script)
+        job=self.store.start_job(pid,dict(kind='video',segment_id=seg,shot_id=shot,request_key='original'))
+        self.store.update_job(pid,job,'submitted',remote_id='original-grok-id')
+        before=self.call(root)
+        change=dict(video_model=fast,video_resolution='720p')
+        with patch('video_flow.executor.submit') as submit:
+            with patch.object(self.store,'service_identity',{'instance_id':'worker'},create=True), \
+                 self.assertRaises(urllib.error.HTTPError) as forbidden:
+                self.call(root+'/model-settings',change,headers={'Content-Type':'application/json','X-Video-Flow-Instance':'worker'})
+            self.assertEqual(forbidden.exception.code,403)
+            forbidden.exception.close()
+            with self.assertRaises(urllib.error.HTTPError) as invalid:
+                self.call(root+'/model-settings',dict(change,video_resolution='1080p'))
+            self.assertEqual(invalid.exception.code,400)
+            invalid.exception.close()
+            self.assertEqual(self.call(root)['video_model'],grok)
+            self.assertTrue(self.call(root+'/model-settings',change)['ok'])
+            after=self.call(root)
+            submit.assert_not_called()
+        for key,value in change.items():self.assertEqual(after[key],value)
+        for key in ('script_id','scripts','shots','reviews','jobs','assets','paused','state'):
+            self.assertEqual(after[key],before[key],key)
+        self.assertEqual(after['jobs'][0]['remote_id'],'original-grok-id')
+        self.assertNotIn('cost',after['jobs'][0])
+
     def test_generic_job_endpoint_cannot_claim_manual_video_retry(self):
-        p=self.store.create('重做入口保护',10,'9:16',1);pid=p['id']
+        p=self.store.create('重做入口保护',10,'9:16');pid=p['id']
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         shot=self.store.add_shot(pid,seg,{'position':1,'title':'镜','engine_id':'S001'})
@@ -684,7 +754,7 @@ class HttpFlowTests(unittest.TestCase):
     def test_duplicate_manual_retry_api_returns_same_task_without_second_submit(self):
         import os
         from unittest.mock import patch
-        p=self.store.create('重试接口幂等',10,'9:16',1);pid=p['id']
+        p=self.store.create('重试接口幂等',10,'9:16');pid=p['id']
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         shot=self.store.add_shot(pid,seg,{'position':1,'title':'镜'})
@@ -692,8 +762,9 @@ class HttpFlowTests(unittest.TestCase):
         self.store.update_job(pid,old,'failed')
         with self.store.connect(self.store.path_for(pid),True) as db:
             db.execute("UPDATE jobs SET acceptance='not_accepted' WHERE id=?",(old,))
+        spec=dict(model=p['video_model'],resolution=p['video_resolution'],duration=5,image_count=1)
         plan={'kind':'video','segment_id':seg,'shot_id':shot,'automatic':False,'previous_job':old,
-              'script_id':script,'segment_version':1,'plan_id':'a'*64,'pricing':{'amount':'0.11'}}
+              'script_id':script,'segment_version':1,'plan_id':'a'*64,'spec':spec,**spec}
         calls=[]
         def fake_submit(store,project,job):
             calls.append(job);store.update_job(project,job,'completed')
@@ -706,30 +777,26 @@ class HttpFlowTests(unittest.TestCase):
             second=self.call(path,{'request_key':'same'})['id']
             self.assertEqual(first,second);self.assertEqual(calls,[first]);self.assertEqual(planner.call_count,1)
 
-    def test_budget_blocked_manual_retry_keeps_context_and_cli_deduplicates(self):
+    def test_manual_retry_requires_current_plan_and_cli_deduplicates(self):
         import contextlib,io,sys
         from unittest.mock import patch
         from video_flow import cli
         from video_flow.executor import retry
         from video_flow.store import Conflict
-        p=self.store.create('预算恢复手动重试',10,'9:16',0);pid=p['id']
+        p=self.store.create('确认手动重试',10,'9:16');pid=p['id']
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         shot=self.store.add_shot(pid,seg,{'position':1,'title':'镜'})
         old=self.store.start_job(pid,{'kind':'video','segment_id':seg,'shot_id':shot,'request_key':'old'})
         self.store.update_job(pid,old,'failed')
+        spec=dict(model=p['video_model'],resolution=p['video_resolution'],duration=5,image_count=1)
         plan={'kind':'video_retake','segment_id':seg,'shot_id':shot,'automatic':False,'issue_key':'manual-issue','previous_job':old,
-              'script_id':script,'segment_version':1,'plan_id':'a'*64,'pricing':{'amount':'0.11'},
-              'model':'grok-imagine-video-1.5-lite','resolution':'480p','duration':5,'image_count':1}
-        with patch('video_flow.executor.retry_plan',return_value=plan), \
-             patch('video_flow.pricing.quote',return_value={'amount':'0.11'}):
-            with self.assertRaises(Conflict) as exc:retry(self.store,pid,old,'same-request',expected_plan=plan['plan_id'])
-            self.store.note_budget_block(pid,seg,shot,exc.exception.budget_snapshot,exc.exception.request_context)
-            wait=self.store.events(pid,'budget_waiting','pending')[0]
-            context=json.loads(wait['payload'])['request']
-            self.assertEqual((context['retry_of'],context['request_key'],context['issue_key']),
-                             (old,'same-request','manual-issue'))
-            self.store.set_budget(pid,'0.11')
+              'script_id':script,'segment_version':1,'plan_id':'a'*64,'spec':spec,**spec}
+        with patch('video_flow.executor.retry_plan',return_value=plan):
+            for stale in (None,'b'*64):
+                with self.assertRaises(Conflict):
+                    retry(self.store,pid,old,'same-request',expected_plan=stale)
+            self.assertIsNone(self.store.find_retry(pid,old,'same-request'))
             first=retry(self.store,pid,old,'same-request',expected_plan=plan['plan_id'])
             self.assertEqual(retry(self.store,pid,old,'same-request'),first)
             self.assertEqual(next(j for j in self.store.get(pid)['jobs'] if j['id']==first)['state'],'queued')
@@ -743,7 +810,7 @@ class HttpFlowTests(unittest.TestCase):
         import os
         from unittest.mock import patch
         from video_flow.video_dispatch import claim,_run
-        p=self.store.create('重试不复活',5,'9:16',1);pid=p['id']
+        p=self.store.create('重试不复活',5,'9:16');pid=p['id']
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         shot=self.store.add_shot(pid,seg,{'position':1,'title':'镜'})
@@ -751,8 +818,9 @@ class HttpFlowTests(unittest.TestCase):
         self.store.update_job(pid,old,'failed')
         with self.store.connect(self.store.path_for(pid),True) as db:
             db.execute("UPDATE jobs SET acceptance='not_accepted' WHERE id=?",(old,))
+        spec=dict(model=p['video_model'],resolution=p['video_resolution'],duration=5,image_count=1)
         plan={'kind':'video','segment_id':seg,'shot_id':shot,'automatic':False,'previous_job':old,
-              'script_id':script,'segment_version':1,'plan_id':'a'*64,'pricing':{'amount':'0.11'}}
+              'script_id':script,'segment_version':1,'plan_id':'a'*64,'spec':spec,**spec}
         path='/api/projects/'+pid+'/jobs/'+old+'/retry'
         with patch.dict(os.environ,{'VIDEO_FLOW_ENABLE_AUTOMATION':'1','VIDEO_FLOW_SIMULATION':'0'}), \
              patch('video_flow.executor.retry_plan',return_value=plan), \
@@ -766,7 +834,7 @@ class HttpFlowTests(unittest.TestCase):
         import os
         from unittest.mock import patch
         from test_store import to_video
-        p=self.store.create('提交回执',5,'9:16',1);pid=p['id']
+        p=self.store.create('提交回执',5,'9:16');pid=p['id']
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         shot=self.store.add_shot(pid,seg,{'position':1,'title':'镜','engine_id':'S001'});to_video(self.store,pid,seg)
@@ -786,7 +854,7 @@ class HttpFlowTests(unittest.TestCase):
     def test_stale_pending_dispatch_cannot_hide_unknown_job(self):
         import os
         from unittest.mock import patch
-        p=self.store.create('未知状态',5,'9:16',1);pid=p['id']
+        p=self.store.create('未知状态',5,'9:16');pid=p['id']
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         shot=self.store.add_shot(pid,seg,{'position':1,'title':'镜'})
@@ -804,7 +872,7 @@ class HttpFlowTests(unittest.TestCase):
         import os
         from unittest.mock import patch
         from video_flow.video_dispatch import claim,_launch_unknown
-        p=self.store.create('启动未知',5,'9:16',1);pid=p['id']
+        p=self.store.create('启动未知',5,'9:16');pid=p['id']
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         shot=self.store.add_shot(pid,seg,{'position':1,'title':'镜'})
@@ -821,7 +889,7 @@ class HttpFlowTests(unittest.TestCase):
         import os
         from unittest.mock import patch
         from video_flow.video_dispatch import claim
-        p=self.store.create('损坏队列',5,'9:16',1);pid=p['id']
+        p=self.store.create('损坏队列',5,'9:16');pid=p['id']
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         shot=self.store.add_shot(pid,seg,{'position':1,'title':'镜'})
@@ -840,7 +908,7 @@ class HttpFlowTests(unittest.TestCase):
         import os
         from unittest.mock import patch
         from video_flow.video_dispatch import monitor
-        p=self.store.create('异步提交',5,'9:16',1);pid=p['id']
+        p=self.store.create('异步提交',5,'9:16');pid=p['id']
         script=self.store.save_draft(pid,'剧本');self.store.confirm_script(pid,script,'confirm')
         seg=self.store.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
         shot=self.store.add_shot(pid,seg,{'position':1,'title':'镜'})
@@ -862,7 +930,7 @@ class HttpFlowTests(unittest.TestCase):
                 self.assertEqual(self.store.event_by_id(pid,'video-dispatch-'+job)['state'],'completed')
             finally:stop.set();release.set();thread.join(3)
     def test_rejected_handoff_can_only_be_requeued_once(self):
-        p=self.store.create('交接重试',10,'9:16',1);pid=p['id']
+        p=self.store.create('交接重试',10,'9:16');pid=p['id']
         script=self.store.save_draft(pid,'测试');confirm_legacy(self.store,pid,script,'event')
         self.store.handoff_state(pid,'event','sending');self.store.handoff_state(pid,'event','delivery_rejected','Webhook 拒绝（HTTP 401）')
         path='/api/projects/'+pid+'/events/event/retry-delivery'
@@ -877,7 +945,7 @@ class FakeCodexWorkflowTests(HttpFlowTests):
         import os,time
         from unittest.mock import patch
         from video_flow.worker import monitor_rollbacks
-        project=self.call('/api/projects',{'name':'本机续跑演练','duration':4,'aspect':'9:16','budget':1})
+        project=self.call('/api/projects',{'name':'本机续跑演练','duration':4,'aspect':'9:16'})
         pid=project['id'];root='/api/projects/'+pid
         script=self.call(root+'/drafts',{'content':'模拟剧本'})['id']
         self.call(root+'/confirm',{'script_id':script,'request_key':'local-event'})
@@ -943,7 +1011,7 @@ class FakeCodexWorkflowTests(HttpFlowTests):
     def test_confirm_claim_fake_codex_segment_and_real_local_preview(self):
         import os,time
         from unittest.mock import patch
-        project=self.call('/api/projects',{'name':'端到端模拟','duration':2,'aspect':'9:16','budget':1});pid=project['id'];root='/api/projects/'+pid
+        project=self.call('/api/projects',{'name':'端到端模拟','duration':2,'aspect':'9:16'});pid=project['id'];root='/api/projects/'+pid
         script=self.call(root+'/drafts',{'content':'这是测试用剧本'})['id']
         self.call(root+'/confirm',{'script_id':script,'request_key':'fake-event'})
         as_legacy_handoff(self.store,pid,'fake-event')

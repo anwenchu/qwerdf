@@ -17,7 +17,7 @@ from . import compatibility
 from .service_identity import HEALTH_VERSION, own_root, public_scope
 
 STATIC = Path(__file__).parent / 'static'
-STATIC_ROUTES = frozenset(('/', '/index.html', '/style.css', '/app.js', '/projects.js', '/video_costs.js',
+STATIC_ROUTES = frozenset(('/', '/index.html', '/style.css', '/app.js', '/projects.js', '/video_settings.js',
                            '/preview.js', '/segments.js', '/segment_detail.js', '/discussion.js', '/board.js'))
 
 
@@ -88,13 +88,31 @@ class Handler(BaseHTTPRequestHandler):
             from .runtime_settings import set_enabled
             return self.reply(200,set_enabled(s,d.get('enabled')))
         if path == '/api/projects':
-            return self.reply(201, s.create(d.get('name'), d.get('duration'), d.get('aspect'), d.get('budget'),d.get('video_model'),d.get('video_resolution'),api_seconds=d.get('api_seconds'),duration_mode=d.get('duration_mode','fixed')))
+            return self.reply(201, s.create(d.get('name'), d.get('duration'), d.get('aspect'), 0,
+                                             d.get('video_model'), d.get('video_resolution'), api_seconds=d.get('api_seconds'),
+                                             duration_mode=d.get('duration_mode','fixed'), codex_model=d.get('codex_model'),
+                                             codex_effort=d.get('codex_effort'), codex_speed=d.get('codex_speed','standard'),
+                                             segment_concurrency=d.get('segment_concurrency',3)))
         if len(parts) < 4 or parts[:2] != ['api', 'projects']:
             raise FileNotFoundError('接口不存在')
         pid, action = parts[2], parts[3]
+        if getattr(self,'headers',{}).get('X-Video-Flow-Instance') and self.headers.get('X-Video-Flow-User-Ipc')!='1':
+            from .parallel_guard import guard_worker
+            guard_worker(s,pid,parts[3:],d,self.headers.get('X-Video-Flow-Job'))
+        if len(parts)==4 and action=='segment-concurrency':
+            s.set_segment_concurrency(pid,d.get('segment_concurrency'),d.get('expected'))
+            return self.reply(200,{'ok':True})
+        if action=='shots' and len(parts)==6 and parts[5]=='take':
+            if self.headers.get('X-Video-Flow-Instance') and self.headers.get('X-Video-Flow-User-Ipc')!='1':
+                raise PermissionError('手动选片只能由用户操作')
+            from .take_choice import choose
+            return self.reply(200,choose(s,pid,parts[4],d))
+        if len(parts)==4 and action=='boundary-review':
+            from .parallel_review import record
+            return self.reply(200,record(s,pid,d))
         if ((action == 'jobs' and len(parts) == 6 and parts[5] in ('submit','retry','render'))
                 or (action == 'jobs' and len(parts) == 4 and d.get('kind') in ('video','video_retake','edit'))
-                or (action == 'events' and len(parts) == 6 and parts[5] in ('claim','resume-retry'))):
+                or (action == 'events' and len(parts) == 6 and parts[5] == 'claim')):
             compatibility.require_compatible()
         if action=='assets' and len(parts)==6 and parts[5]=='retake':
             compatibility.require_compatible()
@@ -102,7 +120,7 @@ class Handler(BaseHTTPRequestHandler):
         if action in ('jobs','events'):
             worker = self.headers.get('X-Video-Flow-Instance') and self.headers.get('X-Video-Flow-User-Ipc')!='1'
             if worker and ((len(parts)==4 and d.get('kind') in ('video','video_retake'))
-                           or (len(parts)==6 and parts[5] in ('submit','retry','resume-retry'))):
+                           or (len(parts)==6 and parts[5] in ('submit','retry'))):
                 from .scheduler import require_submission_scope
                 require_submission_scope(s,pid)
             return self._jobs(s,parts,d)
@@ -121,26 +139,38 @@ class Handler(BaseHTTPRequestHandler):
             from .model_availability import check
             return self.reply(200,check())
         if path == '/api/config':
+            from .codex_models import public_options
             from .engine import environment
             from .handoff import settings, configuration_status
-            from .settings import defaults
-            from .pricing import RATES, price_status
+            from .settings import defaults, MODELS, RESOLUTIONS, key_name
+            credentials=environment()
+            keys={m:bool(credentials.get(key_name(m))) for m in MODELS}
             url, key = settings()
             model,resolution=defaults()
-            return self.reply(200, {**public_scope(s), 'pricing':price_status(),
+            return self.reply(200, {**public_scope(s), **public_options(),
+                                    'default_segment_concurrency':3, 'max_segment_concurrency':6,
                                     'engine_compatibility':compatibility.status(),
-                                    'video_key_configured':bool(environment().get('XAI_API_KEY')),
+                                    'video_key_configured':keys[model], 'video_model_keys':keys,
                                     'bot_configured':configuration_status(url,key)=='configured',
                                     'bot_status':configuration_status(url,key),
                                     'automation_enabled':os.environ.get('VIDEO_FLOW_ENABLE_AUTOMATION') == '1',
                                     'background_visual_review_verified':False,
                                     'background_av_review_verified':False,
                                     'default_video_model':model,'default_video_resolution':resolution,
-                                    'duration_modes':['dynamic','fixed'],'video_models':list(RATES),'video_resolutions':['480p','720p','1080p']})
+                                    'duration_modes':['dynamic','fixed'],'video_models':list(MODELS),'video_resolutions':list(RESOLUTIONS),
+                                    'video_model_resolutions':{m:v[2] for m,v in MODELS.items()},
+                                    'video_model_min_seconds':{m:v[1] for m,v in MODELS.items()}})
         if path == '/api/projects':
             return self.reply(200, {'projects': s.catalog()})
         if len(parts) == 3 and parts[:2] == ['api', 'projects']:
             return self.reply(200, s.get(parts[2], include_progress=True))
+        if len(parts)==4 and parts[:2]==['api','projects'] and parts[3]=='boundary-review':
+            from .parallel_review import summary
+            root=s.path_for(parts[2])
+            with s.connect(root) as db:
+                db.execute('BEGIN')
+                result=summary(db,root,dict(db.execute('SELECT * FROM project').fetchone()))
+            return self.reply(200,result)
         if len(parts) == 4 and parts[:2] == ['api', 'projects'] and parts[3] == 'discussion':
             self.check_origin()
             if self.headers.get('X-Video-Flow-Instance'):
@@ -170,6 +200,11 @@ class Handler(BaseHTTPRequestHandler):
             if not detail: raise FileNotFoundError('引擎中没有对应镜头')
             fields = ('id','seconds','purpose','visual','action','camera','start_state','end_state','dialogue','prompt','timeline','beat_refs','cinema')
             result={key:detail.get(key) for key in fields}
+            if detail.get('directed'):
+                if detail.get('frame_prompt'):
+                    result['frame_prompt'] = detail['frame_prompt']
+                result['performance'] = detail.get('performance', [])
+                result['sound'] = detail.get('sound') or {}
             if isinstance(detail.get('edit'), dict):
                 result['edit'] = {k:detail['edit'][k] for k in ('in','out') if k in detail['edit']}
             try:
@@ -240,7 +275,9 @@ class Handler(BaseHTTPRequestHandler):
                 project=db.execute('SELECT * FROM project').fetchone()
                 segment=db.execute('SELECT * FROM segments WHERE id=?',(parts[4],)).fetchone()
                 if not segment:raise FileNotFoundError('段落不存在')
-                if segment['stage']!='首帧':raise Conflict('仅核对当前首帧阶段的证据')
+                from .frame_patch import review_versions
+                if segment['stage']!='首帧' and not review_versions(db,segment):
+                    raise Conflict('仅核对当前首帧阶段或单镜修复的证据')
                 problem=s.frame_visual_evidence_problem(db,path,project,segment)
             return self.reply(200,{'evidence_current':not bool(problem),'reason':problem,
                                    'note':'仅核对逐镜附图来源和当前绑定，不代表画面质量通过或允许生成视频。'})
@@ -381,10 +418,17 @@ class Handler(BaseHTTPRequestHandler):
         if action == 'hold-reconcile' and len(parts) == 4:
             from .hold_reconcile import reconcile
             reconcile(s,pid,d.get('note')); return self.reply(200,{'ok':True})
-        if action == 'budget' and len(parts) == 4:
-            s.set_budget(pid, d.get('budget')); return self.reply(200, {'ok': True})
-        if action == 'video-settings' and len(parts) == 4:
-            s.set_video_settings(pid,d.get('video_model'),d.get('video_resolution')); return self.reply(200, {'ok': True})
+        if action in ('model-settings','video-settings') and len(parts) == 4:
+            if self.headers.get('X-Video-Flow-Instance') and self.headers.get('X-Video-Flow-User-Ipc')!='1':
+                raise PermissionError('模型设置只能由用户修改')
+            from .synchronize import sync_video
+            if action == 'video-settings':
+                changed = s.set_video_settings(pid,d.get('video_model'),d.get('video_resolution'))
+            else:
+                changed = s.set_model_settings(pid,d)
+            if changed:
+                sync_video(s,pid)
+            return self.reply(200, {'ok': True})
         raise FileNotFoundError('接口不存在')
 
     def _segments(self, s, parts, d):
@@ -454,15 +498,8 @@ class Handler(BaseHTTPRequestHandler):
         if action == 'jobs' and len(parts) == 4:
             if (any(k in d for k in ('retry_of','plan_id','confirmation_source','retry_wait_id'))
                     or d.get('kind')=='video_retake'):
-                raise Conflict('视频重做需用户对具体镜头和费用明确授权，请通过看板重试或重做入口确认')
-            try:
-                return self.reply(201, {'id': s.start_job(pid, d, require_version=True)})
-            except Conflict as exc:
-                if str(exc) == '视频重做预算不足':
-                    s.note_budget_block(pid,d.get('segment_id'),d.get('shot_id'),getattr(exc,'budget_snapshot',None),d)
-                elif str(exc).startswith('价格待核实'):
-                    s.note_price_wait(pid,d,getattr(exc,'price_snapshot',None))
-                raise
+                raise Conflict('视频重做需用户对具体镜头明确授权，请通过看板重试或重做入口确认')
+            return self.reply(201, {'id': s.start_job(pid, d, require_version=True)})
         if action == 'jobs' and len(parts) == 6 and parts[5] == 'submit':
             if os.environ.get('VIDEO_FLOW_SIMULATION') == '1':
                 raise Conflict('模拟模式禁止提交视频')
@@ -487,34 +524,18 @@ class Handler(BaseHTTPRequestHandler):
             job=s.begin_local_job(pid,parts[4],'edit',managed_preview=True)
             start_preview_thread(s,pid,job)
             return self.reply(202, {'ok': True})
-        resume_retry = action == 'events' and len(parts) == 6 and parts[5] == 'resume-retry'
         retake = action=='assets' and len(parts)==6 and parts[5]=='retake'
-        if resume_retry or retake or (action == 'jobs' and len(parts) == 6 and parts[5] == 'retry'):
-            if not resume_retry and self.headers.get('X-Video-Flow-Instance') and self.headers.get('X-Video-Flow-User-Ipc')!='1':
+        if retake or (action == 'jobs' and len(parts) == 6 and parts[5] == 'retry'):
+            if self.headers.get('X-Video-Flow-Instance') and self.headers.get('X-Video-Flow-User-Ipc')!='1':
                 raise PermissionError('生产助手不能代替用户确认视频重做')
             if os.environ.get('VIDEO_FLOW_SIMULATION') == '1':
                 raise Conflict('模拟模式禁止重试视频')
             if os.environ.get('VIDEO_FLOW_ENABLE_AUTOMATION') != '1':
                 raise Conflict('自动制作已关闭，未重试视频')
             from .executor import retry
-            try:
-                # Browser confirmation is bound to its displayed quote. A previously
-                # recorded request still resolves before any new planning or charge.
-                if resume_retry:
-                    if d:raise ValueError('恢复只接受原预算等待编号，不可修改重试参数')
-                    from .retry_budget import resume
-                    job_id = resume(s,pid,parts[4])
-                else:
-                    original='asset:'+parts[4] if retake else parts[4]
-                    job_id = retry(s,pid,original,d.get('request_key'),expected_plan=d.get('plan_id'),
-                                   source='board' if self.headers.get('Origin') else 'user_cli')
-            except Conflict as exc:
-                plan = getattr(exc,'request_context',None)
-                if plan and str(exc) == '视频重做预算不足':
-                    s.note_budget_block(pid,plan['segment_id'],plan['shot_id'],getattr(exc,'budget_snapshot',None),plan)
-                elif plan and str(exc).startswith('价格待核实'):
-                    s.note_price_wait(pid,plan,getattr(exc,'price_snapshot',None))
-                raise
+            original='asset:'+parts[4] if retake else parts[4]
+            job_id=retry(s,pid,original,d.get('request_key'),expected_plan=d.get('plan_id'),
+                         source='board' if self.headers.get('Origin') else 'user_cli')
             actual=s.job_status(pid,job_id)
             if actual['state']=='queued':
                 from .video_dispatch import enqueue
@@ -599,11 +620,18 @@ class Handler(BaseHTTPRequestHandler):
             instance = self.headers.get('X-Video-Flow-Instance')
             if instance and instance != getattr(self.server.store, 'service_identity', {}).get('instance_id'):
                 raise Conflict('本地服务已切换，请核对原任务后再继续')
+            if self.headers.get('X-Video-Flow-Job') and (
+                    not instance or self.headers.get('X-Video-Flow-User-Ipc') == '1'):
+                raise PermissionError('任务身份只能来自当前服务的独立任务交接目录')
             if instance and self.command == 'POST' and self.headers.get('X-Video-Flow-User-Ipc') != '1':
                 from .ipc import _production_write_allowed
                 route = urlparse(self.path).path.split('/', 4)
                 if len(route) != 5 or route[1:3] != ['api','projects'] or not _production_write_allowed(route[4]):
                     raise PermissionError('生产助手不能执行用户专属操作')
+                if self.headers.get('X-Video-Flow-Job'):
+                    from .parallel_guard import serialize
+                    with serialize(route[3]):
+                        return self.dispatch()
             self.dispatch()
         except Conflict as e:
             self.reply(409, {'error': str(e)})
@@ -634,7 +662,7 @@ def managed_service(args):
             if args.only_project:
                 from .single_run import ScopedStore, configure
                 store = ScopedStore(args.root, args.only_project)
-                configure(store, args.only_project, args.single_run_limit)
+                configure(store, args.only_project)
                 os.environ['VIDEO_FLOW_ENABLE_AUTOMATION'] = '1'
             else:
                 from .runtime_settings import load
@@ -658,10 +686,7 @@ def main():
     parser.add_argument('--root', default=os.environ.get('VIDEO_FLOW_PROJECTS', str(Path.home() / 'Downloads/a-short-ai')))
     parser.add_argument('--port', type=int, default=8765)
     parser.add_argument('--only-project')
-    parser.add_argument('--single-run-limit')
     args = parser.parse_args()
-    if (args.only_project is not None or args.single_run_limit is not None) and not (args.only_project and args.single_run_limit):
-        parser.error('--only-project 和 --single-run-limit 必须同时提供')
     try:
         with managed_service(args) as server:
             serve(server)
@@ -671,7 +696,7 @@ def main():
 
 def serve(server):
     """Finish recovery before any monitor can claim work or contact a provider."""
-    from . import asset_restore, executor, handoff, ipc, legacy_sync, payment, pricing
+    from . import asset_restore, executor, handoff, ipc, legacy_sync, payment
     from . import storyboard_write, synchronize, video_dispatch, visual_observation, worker
     store = server.store
     capability = compatibility.status()
@@ -697,7 +722,6 @@ def serve(server):
         ('codex-monitor', worker.monitor_supervisors, (store, stop)),
         ('legacy-monitor', legacy_sync.monitor, (store, stop)),
         ('script-sync', synchronize.monitor, (store, stop)),
-        ('price-monitor', pricing.monitor_waiting_prices, (store, stop)),
     ]
     scoped = bool(getattr(store, 'only_project', None))
     if not scoped:

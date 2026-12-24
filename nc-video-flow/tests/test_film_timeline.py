@@ -1,6 +1,6 @@
 import unittest
 
-from video_flow.film_timeline import build, reveal_windows
+from video_flow.film_timeline import build, music_guide, reveal_windows
 
 
 def clip(sid, n=48, **extra):
@@ -33,6 +33,24 @@ class FilmTimelineTests(unittest.TestCase):
                      '跨镜 1.75→4.50（+2.75秒）', '末句窗尾 5.00 到收尾余 1.00 秒',
                      '句间不等于静音', '缺同版音画检查'):
             self.assertIn(text, guide)
+
+    def test_plans_do_not_claim_measured_tone_or_music(self):
+        self.shots['A']['dialogue'][0]['delivery_notes'] = '尾音收住'
+        self.assertIn('拟语气「尾音收住」', build(self.clips,24,self.shots))
+        self.assertNotIn('尾音收住', build([clip('A',placeholder=True)],24,self.shots))
+        self.assertEqual(music_guide(None,4),'')
+        self.assertIn('0.300–1.500',music_guide([dict(start=.3,duration=1.2)],4))
+        self.assertIn('待核',music_guide([dict(start=3,duration=1.2)],4))
+        self.assertIn('待核',music_guide([{}],4))
+
+    def test_independent_bridges_can_overlap_and_keep_private_paths_out(self):
+        parts=[dict(start=.5,duration=2,file='secret.wav'),dict(start=1.5,duration=1.5)]
+        note=music_guide(parts,3,bridges=True)
+        self.assertIn('跨镜声计划',note)
+        self.assertIn('0.500–2.500、1.500–3.000',note)
+        self.assertNotIn('secret',note)
+        self.assertIn('待核',music_guide(parts,2,bridges=True))
+        self.assertIn('待核',music_guide(parts,3))
 
     def test_fps_source_trim_retime_and_editor_marks(self):
         c = clip('A', 60, **{'in': 1, 'out': 5},

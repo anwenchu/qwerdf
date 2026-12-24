@@ -32,7 +32,7 @@ def load(store):
 def require_enabled():
     from .store import Conflict
     if os.environ.get('VIDEO_FLOW_ENABLE_AUTOMATION')!='1' or os.environ.get('VIDEO_FLOW_SIMULATION')=='1':
-        raise Conflict('自动制作已关闭或处于模拟模式，未签发视频付款许可')
+        raise Conflict('自动制作已关闭或处于模拟模式，未签发视频提交许可')
 
 
 @contextmanager
@@ -50,7 +50,7 @@ def expected_automation(enabled):
 @contextmanager
 def issuing():
     # The commit of the authorization event is the irreversible handoff boundary.
-    # Never hold this lock while planning, checking prices or contacting a provider.
+    # Never hold this lock while planning or contacting a provider.
     with _lock:
         require_enabled()
         yield

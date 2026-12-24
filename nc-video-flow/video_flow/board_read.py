@@ -284,7 +284,7 @@ def _waiting(db, project, active, held, single):
         return '已选段落制作结束，可勾选剪片。继续其余段落后再合剪全片'
     event = db.execute("""SELECT kind,state,CASE WHEN json_valid(payload) THEN json_extract(payload,'$.dispatch') END AS dispatch FROM events WHERE kind IN
         ('script_confirmed','local_continuation','script_impact_pending','script_sync_pending',
-         'rollback_requested','budget_blocked','price_waiting','video_result','preview_failed')
+         'rollback_requested','video_result','preview_failed')
         AND state IN ('pending','sending','accepted','queued_local','delivery_unknown','delivery_rejected','conflict')
         ORDER BY rowid DESC LIMIT 1""").fetchone()
     if project['state']=='预览完成' and not event:
@@ -300,7 +300,7 @@ def _waiting(db, project, active, held, single):
     if event['kind'] == 'script_confirmed':
         return '等待本机领取剧本' if single or event['dispatch']=='local' or event['state']=='queued_local' else '等待 Bot 交接'
     return {'script_impact_pending':'等待新版剧本影响分析','script_sync_pending':'等待剧本同步',
-            'budget_blocked':'重做预算不足','price_waiting':'等待核价','rollback_requested':'等待处理回退意见',
+            'rollback_requested':'等待处理回退意见',
             'video_result':'等待复核视频结果','preview_failed':'等待排查预览失败'}.get(event['kind'],'等待 Codex 续作')
 
 
@@ -346,6 +346,8 @@ def paper_cut_summary(db, project, segments, *, include_shots=False):
     if include_shots:
         for segment, group in zip(segments, groups):
             segment['paper_shots'] = group['shots']
+            if group.get('direction'):
+                segment['direction'] = group['direction']
     return dict(script_id=project['script_id'], shot_count=sum(len(s['shots']) for s in groups))
 
 
@@ -429,6 +431,9 @@ def progress(db, path, project, snapshot_warning='', *, observed=None):
         info.update(api_seconds=project['api_seconds'], duration=project['duration'], duration_mode=project.get('duration_mode','fixed'))
     info['single_run'] = single
     info['allowed_actions'] = allowed_actions(db, project)
+    from .parallel import status as parallel_status
+    info['segment_concurrency'] = project['segment_concurrency']
+    info['parallel'] = project.get('parallel') or parallel_status(db,path,project)
     info['event_seq'] = db.execute('SELECT COALESCE(MAX(rowid),0) FROM events').fetchone()[0]
     active = [dict(j) for j in db.execute("""SELECT id,kind,state,segment_id,segment_version,script_id,shot_id,updated
                FROM jobs WHERE state IN ('queued','submitting','submitted','running','unknown')

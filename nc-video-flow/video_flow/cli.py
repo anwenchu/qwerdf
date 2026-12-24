@@ -12,13 +12,15 @@ import uuid
 
 def call(path, body=None, port=8765):
     instance_id = os.environ.get('VIDEO_FLOW_INSTANCE')
+    if os.environ.get('VIDEO_FLOW_JOB_ID') and not instance_id:
+        raise SystemExit('段落任务缺少服务实例，未提交请求')
     root = os.environ.get('VIDEO_FLOW_PROJECT_PATH')
     match = re.match(r'^/projects/(p[0-9a-f]{32})(?:/|$)', path)
     def file_request():
         try:
             from .ipc import client
             return client(root, match.group(1), path, body, port=port, instance_id=instance_id,
-                          timeout=190 if path.endswith('/av-review') else 100 if path.endswith(('/submit','/retry','/resume-retry','/retake','/retry-plan','/retake-plan')) else 50 if path.endswith(('/engine-review','/production-plan','/art-import')) else 30)
+                          timeout=190 if path.endswith('/av-review') else 100 if path.endswith(('/submit','/retry','/retake','/retry-plan','/retake-plan')) else 50 if path.endswith(('/engine-review','/production-plan','/art-import')) else 30)
         except (ValueError, TimeoutError, OSError) as exc:
             raise SystemExit(str(exc))
     if instance_id:
@@ -30,7 +32,7 @@ def call(path, body=None, port=8765):
     data = None if body is None else json.dumps(body, ensure_ascii=False).encode('utf-8')
     req = urllib.request.Request(f'http://127.0.0.1:{port}/api{path}', data=data, headers={'Content-Type': 'application/json'})
     try:
-        with urllib.request.urlopen(req, timeout=180 if path.endswith('/av-review') else 90 if path.endswith(('/submit','/retry','/resume-retry','/retake','/retry-plan','/retake-plan')) else 45 if path.endswith(('/engine-review','/production-plan','/art-import')) else 20 if path.endswith('/model-availability') else 10) as response:
+        with urllib.request.urlopen(req, timeout=180 if path.endswith('/av-review') else 90 if path.endswith(('/submit','/retry','/retake','/retry-plan','/retake-plan')) else 45 if path.endswith(('/engine-review','/production-plan','/art-import')) else 20 if path.endswith('/model-availability') else 10) as response:
             return json.load(response)
     except urllib.error.HTTPError as exc:
         try:
@@ -81,7 +83,7 @@ def main():
     creative = sub.add_parser('creative'); creative.add_argument('project'); creative.add_argument('file'); creative.add_argument('--script-id',required=True); creative.add_argument('--expected-sha256',required=True,help='已有文件 SHA256；尚不存在时写 missing'); creative.add_argument('--note',required=True); creative.add_argument('--request-key',required=True)
     engine_review=sub.add_parser('engine-review');engine_review.add_argument('project');engine_review.add_argument('--script-id',required=True);engine_review.add_argument('--stage',required=True,choices=['script','director','art','preflight']);engine_review.add_argument('--report',help='script/director 的真实审查 JSON');engine_review.add_argument('--segment');engine_review.add_argument('--version',type=int);engine_review.add_argument('--segment-script-id');engine_review.add_argument('--note',required=True);engine_review.add_argument('--request-key',required=True)
     plan=sub.add_parser('production-plan');plan.add_argument('project');plan.add_argument('file',help='真实制作计划 JSON');plan.add_argument('--script-id',required=True);plan.add_argument('--expected-board-sha256',required=True);plan.add_argument('--request-key',required=True)
-    context = sub.add_parser('creative-settings'); context.add_argument('project'); context.add_argument('file',help='JSON 对象，仅包含 style、characters、story_mode 或 audio_mode'); context.add_argument('--script-id',required=True); context.add_argument('--expected-sha256',required=True); context.add_argument('--note',required=True); context.add_argument('--request-key',required=True)
+    context = sub.add_parser('creative-settings'); context.add_argument('project'); context.add_argument('file',help='JSON 对象，仅包含 style、characters、story_mode 或 audio_mode。按镜配乐单独提交 bgm'); context.add_argument('--script-id',required=True); context.add_argument('--expected-sha256',required=True); context.add_argument('--note',required=True); context.add_argument('--request-key',required=True)
     creative.add_argument('--affected',nargs='*',default=None,help='已核对受影响段落；省略表示全部')
     context.add_argument('--affected',nargs='*',default=None,help='已核对受影响段落；省略表示全部，全局风格和声音设置始终影响全部')
     definitions = sub.add_parser('art-definitions'); definitions.add_argument('project'); definitions.add_argument('file',help='美术资产定义 JSON 数组'); definitions.add_argument('--script-id',required=True); definitions.add_argument('--expected-sha256',required=True); definitions.add_argument('--note',required=True); definitions.add_argument('--request-key',required=True)
@@ -114,6 +116,8 @@ def main():
     repair.add_argument('--job',required=True); repair.add_argument('--project-script-id',required=True)
     repair.add_argument('--script-id',required=True); repair.add_argument('--version',type=int,required=True)
     repair.add_argument('--stage',choices=('分镜','首帧'),required=True); repair.add_argument('--reason',required=True)
+    repair.add_argument('--shot',help='视频接切问题对应的未拍镜头 ID')
+    repair.add_argument('--review-id',help='本轮发现接切问题的逐镜视频审查 ID')
     rollback = sub.add_parser('rollback'); rollback.add_argument('project'); rollback.add_argument('segment'); rollback.add_argument('--stage',required=True); rollback.add_argument('--version',type=int,required=True); rollback.add_argument('--note',default=''); rollback.add_argument('--confirm',action='store_true',help='在途视频请通过本地看板弹窗确认；命令行确认不被服务接受')
     segment_script=sub.add_parser('segment-script'); segment_script.add_argument('project'); segment_script.add_argument('segment'); segment_script.add_argument('file'); segment_script.add_argument('--version',type=int,required=True); segment_script.add_argument('--script-id',required=True)
     segment_script.add_argument('--source-start',type=int,help='该段原文首字符在绑定剧本中的零基位置')
@@ -121,6 +125,12 @@ def main():
     paper=sub.add_parser('paper-cut',help='按导演排演与剪点，一次登记全片预剪段落')
     paper.add_argument('project'); paper.add_argument('file')
     paper.add_argument('--script-id',required=True); paper.add_argument('--replace-version', type=int)
+    boundary = sub.add_parser('boundary-review', help='查看相邻段落交接，或登记一组接点的跨段审查')
+    boundary.add_argument('project')
+    boundary.add_argument('--left', metavar='SEG')
+    boundary.add_argument('--right', metavar='SEG')
+    boundary.add_argument('--fingerprint', metavar='HASH')
+    boundary.add_argument('--note', metavar='TEXT')
     production_script=sub.add_parser('production-script',help='查看制作稿及全片清单，或在创作前指定分拍位置')
     production_script.add_argument('project');production_script.add_argument('--script-id',required=True)
     production_script.add_argument('--starts',help='递增字符起点数组的 JSON 文件，首项为 0')
@@ -141,15 +151,13 @@ def main():
     submit = sub.add_parser('submit'); submit.add_argument('project'); submit.add_argument('job')
     submit.add_argument('--match-note',help='只在未提交的排队任务重新核对接动作时填写')
     for name in ('retry','retake'):
-        preview_plan=sub.add_parser(name+'-plan',help='只读查看单镜视频规格和预计费用')
-        confirm=sub.add_parser(name,help='用户明确确认已显示的单镜计划及预计费用')
+        preview_plan=sub.add_parser(name+'-plan',help='只读查看单镜视频规格')
+        confirm=sub.add_parser(name,help='用户明确确认已显示的单镜计划')
         for item in (preview_plan,confirm):
             item.add_argument('project')
             item.add_argument('target',metavar='JOB' if name=='retry' else 'ASSET')
         confirm.add_argument('--request-key',required=True)
         confirm.add_argument('--plan-id',required=True)
-    resume = sub.add_parser('resume-retry', help='核对并恢复已确认的原预算等待计划，不接受新的重试参数')
-    resume.add_argument('project'); resume.add_argument('event')
     preview = sub.add_parser('preview'); preview.add_argument('project'); preview.add_argument('--request-key')
     preview.add_argument('--decisions',help='按原片候选、摘要、逐帧入出点与动作保护清单剪辑')
     av = sub.add_parser('av-review', help='只读复核原有预览的镜头、切点和对白，不生成素材')
@@ -172,6 +180,14 @@ def main():
         if a.segment and not re.fullmatch(r'[A-Za-z0-9_-]+',a.segment):p.error('无效的段落 ID')
         result=call(root+'/context'+('/'+a.segment if a.segment else ''),port=a.port)
     elif a.command=='progress': result=call(root+'/progress',port=a.port)
+    elif a.command=='boundary-review':
+        fields = dict(left=a.left, right=a.right, fingerprint=a.fingerprint, note=a.note)
+        if any(value is not None for value in fields.values()):
+            if not all(value and value.strip() for value in fields.values()):
+                p.error('登记跨段审查需同时提供 --left、--right、--fingerprint、--note')
+            result=call(root+'/boundary-review',fields,a.port)
+        else:
+            result=call(root+'/boundary-review',port=a.port)
     elif a.command=='revision-context': result=call(root+'/revision-context',port=a.port)
     elif a.command=='model-availability': result=call(root+'/model-availability',port=a.port)
     elif a.command in ('draft','restore-draft'):
@@ -247,7 +263,8 @@ def main():
     elif a.command=='repair-stage':
         result=call(root+f'/segments/{a.segment}/repair-stage',
                     dict(job_id=a.job,project_script_id=a.project_script_id,script_id=a.script_id,
-                         version=a.version,stage=a.stage,reason=a.reason),a.port)
+                         version=a.version,stage=a.stage,reason=a.reason,
+                         **(dict(shot_id=a.shot,review_id=a.review_id) if a.shot or a.review_id else {})),a.port)
     elif a.command=='segment-script':
         with open(a.file,encoding='utf-8',newline='') as f: excerpt=f.read()
         result=call(root+f'/segments/{a.segment}/script',{'excerpt':excerpt,'version':a.version,'script_id':a.script_id,
@@ -294,7 +311,7 @@ def main():
         route='jobs' if a.command.startswith('retry') else 'assets'
         body=None if a.command.endswith('-plan') else {'request_key':a.request_key,'plan_id':a.plan_id}
         result=call(root+f'/{route}/{a.target}/{a.command}',body,a.port)
-    elif a.command=='resume-retry': result=call(root+f'/events/{a.event}/resume-retry',{},a.port)
+
     elif a.command=='av-review':
         result=call(root+f'/assets/{a.asset}/av-review',port=a.port)
     elif a.command=='retain-cut':

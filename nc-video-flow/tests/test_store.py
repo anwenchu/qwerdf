@@ -52,7 +52,7 @@ class StoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Store(self.tmp.name)
-        self.p = self.store.create('故事', 60, '9:16', '.20')
+        self.p = self.store.create('故事', 60, '9:16', resolution='480p')
         self.pid = self.p['id']
         self.v = self.store.save_draft(self.pid, '第一版')
         self.store.confirm_script(self.pid, self.v, 'event-1')
@@ -122,29 +122,19 @@ class StoreTests(unittest.TestCase):
         self.assertIsNone(self.store.claim_rollback(self.pid))
         self.assertEqual(self.store.event_by_id(self.pid,'stale-followup')['state'],'superseded')
 
-    @confirmed_reservations
-    def test_registered_video_without_job_requires_retake_budget(self):
-        from unittest.mock import patch
+    def test_registered_video_without_job_requires_confirmed_retake(self):
         file=Path(self.p['path'])/'assets'/'imported.mp4';file.write_bytes(b'isolated-video-fixture')
         self.store.add_asset(self.pid,{'kind':'video','path':'assets/imported.mp4','segment_id':self.seg,
             'shot_id':self.shot,'segment_version':1,'script_id':self.v})
         with self.assertRaisesRegex(Conflict,'已有视频任务或素材'):
             self.store.start_job(self.pid,{'kind':'video','segment_id':self.seg,'shot_id':self.shot,'request_key':'incorrect-first'})
-        self.store.set_budget(self.pid,'0.05')
-        with patch('video_flow.pricing.quote',return_value={'amount':'0.11'}):
-            with self.assertRaisesRegex(Conflict,'预算'):
-                self.store.start_job(self.pid,{'kind':'video_retake','segment_id':self.seg,'shot_id':self.shot,
-                    'request_key':'insufficient','issue_key':'edit','model':'grok-imagine-video-1.5-lite',
-                    'resolution':'480p','duration':5,'image_count':0})
-            self.store.set_budget(self.pid,'0.20')
-            job=self.store.start_job(self.pid,{'kind':'video_retake','segment_id':self.seg,'shot_id':self.shot,
+        with self.assertRaisesRegex(Conflict,'用户'):
+            self.store.start_job(self.pid,{'kind':'video_retake','segment_id':self.seg,'shot_id':self.shot,
                 'request_key':'retake-imported','issue_key':'edit','model':'grok-imagine-video-1.5-lite',
                 'resolution':'480p','duration':5,'image_count':0})
-        record=next(j for j in self.store.get(self.pid)['jobs'] if j['id']==job)
-        self.assertEqual((record['kind'],record['cost']),('video_retake','0.11'))
         other=self.store.add_shot(self.pid,self.seg,{'position':2,'title':'未生成','engine_id':'S002'})
         first=self.store.start_job(self.pid,{'kind':'video','segment_id':self.seg,'shot_id':other,'request_key':'true-first'})
-        self.assertEqual(next(j for j in self.store.get(self.pid)['jobs'] if j['id']==first)['cost'],'0')
+        self.assertEqual(next(j for j in self.store.get(self.pid)['jobs'] if j['id']==first)['kind'],'video')
 
     def test_timeline_swap_preserves_ids_versions_and_historical_media(self):
         second=self.store.add_segment(self.pid,{'position':2,'title':'第二段','start':15,'end':30})
@@ -529,7 +519,7 @@ class StoreTests(unittest.TestCase):
             self.store.begin_video_submission(self.pid,job)
 
     @confirmed_reservations
-    def test_blocked_queued_retake_keeps_pricing_and_reason(self):
+    def test_blocked_queued_retake_keeps_spec_and_reason(self):
         import json
         from video_flow.executor import submit
         with self.store.connect(self.store.path_for(self.pid),True) as db:
@@ -545,7 +535,7 @@ class StoreTests(unittest.TestCase):
         actual=next(j for j in self.store.get(self.pid)['jobs'] if j['id']==job)
         detail=json.loads(actual['detail'])
         self.assertEqual(actual['state'],'queued')
-        self.assertIn('pricing',detail);self.assertIn('相邻交接',detail['blocked_reason'])
+        self.assertEqual(detail['spec']['duration'],5);self.assertIn('相邻交接',detail['blocked_reason'])
 
     def test_segment_script_is_verbatim_version_bound_and_invalidates_review(self):
         with self.assertRaisesRegex(ValueError,'必须来自'):
@@ -902,7 +892,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(next(j for j in state['jobs'] if j['id']==job)['state'],'submitted')
 
     @confirmed_reservations
-    def test_retake_budget_and_duplicate_or_unknown_task(self):
+    def test_retake_spec_and_duplicate_or_unknown_task(self):
         one={'kind':'video_retake','segment_id':self.seg,'shot_id':self.shot,'request_key':'a','model':'grok-imagine-video-1.5-lite','resolution':'480p','duration':5,'image_count':1,'issue_key':'hand'}
         j=self.store.start_job(self.pid,one)
         self.assertEqual(j,self.store.start_job(self.pid,one))
@@ -914,7 +904,7 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(Conflict):self.store.start_job(self.pid,{**one,'issue_key':'different'})
         with self.assertRaises(Conflict): self.store.start_job(self.pid,{**one,'request_key':'b'})
         shot2=self.store.add_shot(self.pid,self.seg,{'position':2,'title':'镜头二'})
-        with self.assertRaises(Conflict): self.store.start_job(self.pid,{**one,'shot_id':shot2,'request_key':'c'})
+        self.assertNotEqual(j,self.store.start_job(self.pid,{**one,'shot_id':shot2,'request_key':'c'}))
 
     def test_asset_path_must_be_in_project_and_old_results_historical(self):
         with self.assertRaises(ValueError): self.store.add_asset(self.pid,{'kind':'image','path':'../secret'})
@@ -951,7 +941,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(assets[late]['state'],'historical')
 
     @confirmed_reservations
-    def test_parallel_retake_reservation_cannot_exceed_budget(self):
+    def test_parallel_confirmed_retakes_on_distinct_shots_are_independent(self):
         shot2=self.store.add_shot(self.pid,self.seg,{'position':2,'title':'二'})
         results=[]
         def go(shot,key):
@@ -962,7 +952,7 @@ class StoreTests(unittest.TestCase):
         threads=[threading.Thread(target=go,args=(self.shot,'a')),threading.Thread(target=go,args=(shot2,'b'))]
         for t in threads:t.start()
         for t in threads:t.join()
-        self.assertCountEqual(results,['ok','blocked'])
+        self.assertCountEqual(results,['ok','ok'])
 
     def test_pause_requires_boolean_and_does_not_silently_change_state(self):
         self.store.set_paused(self.pid,True)
@@ -1093,7 +1083,7 @@ class EngineIntegrationTests(unittest.TestCase):
             self.assertEqual(store.get(p['id'])['scripts'][0]['content'],'# 完整剧本\n一段对白。')
             config=json.loads((production/'project.json').read_text())
             self.assertTrue(config['auto_flow']['authorized'])
-            self.assertEqual(config['auto_flow']['retake_budget_usd'],'1')
+            self.assertNotIn('retake_budget_usd',config['auto_flow'])
             self.assertEqual(json.loads((production/'tasks.json').read_text())['takes'],[])
 
     def test_existing_image_fixture_import_bind_and_register(self):
@@ -1623,7 +1613,7 @@ class HandoffTests(unittest.TestCase):
             store.retry_handoff(pid,current_preview)
             self.assertEqual(store.event_by_id(pid,coordination)['state'],'pending')
             self.assertEqual(store.event_by_id(pid,current_preview)['state'],'pending')
-            store.set_budget(pid,2)
+            store.recover_after_restart()
             self.assertEqual(store.event_by_id(pid,budget)['state'],'superseded')
             with self.assertRaises(Conflict):store.retry_handoff(pid,budget)
             with store.connect(Path(p['path']),True) as db:db.execute("UPDATE assets SET state='historical' WHERE id=?",(asset,))
@@ -1689,13 +1679,21 @@ class ExecutorTests(unittest.TestCase):
             spec=importlib.util.spec_from_file_location('video_flow_lock_test',scripts/'video.py')
             module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
             with tempfile.TemporaryDirectory() as root:
-                path=Path(root);(path/'tasks.json').write_text('{"takes":[]}')
-                def locked_load(arg):
-                    self.assertTrue((path/'.operation.lock').is_file())
-                    return path,{}, {'shots':[]}
-                with patch.object(module,'load',side_effect=locked_load), \
+                path=Path(root).resolve()
+                (path/'tasks.json').write_text('{"takes":[]}')
+                (path/'project.json').write_text('{}')
+                (path/'shots.json').write_text('{"shots":[]}')
+                files=set()
+                original_open=Path.open
+                def locked_open(file,*args,**kwargs):
+                    if file.parent==path and file.suffix=='.json':
+                        self.assertTrue((path/'.operation.lock').is_file())
+                        files.add(file.name)
+                    return original_open(file,*args,**kwargs)
+                with patch.object(Path,'open',new=locked_open), \
                      patch.object(sys,'argv',['video.py','status',root]),contextlib.redirect_stdout(io.StringIO()):
                     module.main()
+                self.assertTrue({'project.json','shots.json','tasks.json'} <= files)
                 self.assertFalse((path/'.operation.lock').exists())
 
     def test_version_fence_and_durable_receipt_with_simulated_provider(self):
@@ -1876,12 +1874,13 @@ class RetryCapTests(unittest.TestCase):
             s.update_job(pid,old,'failed')
             with s.connect(s.path_for(pid),True) as db:
                 db.execute("UPDATE jobs SET acceptance='not_accepted' WHERE id=?",(old,))
+            spec=dict(model=p['video_model'],resolution=p['video_resolution'],duration=5,image_count=1)
             plan={'kind':'video','segment_id':seg,'shot_id':shot,'automatic':False,'previous_job':old,
-                  'script_id':v,'segment_version':1,'plan_id':'a'*64,'pricing':{'amount':'0.11'}}
+                  'script_id':v,'segment_version':1,'plan_id':'a'*64,'spec':spec,**spec}
             with patch('video_flow.executor.retry_plan',return_value=plan):
                 new=retry(s,pid,old,'same-retry',expected_plan=plan['plan_id'])
             s.update_job(pid,new,'completed')
-            with patch('video_flow.executor.retry_plan',side_effect=AssertionError('不能重复核价')):
+            with patch('video_flow.executor.retry_plan',side_effect=AssertionError('不能重复规划')):
                 self.assertEqual(retry(s,pid,old,'same-retry'),new)
             with self.assertRaisesRegex(Conflict,'其他重试任务'):
                 s.find_retry(pid,'another-original','same-retry')
@@ -1891,7 +1890,7 @@ class RetryCapTests(unittest.TestCase):
     def test_retry_of_old_failure_is_refused_after_newer_video_completed(self):
         from video_flow.executor import retry_plan
         with tempfile.TemporaryDirectory() as root:
-            s=Store(root);p=s.create('旧失败',60,'9:16',1);pid=p['id']
+            s=Store(root);p=s.create('旧失败',60,'9:16',resolution='480p');pid=p['id']
             v=s.save_draft(pid,'剧本');s.confirm_script(pid,v,'confirm')
             seg=s.add_segment(pid,{'position':1,'title':'段','start':0,'end':10})
             shot=s.add_shot(pid,seg,{'position':1,'title':'镜头','engine_id':'S001'})
@@ -1907,7 +1906,7 @@ class RetryCapTests(unittest.TestCase):
     @confirmed_reservations
     def test_same_issue_limit_is_shared_by_manual_and_automatic_retries(self):
         with tempfile.TemporaryDirectory() as root:
-            s=Store(root);p=s.create('重做上限',60,'9:16',1);pid=p['id']
+            s=Store(root);p=s.create('重做上限',60,'9:16',resolution='480p');pid=p['id']
             v=s.save_draft(pid,'剧本');s.confirm_script(pid,v,'confirm')
             seg=s.add_segment(pid,{'position':1,'title':'段','start':0,'end':10})
             shot=s.add_shot(pid,seg,{'position':1,'title':'镜头','engine_id':'S001'})
@@ -1918,17 +1917,17 @@ class RetryCapTests(unittest.TestCase):
             with self.assertRaisesRegex(Conflict,'两次'):
                 s.start_job(pid,{**request,'request_key':'manual','automatic':False})
             j=s.start_job(pid,{**request,'issue_key':'different','request_key':'manual-different','automatic':False})
-            self.assertEqual(next(x for x in s.get(pid)['jobs'] if x['id']==j)['cost'],'0.11')
+            self.assertEqual(next(x for x in s.get(pid)['jobs'] if x['id']==j)['issue_key'],'different')
 
 @confirmed_reservations
-class PricingFenceTests(unittest.TestCase):
-    def test_storyboard_changed_during_price_check_never_reaches_provider(self):
+class SubmissionFenceTests(unittest.TestCase):
+    def test_storyboard_changed_during_plan_never_reaches_provider(self):
         import json
         from unittest.mock import patch
         from types import SimpleNamespace
         from video_flow.executor import submit
         with tempfile.TemporaryDirectory() as root:
-            s=Store(root);p=s.create('报价期间分镜变更',10,'9:16',1);pid=p['id']
+            s=Store(root);p=s.create('规划期间分镜变更',10,'9:16',resolution='480p');pid=p['id']
             v=s.save_draft(pid,'剧本');s.confirm_script(pid,v,'confirm')
             seg=s.add_segment(pid,{'position':1,'title':'段','start':0,'end':10})
             shot=s.add_shot(pid,seg,{'position':1,'title':'镜','engine_id':'S001'})
@@ -1936,28 +1935,27 @@ class PricingFenceTests(unittest.TestCase):
             board=prod/'shots.json';board.write_text('{"shots":[{"id":"S001","action":"原动作"}]}')
             to_video(s,pid,seg,strict=True)
             engine=Path(root)/'engine';(engine/'skills/nc-drama/scripts').mkdir(parents=True);(engine/'skills/nc-drama/scripts/video.py').touch()
-            job=s.start_job(pid,{'kind':'video_retake','segment_id':seg,'shot_id':shot,'issue_key':'eyes','request_key':'change-during-price',
+            job=s.start_job(pid,{'kind':'video_retake','segment_id':seg,'shot_id':shot,'issue_key':'eyes','request_key':'change-during-plan',
                                   'model':'grok-imagine-video-1.5-lite','resolution':'480p','duration':5,'image_count':1})
             actual={'model':'grok-imagine-video-1.5-lite','resolution':'480p','duration':5,'image':{'url':'redacted'}}
-            def change_then_quote(*args):
+            def change_then_plan(*args,**kwargs):
                 board.write_text('{"shots":[{"id":"S001","action":"已修改"}]}')
-                return {'amount':'0.11'}
+                return SimpleNamespace(returncode=0,stdout=json.dumps(actual),stderr='')
             with isolated_authorization(s), patch('video_flow.executor.ENGINE',engine), \
-                 patch('video_flow.executor.subprocess.run',return_value=SimpleNamespace(returncode=0,stdout=json.dumps(actual),stderr='')) as run, \
-                 patch('video_flow.pricing.quote',side_effect=change_then_quote):
+                 patch('video_flow.executor.subprocess.run',side_effect=change_then_plan) as run:
                 submit(s,pid,job)
                 self.assertEqual(run.call_count,1) # plan only, no provider submission
             result=next(x for x in s.get(pid)['jobs'] if x['id']==job)
-            self.assertEqual((result['state'],result['acceptance'],result['cost']),('failed','not_accepted','0'))
+            self.assertEqual((result['state'],result['acceptance']),('failed','not_accepted'))
             self.assertIn('相邻交接',result['detail']);self.assertIn('未提交',result['detail'])
 
-    def test_pause_during_price_check_prevents_engine_submission(self):
+    def test_pause_during_plan_prevents_engine_submission(self):
         import json
         from unittest.mock import patch
         from types import SimpleNamespace
         from video_flow.executor import submit
         with tempfile.TemporaryDirectory() as root:
-            s=Store(root);p=s.create('查询中暂停',60,'9:16',1);pid=p['id']
+            s=Store(root);p=s.create('查询中暂停',60,'9:16',resolution='480p');pid=p['id']
             v=s.save_draft(pid,'剧本');s.confirm_script(pid,v,'confirm')
             seg=s.add_segment(pid,{'position':1,'title':'段','start':0,'end':10})
             shot=s.add_shot(pid,seg,{'position':1,'title':'镜','engine_id':'S001'})
@@ -1967,42 +1965,40 @@ class PricingFenceTests(unittest.TestCase):
             job=s.start_job(pid,{'kind':'video_retake','segment_id':seg,'shot_id':shot,'issue_key':'eyes','request_key':'pause-check',
                                   'model':'grok-imagine-video-1.5-lite','resolution':'480p','duration':5,'image_count':1})
             actual={'model':'grok-imagine-video-1.5-lite','resolution':'480p','duration':5,'image':{'url':'redacted'}}
-            def pause_then_quote(*args):
+            def pause_then_plan(*args,**kwargs):
                 s.set_paused(pid,True)
-                return {'amount':'0.11'}
+                return SimpleNamespace(returncode=0,stdout=json.dumps(actual),stderr='')
             with isolated_authorization(s), patch('video_flow.executor.ENGINE',engine), \
-                 patch('video_flow.executor.subprocess.run',return_value=SimpleNamespace(returncode=0,stdout=json.dumps(actual),stderr='')) as run, \
-                 patch('video_flow.pricing.quote',side_effect=pause_then_quote):
+                 patch('video_flow.executor.subprocess.run',side_effect=pause_then_plan) as run:
                 submit(s,pid,job)
                 self.assertEqual(run.call_count,1)
             result=next(x for x in s.get(pid)['jobs'] if x['id']==job)
             self.assertEqual(result['state'],'failed');self.assertEqual(result['acceptance'],'not_accepted')
             self.assertIn('未提交',result['detail'])
 
-    def test_queued_retake_with_higher_fresh_price_is_not_submitted(self):
+    def test_queued_retake_with_changed_duration_is_not_submitted(self):
         import json
         from unittest.mock import patch
         from types import SimpleNamespace
         from video_flow.executor import submit
         with tempfile.TemporaryDirectory() as root:
-            s=Store(root);p=s.create('过期价格',60,'9:16',1);pid=p['id']
+            s=Store(root);p=s.create('时长变化',60,'9:16',resolution='480p');pid=p['id']
             v=s.save_draft(pid,'剧本');s.confirm_script(pid,v,'confirm')
             seg=s.add_segment(pid,{'position':1,'title':'段','start':0,'end':10})
             shot=s.add_shot(pid,seg,{'position':1,'title':'镜','engine_id':'S001'})
             prod=Path(p['path'])/'production';prod.mkdir();(prod/'tasks.json').write_text('{"takes":[]}')
             (prod/'shots.json').write_text('{"shots":[{"id":"S001"}]}');to_video(s,pid,seg,strict=True)
             engine=Path(root)/'engine';(engine/'skills/nc-drama/scripts').mkdir(parents=True);(engine/'skills/nc-drama/scripts/video.py').touch()
-            job=s.start_job(pid,{'kind':'video_retake','segment_id':seg,'shot_id':shot,'issue_key':'eyes','request_key':'price-rise',
+            job=s.start_job(pid,{'kind':'video_retake','segment_id':seg,'shot_id':shot,'issue_key':'eyes','request_key':'changed-duration',
                                   'model':'grok-imagine-video-1.5-lite','resolution':'480p','duration':5,'image_count':1})
-            actual={'model':'grok-imagine-video-1.5-lite','resolution':'480p','duration':5,'image':{'url':'redacted'}}
+            actual={'model':'grok-imagine-video-1.5-lite','resolution':'480p','duration':6,'image':{'url':'redacted'}}
             with isolated_authorization(s), patch('video_flow.executor.ENGINE',engine), \
-                 patch('video_flow.executor.subprocess.run',return_value=SimpleNamespace(returncode=0,stdout=json.dumps(actual),stderr='')) as run, \
-                 patch('video_flow.pricing.quote',return_value={'amount':'0.50'}):
+                 patch('video_flow.executor.subprocess.run',return_value=SimpleNamespace(returncode=0,stdout=json.dumps(actual),stderr='')) as run:
                 submit(s,pid,job)
                 self.assertEqual(run.call_count,1)
             result=next(x for x in s.get(pid)['jobs'] if x['id']==job)
             self.assertEqual(result['state'],'failed');self.assertEqual(result['acceptance'],'not_accepted')
-            self.assertIn('未提交',result['detail']);self.assertEqual(result['cost'],'0')
+            self.assertIn('未提交',result['detail'])
 
     def test_retake_with_changed_model_is_never_submitted(self):
         import json
@@ -2010,7 +2006,7 @@ class PricingFenceTests(unittest.TestCase):
         from types import SimpleNamespace
         from video_flow.executor import submit
         with tempfile.TemporaryDirectory() as root:
-            s=Store(root);p=s.create('价格核验',60,'9:16',1);pid=p['id']
+            s=Store(root);p=s.create('模型核验',60,'9:16',resolution='480p');pid=p['id']
             v=s.save_draft(pid,'剧本');s.confirm_script(pid,v,'confirm')
             seg=s.add_segment(pid,{'position':1,'title':'段','start':0,'end':10})
             shot=s.add_shot(pid,seg,{'position':1,'title':'镜头','engine_id':'S001'})
@@ -2560,7 +2556,7 @@ class ManualRetryTests(unittest.TestCase):
         from unittest.mock import patch
         from video_flow.executor import retry, retry_plan
         with tempfile.TemporaryDirectory() as root:
-            s=Store(root);p=s.create('重试测试',10,'9:16',1);pid=p['id']
+            s=Store(root);p=s.create('重试测试',10,'9:16',resolution='480p');pid=p['id']
             v=s.save_draft(pid,'剧本');s.confirm_script(pid,v,'confirm')
             seg=s.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
             shot=s.add_shot(pid,seg,{'position':1,'title':'镜头','engine_id':'S001'})
@@ -2570,14 +2566,17 @@ class ManualRetryTests(unittest.TestCase):
             s.begin_video_submission(pid,job,require_storyboard=False);s.video_receipt(pid,job,'failed',detail='本地预审失败')
             body={'model':'grok-imagine-video-1.5-lite','resolution':'480p','duration':5,'image':{'url':'redacted'}}
             with patch('video_flow.executor.subprocess.run',return_value=SimpleNamespace(returncode=0,stdout=json.dumps(body),stderr='')):
-                plan=retry_plan(s,pid,job);self.assertEqual(plan['kind'],'video');self.assertEqual(plan['pricing']['amount'],'0.11')
+                plan=retry_plan(s,pid,job)
+                self.assertEqual(plan['kind'],'video')
+                self.assertEqual(plan['spec'],dict(model=body['model'],resolution='480p',duration=5,image_count=1))
+                self.assertNotIn('pricing',plan)
                 second=retry(s,pid,job,'two',expected_plan=plan['plan_id']);s.begin_video_submission(pid,second,require_storyboard=False);s.video_receipt(pid,second,'submitted','T1','remote')
                 s.update_job(pid,second,'failed',detail='供应商报告失败')
                 (production/'tasks.json').write_text('{"takes":[{"id":"T1","shot_id":"S001","status":"failed"}]}')
                 plan=retry_plan(s,pid,second);self.assertEqual(plan['kind'],'video_retake')
                 self.assertEqual(retry_plan(s,pid,job)['kind'],'video_retake')
                 third=retry(s,pid,second,'three',expected_plan=plan['plan_id'])
-                self.assertEqual(next(j for j in s.get(pid)['jobs'] if j['id']==third)['cost'],'0.11')
+                self.assertEqual(json.loads(s.job_status(pid,third)['detail'])['spec'],plan['spec'])
 
     def test_retry_of_unaccepted_request_with_imported_video_is_retake(self):
         import json
@@ -2585,7 +2584,7 @@ class ManualRetryTests(unittest.TestCase):
         from unittest.mock import patch
         from video_flow.executor import retry, retry_plan
         with tempfile.TemporaryDirectory() as root:
-            s=Store(root);p=s.create('导入视频重试',10,'9:16',1);pid=p['id']
+            s=Store(root);p=s.create('导入视频重试',10,'9:16',resolution='480p');pid=p['id']
             v=s.save_draft(pid,'剧本');s.confirm_script(pid,v,'confirm')
             seg=s.add_segment(pid,{'position':1,'title':'段','start':0,'end':5})
             shot=s.add_shot(pid,seg,{'position':1,'title':'镜头','engine_id':'S001'})
@@ -2600,7 +2599,7 @@ class ManualRetryTests(unittest.TestCase):
             with patch('video_flow.payment._decodable',return_value=True), patch('video_flow.executor.subprocess.run',return_value=SimpleNamespace(returncode=0,stdout=json.dumps(body),stderr='')):
                 self.assertEqual(retry_plan(s,pid,job)['kind'],'video_retake')
                 new=retry(s,pid,job,'two',expected_plan=retry_plan(s,pid,job)['plan_id'])
-            self.assertEqual(next(j for j in s.get(pid)['jobs'] if j['id']==new)['cost'],'0.11')
+            self.assertEqual(s.job_status(pid,new)['kind'],'video_retake')
 
 class VideoContinuationTests(unittest.TestCase):
     def test_video_receipt_redacts_known_credentials_before_persisting(self):
@@ -2649,20 +2648,3 @@ class VideoContinuationTests(unittest.TestCase):
             self.assertEqual(len(events),1);self.assertEqual(events[0]['state'],'pending')
             work=s.claim_rollback(pid);self.assertIsNotNone(work);self.assertIsNone(s.claim_rollback(pid))
             self.assertTrue(next(j for j in s.get(pid)['jobs'] if j['id']==work['job_id'])['request_key'].startswith('local:'))
-
-class BudgetSyncTests(unittest.TestCase):
-    @confirmed_reservations
-    def test_budget_change_blocks_retake_until_engine_setting_is_synchronized(self):
-        import json
-        from video_flow.engine import prepare
-        from video_flow.synchronize import sync_budgets
-        with tempfile.TemporaryDirectory() as root:
-            s=Store(root);p=s.create('预算变更',10,'9:16',1);pid=p['id'];v=s.save_draft(pid,'剧本');s.confirm_script(pid,v,'confirm')
-            seg=s.add_segment(pid,{'position':1,'title':'段','start':0,'end':5});shot=s.add_shot(pid,seg,{'position':1,'title':'镜头','engine_id':'S001'});to_video(s,pid,seg)
-            prod=prepare(s.get(pid));s.set_budget(pid,2)
-            job=s.start_job(pid,{'kind':'video_retake','segment_id':seg,'shot_id':shot,'issue_key':'eyes','request_key':'budget-sync',
-                                  'model':'grok-imagine-video-1.5-lite','resolution':'480p','duration':5,'image_count':1})
-            with self.assertRaisesRegex(Conflict,'预算尚未同步'):s.begin_video_submission(pid,job,require_storyboard=False)
-            sync_budgets(s,pid)
-            self.assertEqual(json.loads((prod/'project.json').read_text())['auto_flow']['retake_budget_usd'],'2')
-            self.assertEqual(s.begin_video_submission(pid,job,require_storyboard=False)['engine_id'],'S001')

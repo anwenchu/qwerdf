@@ -30,6 +30,10 @@ def dialogue_windows(lines, clip, start, end):
     out = clip.get('source_out', clip.get('out'))
     if 'source_out' not in clip and 'out' not in clip and type(source) in (int, float):
         out = source + (end - start)
+    if 'audio_in' in clip and _span(source, out):
+        length = out - source
+        source = clip['audio_in']
+        out = source + length if type(source) in (int, float) else None
     decision = clip.get('decision')
     marked = isinstance(decision, dict) and 'lines' in decision
     marks = decision['lines'] if marked else None

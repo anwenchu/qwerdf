@@ -78,7 +78,7 @@ const jump={value:'s2'},target={dataset:{openSegment:'s2'},closest:()=>chapters[
  focus(){assert(chapters[1].open);this.focused=true},scrollIntoView(){this.visible=true}};
 view.className='workbench';view.dataset.project='p';
 view.querySelector=sel=>sel==='.segment-jump select'?jump:null;
-view.querySelectorAll=sel=>({'.segment-open':[target],'.chapter-group':chapters,
+view.querySelectorAll=sel=>({'.segment-jump select':[jump],'.segment-open':[target],'.chapter-group':chapters,
  '.chapter-group[open]':chapters.filter(c=>c.open)})[sel]||[];
 ctx.wireSegmentCards(p);
 jump.onchange();
